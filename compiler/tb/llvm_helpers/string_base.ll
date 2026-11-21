@@ -627,11 +627,38 @@ finish:
   store i8 0, ptr %term
   ret ptr %data
 }
+define private i64 @tb_checked_string_append_length(i64 %left, i64 %right) {
+entry:
+  ; The managed header and trailing NUL require 25 extra bytes.
+  %left.invalid = icmp ugt i64 %left, 9223372036854775782
+  %remaining = sub i64 9223372036854775782, %left
+  %right.invalid = icmp ugt i64 %right, %remaining
+  %invalid = or i1 %left.invalid, %right.invalid
+  br i1 %invalid, label %fail, label %sum
+fail:
+  call void @abort()
+  unreachable
+sum:
+  %length = add i64 %left, %right
+  ret i64 %length
+}
+define private ptr @tb_resize_unique_string(ptr %header, i64 %checked.length) {
+entry:
+  %size = add i64 %checked.length, 25
+  %resized = call ptr @realloc(ptr %header, i64 %size)
+  %failed = icmp eq ptr %resized, null
+  br i1 %failed, label %fail, label %done
+fail:
+  call void @abort()
+  unreachable
+done:
+  ret ptr %resized
+}
 define private ptr @tb_bootstrap_string_concat(ptr %left, ptr %right) {
 entry:
   %left.len = call i64 @strlen(ptr %left)
   %right.len = call i64 @strlen(ptr %right)
-  %total.len = add i64 %left.len, %right.len
+  %total.len = call i64 @tb_checked_string_append_length(i64 %left.len, i64 %right.len)
   %total.bytes = add i64 %total.len, 1
   %xc.old = atomicrmw add ptr @tb_rt_xc, i64 1 seq_cst, align 8
   %xb.old = atomicrmw add ptr @tb_rt_xb, i64 %total.bytes seq_cst, align 8
@@ -648,7 +675,7 @@ entry:
   %left.len = call i64 @tb_managed_string_length(ptr %left)
   %right.len = call i64 @strlen(ptr %right)
   %same.string = icmp eq ptr %left, %right
-  %total.len = add i64 %left.len, %right.len
+  %total.len = call i64 @tb_checked_string_append_length(i64 %left.len, i64 %right.len)
   %total.bytes = add i64 %total.len, 1
   %xc.old = atomicrmw add ptr @tb_rt_xc, i64 1 seq_cst, align 8
   %xb.old = atomicrmw add ptr @tb_rt_xb, i64 %total.bytes seq_cst, align 8
@@ -658,8 +685,7 @@ entry:
   %is.unique = icmp eq i64 %refcount, 1
   br i1 %is.unique, label %reuse, label %copy
 reuse:
-  %total.size = add i64 %total.len, 25
-  %realloced = call ptr @realloc(ptr %header, i64 %total.size)
+  %realloced = call ptr @tb_resize_unique_string(ptr %header, i64 %total.len)
   %data.reuse = getelementptr inbounds i8, ptr %realloced, i64 24
   %right.source.reuse = select i1 %same.string, ptr %data.reuse, ptr %right
   %length.ptr.reuse = getelementptr inbounds %tb_bootstrap_rc_header, ptr %realloced, i32 0, i32 2
@@ -683,8 +709,7 @@ define private ptr @tb_bootstrap_string_append_int(ptr %left, i64 %value) {
 entry:
   %left.len = call i64 @strlen(ptr %left)
   %right.len = call i64 @tb_bootstrap_int_decimal_length(i64 %value)
-  %right.bytes = add i64 %right.len, 1
-  %total.len = add i64 %left.len, %right.len
+  %total.len = call i64 @tb_checked_string_append_length(i64 %left.len, i64 %right.len)
   %total.bytes = add i64 %total.len, 1
   %xc.old = atomicrmw add ptr @tb_rt_xc, i64 1 seq_cst, align 8
   %xb.old = atomicrmw add ptr @tb_rt_xb, i64 %total.bytes seq_cst, align 8
@@ -698,8 +723,7 @@ define private ptr @tb_bootstrap_string_append_int_consume(ptr %left, i64 %value
 entry:
   %left.len = call i64 @tb_managed_string_length(ptr %left)
   %right.len = call i64 @tb_bootstrap_int_decimal_length(i64 %value)
-  %right.bytes = add i64 %right.len, 1
-  %total.len = add i64 %left.len, %right.len
+  %total.len = call i64 @tb_checked_string_append_length(i64 %left.len, i64 %right.len)
   %total.bytes = add i64 %total.len, 1
   %xc.old = atomicrmw add ptr @tb_rt_xc, i64 1 seq_cst, align 8
   %xb.old = atomicrmw add ptr @tb_rt_xb, i64 %total.bytes seq_cst, align 8
@@ -709,8 +733,7 @@ entry:
   %is.unique = icmp eq i64 %refcount, 1
   br i1 %is.unique, label %reuse, label %copy
 reuse:
-  %total.size = add i64 %total.len, 25
-  %realloced = call ptr @realloc(ptr %header, i64 %total.size)
+  %realloced = call ptr @tb_resize_unique_string(ptr %header, i64 %total.len)
   %data.reuse = getelementptr inbounds i8, ptr %realloced, i64 24
   %length.ptr.reuse = getelementptr inbounds %tb_bootstrap_rc_header, ptr %realloced, i32 0, i32 2
   store i64 %total.len, ptr %length.ptr.reuse
