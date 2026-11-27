@@ -231,6 +231,10 @@ done:
 }
 define private void @tb_bootstrap_bool_array_clear(ptr %array) {
 entry:
+  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 1
+  %data = load ptr, ptr %data.ptr
+  call void @free(ptr %data)
+  store ptr null, ptr %data.ptr
   %len.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 0
   store i32 0, ptr %len.ptr
   ret void
