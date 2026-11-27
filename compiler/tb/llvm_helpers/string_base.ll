@@ -497,31 +497,26 @@ found:
 notfound:
   ret i64 -1
 }
+define private ptr @tb_skip_leading_space(ptr %src) {
+entry:
+  br label %scan
+scan:
+  %current = phi ptr [%src, %entry], [%next, %advance]
+  %ch = load i8, ptr %current
+  %space = call i1 @tb_bootstrap_is_space(i8 %ch)
+  br i1 %space, label %advance, label %done
+advance:
+  %next = getelementptr inbounds i8, ptr %current, i64 1
+  br label %scan
+done:
+  ret ptr %current
+}
 define private ptr @tb_bootstrap_trim_left(ptr %src) {
 entry:
-  %len = call i64 @strlen(ptr %src)
-  br label %loop.cond
-loop.cond:
-  %index = phi i64 [0, %entry], [%next.index, %loop.step]
-  %keep.loop = icmp slt i64 %index, %len
-  br i1 %keep.loop, label %loop.body, label %done
-loop.body:
-  %ch.ptr = getelementptr inbounds i8, ptr %src, i64 %index
-  %ch = load i8, ptr %ch.ptr
-  %is.space = call i1 @tb_bootstrap_is_space(i8 %ch)
-  br i1 %is.space, label %loop.step, label %copy
-loop.step:
-  %next.index = add i64 %index, 1
-  br label %loop.cond
-copy:
-  %start.ptr = getelementptr inbounds i8, ptr %src, i64 %index
-  %copy.len = sub i64 %len, %index
-  %copy.value = call ptr @tb_string_clone_len(ptr %start.ptr, i64 %copy.len)
-  ret ptr %copy.value
-done:
-  %end.ptr = getelementptr inbounds i8, ptr %src, i64 %len
-  %empty.copy = call ptr @tb_string_clone_len(ptr %end.ptr, i64 0)
-  ret ptr %empty.copy
+  %start = call ptr @tb_skip_leading_space(ptr %src)
+  %length = call i64 @strlen(ptr %start)
+  %result = call ptr @tb_string_clone_len(ptr %start, i64 %length)
+  ret ptr %result
 }
 define private ptr @tb_bootstrap_trim_right(ptr %src) {
 entry:
@@ -560,9 +555,8 @@ copy:
 }
 define private ptr @tb_bootstrap_trim(ptr %src) {
 entry:
-  %left = call ptr @tb_bootstrap_trim_left(ptr %src)
-  %right = call ptr @tb_bootstrap_trim_right(ptr %left)
-  call void @tb_release(ptr %left)
+  %start = call ptr @tb_skip_leading_space(ptr %src)
+  %right = call ptr @tb_bootstrap_trim_right(ptr %start)
   ret ptr %right
 }
 define private ptr @tb_bootstrap_string_replace(ptr %src, ptr %old, ptr %new) {
