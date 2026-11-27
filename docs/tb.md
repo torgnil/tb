@@ -894,7 +894,7 @@ Managed string allocation aborts if its requested length is invalid or storage c
   - Return the last byte-character as a single-character string, or `''` for the empty string. Both `last(s)` and `s.last()` are supported for runtime and const strings; Unicode codepoint handling is not provided. A matching same-name user function or lowercase `last` record constructor takes precedence; a mismatched declaration does not block the builtin.
 
 - replace(s: string, old: string, new: string) -> string
-  - Replace occurrences of `old` with `new`.
+  - Replace non-overlapping occurrences of `old` from left to right. An empty `old` leaves the text unchanged.
 
 - join(arr: string[], sep: string) -> string
   - Join array elements with `sep`. Both `join(parts, sep)` and `parts.join(sep)` are supported.

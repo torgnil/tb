@@ -562,63 +562,53 @@ entry:
 define private ptr @tb_bootstrap_string_replace(ptr %src, ptr %old, ptr %new) {
 entry:
   %old.len = call i64 @strlen(ptr %old)
-  %src.len.pre = call i64 @strlen(ptr %src)
+  %src.len = call i64 @strlen(ptr %src)
   %old.empty = icmp eq i64 %old.len, 0
-  br i1 %old.empty, label %copy.src, label %setup
+  br i1 %old.empty, label %copy.src, label %search
+search:
+  %first = call ptr @strstr(ptr %src, ptr %old)
+  %absent = icmp eq ptr %first, null
+  br i1 %absent, label %copy.src, label %setup
 copy.src:
-  %src.copy = call ptr @tb_string_clone_len(ptr %src, i64 %src.len.pre)
+  %src.copy = call ptr @tb_string_clone_len(ptr %src, i64 %src.len)
   ret ptr %src.copy
 setup:
-  %src.len = add i64 %src.len.pre, 0
   %new.len = call i64 @strlen(ptr %new)
-  br label %count.cond
-count.cond:
-  %count.index = phi i64 [0, %setup], [%count.next.index, %count.body]
-  %count.out = phi i64 [0, %setup], [%count.next.out, %count.body]
-  %count.done = icmp sge i64 %count.index, %src.len
-  br i1 %count.done, label %alloc, label %count.body
-count.body:
-  %count.match = call i1 @tb_bootstrap_starts_with_at(ptr %src, ptr %old, i64 %count.index)
-  %count.next.out.match = add i64 %count.out, %new.len
-  %count.next.out.char = add i64 %count.out, 1
-  %count.next.out = select i1 %count.match, i64 %count.next.out.match, i64 %count.next.out.char
-  %count.next.index.match = add i64 %count.index, %old.len
-  %count.next.index.char = add i64 %count.index, 1
-  %count.next.index = select i1 %count.match, i64 %count.next.index.match, i64 %count.next.index.char
-  br label %count.cond
+  %end = getelementptr inbounds i8, ptr %src, i64 %src.len
+  br label %measure
+measure:
+  %match = phi ptr [%first, %setup], [%next.match, %measure]
+  %length = phi i64 [%src.len, %setup], [%next.length, %measure]
+  %without.old = sub i64 %length, %old.len
+  %next.length = call i64 @tb_checked_string_append_length(i64 %without.old, i64 %new.len)
+  %after = getelementptr inbounds i8, ptr %match, i64 %old.len
+  %next.match = call ptr @strstr(ptr %after, ptr %old)
+  %measured = icmp eq ptr %next.match, null
+  br i1 %measured, label %alloc, label %measure
 alloc:
-  %bytes = add i64 %count.out, 1
-  %data = call ptr @tb_string_new(i64 %count.out)
-  br label %write.cond
-write.cond:
-  %write.src.index = phi i64 [0, %alloc], [%write.next.src.index, %write.step]
-  %write.out.index = phi i64 [0, %alloc], [%write.next.out.index, %write.step]
-  %write.done = icmp sge i64 %write.src.index, %src.len
-  br i1 %write.done, label %finish, label %write.body
-write.body:
-  %write.match = call i1 @tb_bootstrap_starts_with_at(ptr %src, ptr %old, i64 %write.src.index)
-  br i1 %write.match, label %write.match.body, label %write.char.body
-write.match.body:
-  %write.dst.match = getelementptr inbounds i8, ptr %data, i64 %write.out.index
-  call void @llvm.memcpy.p0.p0.i64(ptr %write.dst.match, ptr %new, i64 %new.len, i1 false)
-  %write.match.next.src = add i64 %write.src.index, %old.len
-  %write.match.next.out = add i64 %write.out.index, %new.len
-  br label %write.step
-write.char.body:
-  %write.src.ptr = getelementptr inbounds i8, ptr %src, i64 %write.src.index
-  %write.ch = load i8, ptr %write.src.ptr
-  %write.dst.char = getelementptr inbounds i8, ptr %data, i64 %write.out.index
-  store i8 %write.ch, ptr %write.dst.char
-  %write.char.next.src = add i64 %write.src.index, 1
-  %write.char.next.out = add i64 %write.out.index, 1
-  br label %write.step
-write.step:
-  %write.next.src.index = phi i64 [%write.match.next.src, %write.match.body], [%write.char.next.src, %write.char.body]
-  %write.next.out.index = phi i64 [%write.match.next.out, %write.match.body], [%write.char.next.out, %write.char.body]
-  br label %write.cond
-finish:
-  %term = getelementptr inbounds i8, ptr %data, i64 %count.out
-  store i8 0, ptr %term
+  %data = call ptr @tb_string_new(i64 %next.length)
+  br label %write
+write:
+  %cursor = phi ptr [%src, %alloc], [%rest, %write]
+  %found = phi ptr [%first, %alloc], [%following, %write]
+  %dest = phi ptr [%data, %alloc], [%next.dest, %write]
+  %cursor.addr = ptrtoint ptr %cursor to i64
+  %found.addr = ptrtoint ptr %found to i64
+  %span = sub i64 %found.addr, %cursor.addr
+  call void @llvm.memcpy.p0.p0.i64(ptr %dest, ptr %cursor, i64 %span, i1 false)
+  %replacement = getelementptr inbounds i8, ptr %dest, i64 %span
+  call void @llvm.memcpy.p0.p0.i64(ptr %replacement, ptr %new, i64 %new.len, i1 false)
+  %next.dest = getelementptr inbounds i8, ptr %replacement, i64 %new.len
+  %rest = getelementptr inbounds i8, ptr %found, i64 %old.len
+  %following = call ptr @strstr(ptr %rest, ptr %old)
+  %finished = icmp eq ptr %following, null
+  br i1 %finished, label %tail, label %write
+tail:
+  %end.addr = ptrtoint ptr %end to i64
+  %rest.addr = ptrtoint ptr %rest to i64
+  %tail.len = sub i64 %end.addr, %rest.addr
+  %tail.bytes = add i64 %tail.len, 1
+  call void @llvm.memcpy.p0.p0.i64(ptr %next.dest, ptr %rest, i64 %tail.bytes, i1 false)
   ret ptr %data
 }
 define private i64 @tb_checked_string_append_length(i64 %left, i64 %right) {
