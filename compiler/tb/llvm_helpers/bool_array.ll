@@ -65,91 +65,53 @@ pop:
   store i32 %last.index, ptr %len.ptr
   ret i1 %value
 }
+declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1 immarg)
+
+define private ptr @tb_grow_bool_array(ptr %array, i32 %len) {
+entry:
+  %full = icmp eq i32 %len, 2147483647
+  br i1 %full, label %fail, label %resize
+resize:
+  %new.len = add i32 %len, 1
+  %bytes = zext i32 %new.len to i64
+  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 1
+  %old.data = load ptr, ptr %data.ptr
+  %data = call ptr @realloc(ptr %old.data, i64 %bytes)
+  %failed = icmp eq ptr %data, null
+  br i1 %failed, label %fail, label %commit
+fail:
+  call void @abort()
+  unreachable
+commit:
+  store ptr %data, ptr %data.ptr
+  store i32 %new.len, ptr %array
+  ret ptr %data
+}
 define private i32 @tb_bootstrap_bool_array_push(ptr %array, i1 %value) {
 entry:
   %len = call i32 @tb_bootstrap_bool_array_length(ptr %array)
-  %too.large = icmp eq i32 %len, 2147483647
-  br i1 %too.large, label %invalid.length, label %allocate.data
-invalid.length:
-  call void @abort()
-  unreachable
-allocate.data:
+  %data = call ptr @tb_grow_bool_array(ptr %array, i32 %len)
+  %slot = getelementptr inbounds i8, ptr %data, i32 %len
+  %byte = zext i1 %value to i8
+  store i8 %byte, ptr %slot
   %new.len = add i32 %len, 1
-  %new.len64 = sext i32 %new.len to i64
-  %new.data = call ptr @malloc(i64 %new.len64)
-  %new.data.null = icmp eq ptr %new.data, null
-  br i1 %new.data.null, label %allocation.failed, label %copy
-allocation.failed:
-  call void @abort()
-  unreachable
-copy:
-  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 1
-  %old.data = load ptr, ptr %data.ptr
-  %len64 = sext i32 %len to i64
-  %has.old.data = icmp sgt i32 %len, 0
-  br i1 %has.old.data, label %copy.old, label %append
-copy.old:
-  call void @llvm.memcpy.p0.p0.i64(ptr %new.data, ptr %old.data, i64 %len64, i1 false)
-  br label %append
-append:
-  %slot = getelementptr inbounds i8, ptr %new.data, i32 %len
-  %value.byte = zext i1 %value to i8
-  store i8 %value.byte, ptr %slot
-  call void @free(ptr %old.data)
-  store ptr %new.data, ptr %data.ptr
-  %len.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 0
-  store i32 %new.len, ptr %len.ptr
   ret i32 %new.len
 }
 define private void @tb_bootstrap_bool_array_insert(ptr %array, i64 %index, i1 %value) {
 entry:
   %len32 = call i32 @tb_bootstrap_bool_array_length(ptr %array)
-  %len = sext i32 %len32 to i64
+  %len = zext i32 %len32 to i64
   %index.negative = icmp slt i64 %index, 0
   %index.nonnegative = select i1 %index.negative, i64 0, i64 %index
   %index.past.end = icmp sgt i64 %index.nonnegative, %len
   %index.clamped = select i1 %index.past.end, i64 %len, i64 %index.nonnegative
-  %index32 = trunc i64 %index.clamped to i32
-  %too.large = icmp eq i32 %len32, 2147483647
-  br i1 %too.large, label %invalid.length, label %allocate.data
-invalid.length:
-  call void @abort()
-  unreachable
-allocate.data:
-  %new.len = add i32 %len32, 1
-  %new.len64 = sext i32 %new.len to i64
-  %new.data = call ptr @malloc(i64 %new.len64)
-  %new.data.null = icmp eq ptr %new.data, null
-  br i1 %new.data.null, label %allocation.failed, label %copy.prefix
-allocation.failed:
-  call void @abort()
-  unreachable
-copy.prefix:
-  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 1
-  %old.data = load ptr, ptr %data.ptr
-  %has.prefix = icmp sgt i64 %index.clamped, 0
-  br i1 %has.prefix, label %copy.prefix.data, label %insert.value
-copy.prefix.data:
-  call void @llvm.memcpy.p0.p0.i64(ptr %new.data, ptr %old.data, i64 %index.clamped, i1 false)
-  br label %insert.value
-insert.value:
-  %insert.slot = getelementptr inbounds i8, ptr %new.data, i32 %index32
-  %value.byte = zext i1 %value to i8
-  store i8 %value.byte, ptr %insert.slot
-  %tail.count = sub i64 %len, %index.clamped
-  %has.tail = icmp sgt i64 %tail.count, 0
-  br i1 %has.tail, label %copy.tail, label %finish
-copy.tail:
-  %tail.source = getelementptr inbounds i8, ptr %old.data, i32 %index32
-  %tail.destination.index = add i32 %index32, 1
-  %tail.destination = getelementptr inbounds i8, ptr %new.data, i32 %tail.destination.index
-  call void @llvm.memcpy.p0.p0.i64(ptr %tail.destination, ptr %tail.source, i64 %tail.count, i1 false)
-  br label %finish
-finish:
-  call void @free(ptr %old.data)
-  store ptr %new.data, ptr %data.ptr
-  %len.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 0
-  store i32 %new.len, ptr %len.ptr
+  %data = call ptr @tb_grow_bool_array(ptr %array, i32 %len32)
+  %slot = getelementptr inbounds i8, ptr %data, i64 %index.clamped
+  %next = getelementptr inbounds i8, ptr %slot, i64 1
+  %tail = sub i64 %len, %index.clamped
+  call void @llvm.memmove.p0.p0.i64(ptr %next, ptr %slot, i64 %tail, i1 false)
+  %byte = zext i1 %value to i8
+  store i8 %byte, ptr %slot
   ret void
 }
 define private i1 @tb_bootstrap_bool_array_remove_at(ptr %array, i64 %index) {
