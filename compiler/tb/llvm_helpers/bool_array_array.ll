@@ -180,7 +180,7 @@ entry:
   ret void
 }
 
-define private void @tb_bootstrap_bool_array_array_free(ptr %array) {
+define private void @tb_bootstrap_bool_array_array_clear(ptr %array) {
 entry:
   %is.null = icmp eq ptr %array, null
   br i1 %is.null, label %done, label %free.rows
@@ -204,8 +204,17 @@ free.storage:
   %owned.ptr = getelementptr inbounds %tb_bootstrap_bool_array_array, ptr %array, i32 0, i32 2
   %owned = load ptr, ptr %owned.ptr
   call void @free(ptr %owned)
-  call void @free(ptr %array)
+  store ptr null, ptr %data.ptr
+  store ptr null, ptr %owned.ptr
+  store i32 0, ptr %array
   br label %done
 done:
+  ret void
+}
+
+define private void @tb_bootstrap_bool_array_array_free(ptr %array) {
+entry:
+  call void @tb_bootstrap_bool_array_array_clear(ptr %array)
+  call void @free(ptr %array)
   ret void
 }
