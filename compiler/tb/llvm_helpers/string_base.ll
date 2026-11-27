@@ -131,17 +131,6 @@ copy:
   %data = call ptr @tb_bootstrap_cached_char(i8 %ch)
   ret ptr %data
 }
-define private ptr @tb_string_clone(ptr %source) {
-entry:
-  %is.null = icmp eq ptr %source, null
-  br i1 %is.null, label %null, label %copy
-null:
-  ret ptr null
-copy:
-  %length = call i64 @strlen(ptr %source)
-  %buffer = call ptr @tb_string_clone_len(ptr %source, i64 %length)
-  ret ptr %buffer
-}
 define private ptr @tb_string_clone_len(ptr %source, i64 %length) {
 entry:
   %buffer = call ptr @tb_string_new(i64 %length)
@@ -167,7 +156,7 @@ entry:
   %bytes = add i64 %len, 1
   %sc.old = atomicrmw add ptr @tb_rt_sc, i64 1 seq_cst, align 8
   %sb.old = atomicrmw add ptr @tb_rt_sb, i64 %bytes seq_cst, align 8
-  %data = call ptr @tb_string_clone(ptr %src)
+  %data = call ptr @tb_string_clone_len(ptr %src, i64 %len)
   ret ptr %data
 }
 define private ptr @tb_bootstrap_string_empty() {
