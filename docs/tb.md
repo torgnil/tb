@@ -830,7 +830,7 @@ String helpers
 Managed string allocation aborts if its requested length is invalid or storage cannot be allocated.
 
 - split(s: string, sep: string) -> string[]
-  - Split string on `sep`. Also available as UFCS: `s.split(',')`.
+  - Split string on `sep`. Also available as UFCS: `s.split(',')`. A string separator that produces more than 2,147,483,647 fields causes the native runtime to abort before allocating the result array.
   - A matching declared function named `split` keeps direct-call precedence;
     untyped array arguments receive the matching parameter types.
   - UFCS helpers can be used in assignments too, for example `parts = text.split(',');` and `text = text.trim();`.

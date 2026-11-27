@@ -1222,7 +1222,7 @@ count.step:
   %count.next = add i64 %count.index, 1
   br label %count.cond
 count.done:
-  %parts32 = trunc i64 %count.parts to i32
+  %parts32 = call i32 @tb_checked_split_count(i64 %count.parts)
   %array = call ptr @tb_bootstrap_string_array_new(i32 %parts32)
   br label %fill.cond
 fill.cond:
@@ -1289,7 +1289,7 @@ count.step:
   %count.next.cursor = getelementptr inbounds i8, ptr %count.found, i64 %sep.len
   br label %count.cond
 count.finish:
-  %parts32 = trunc i64 %count.parts to i32
+  %parts32 = call i32 @tb_checked_split_count(i64 %count.parts)
   %array = call ptr @tb_bootstrap_string_array_new(i32 %parts32)
   br label %fill.cond
 fill.cond:

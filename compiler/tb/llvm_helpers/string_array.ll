@@ -742,20 +742,25 @@ shift.done:
   store i32 %last.index, ptr %len.ptr
   ret ptr %result
 }
+define private i32 @tb_checked_split_count(i64 %count) {
+entry:
+  %too.large = icmp ugt i64 %count, 2147483647
+  br i1 %too.large, label %invalid, label %valid
+invalid:
+  call void @abort()
+  unreachable
+valid:
+  %count32 = trunc i64 %count to i32
+  ret i32 %count32
+}
 define private ptr @tb_bootstrap_split_chars(ptr %src) {
 entry:
   %len64 = call i64 @strlen(ptr %src)
-  %len.too.large = icmp ugt i64 %len64, 2147483647
-  br i1 %len.too.large, label %too.large, label %length.valid
-too.large:
-  call void @abort()
-  unreachable
-length.valid:
-  %len32 = trunc i64 %len64 to i32
+  %len32 = call i32 @tb_checked_split_count(i64 %len64)
   %array = call ptr @tb_bootstrap_string_array_new(i32 %len32)
   br label %loop.cond
 loop.cond:
-  %index = phi i64 [0, %length.valid], [%next.index, %loop.step]
+  %index = phi i64 [0, %entry], [%next.index, %loop.step]
   %keep.loop = icmp slt i64 %index, %len64
   br i1 %keep.loop, label %loop.body, label %done
 loop.body:
