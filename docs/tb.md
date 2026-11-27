@@ -920,7 +920,7 @@ Array helpers
 
 - last(arr: T[]) -> T
   - For native `int[]` and `bool[]`, return the last element without changing the array. For `string[]`, return an independent string copy of the last element without changing the array; the copy remains valid after the source slot is popped or the array is cleared or destroyed. Also available as `arr.last()`, including for const arrays. Calling either form on an empty array aborts before reading an element.
-  - For `int[][]` and `string[][]`, return an independent mutable copy of the last row. The outer array is unchanged, and an empty selected row is valid. Calling either form on an empty outer array aborts before reading an element; immutable strings in a copied `string[]` row may be shared.
+  - For `int[][]`, `bool[][]`, and `string[][]`, return an independent mutable copy of the last row. The outer array is unchanged, and an empty selected row is valid. Calling either form on an empty outer array aborts before reading an element; immutable strings in a copied `string[]` row may be shared.
   - A recognized owned native-array temporary used only as the direct or UFCS receiver is released after `last` has produced its result. Named or reused arrays remain available, and string receivers keep their existing lifetime behavior.
   - A matching same-name user function or lowercase `last` record constructor takes precedence; a different parameter signature does not block the builtin. Record constructors can be called directly or through UFCS.
 
