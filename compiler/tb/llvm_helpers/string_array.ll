@@ -501,48 +501,54 @@ done:
   %close = call i32 (ptr, ...) @printf(ptr @.fmt.str_array.close)
   ret i32 0
 }
+declare ptr @strchr(ptr, i32)
 define private ptr @tb_bootstrap_split_lines(ptr %src) {
 entry:
-  %array = call ptr @tb_bootstrap_string_array_new(i32 0)
-  br label %loop.cond
-loop.cond:
-  %start = phi ptr [%src, %entry], [%next.start.sep, %emit.sep], [%start.keep.char, %step.char]
-  %cursor = phi ptr [%src, %entry], [%next.cursor.sep, %emit.sep], [%next.cursor.char, %step.char]
-  %ch = load i8, ptr %cursor
-  %is.end = icmp eq i8 %ch, 0
-  br i1 %is.end, label %finish, label %loop.body
-loop.body:
-  %is.sep = icmp eq i8 %ch, 10
-  br i1 %is.sep, label %emit.sep, label %step.char
-emit.sep:
-  %start.int.sep = ptrtoint ptr %start to i64
-  %cursor.int.sep = ptrtoint ptr %cursor to i64
-  %segment.len.sep = sub i64 %cursor.int.sep, %start.int.sep
-  %segment.data.sep = call ptr @tb_string_new(i64 %segment.len.sep)
-  call void @llvm.memcpy.p0.p0.i64(ptr %segment.data.sep, ptr %start, i64 %segment.len.sep, i1 false)
-  %segment.term.sep = getelementptr inbounds i8, ptr %segment.data.sep, i64 %segment.len.sep
-  store i8 0, ptr %segment.term.sep
-  %pushed.sep = call i32 @tb_bootstrap_string_array_push(ptr %array, ptr %segment.data.sep, i1 true)
-  %next.cursor.sep = getelementptr inbounds i8, ptr %cursor, i64 1
-  %next.start.sep = getelementptr inbounds i8, ptr %cursor, i64 1
-  br label %loop.cond
-step.char:
-  %start.keep.char = getelementptr inbounds i8, ptr %start, i64 0
-  %next.cursor.char = getelementptr inbounds i8, ptr %cursor, i64 1
-  br label %loop.cond
-finish:
-  %has.tail = icmp ne ptr %cursor, %start
-  br i1 %has.tail, label %emit.tail, label %done
-emit.tail:
-  %start.int.tail = ptrtoint ptr %start to i64
-  %cursor.int.tail = ptrtoint ptr %cursor to i64
-  %segment.len.tail = sub i64 %cursor.int.tail, %start.int.tail
-  %segment.data.tail = call ptr @tb_string_new(i64 %segment.len.tail)
-  call void @llvm.memcpy.p0.p0.i64(ptr %segment.data.tail, ptr %start, i64 %segment.len.tail, i1 false)
-  %segment.term.tail = getelementptr inbounds i8, ptr %segment.data.tail, i64 %segment.len.tail
-  store i8 0, ptr %segment.term.tail
-  %pushed.tail = call i32 @tb_bootstrap_string_array_push(ptr %array, ptr %segment.data.tail, i1 true)
-  br label %done
+  %length = call i64 @strlen(ptr %src)
+  %empty = icmp eq i64 %length, 0
+  br i1 %empty, label %empty.result, label %setup
+empty.result:
+  %empty.array = call ptr @tb_bootstrap_string_array_new(i32 0)
+  ret ptr %empty.array
+setup:
+  %end = getelementptr inbounds i8, ptr %src, i64 %length
+  %last = getelementptr inbounds i8, ptr %end, i64 -1
+  %last.byte = load i8, ptr %last
+  %has.tail = icmp ne i8 %last.byte, 10
+  %tail.count = zext i1 %has.tail to i64
+  br label %measure
+measure:
+  %offset = phi i64 [0, %setup], [%next.offset, %measure]
+  %count = phi i64 [%tail.count, %setup], [%next.count, %measure]
+  %current = getelementptr inbounds i8, ptr %src, i64 %offset
+  %byte = load i8, ptr %current
+  %is.lf = icmp eq i8 %byte, 10
+  %increment = zext i1 %is.lf to i64
+  %next.count = add i64 %count, %increment
+  %next.offset = add i64 %offset, 1
+  %measured = icmp eq i64 %next.offset, %length
+  br i1 %measured, label %allocate, label %measure
+allocate:
+  %line.count = call i32 @tb_checked_split_count(i64 %next.count)
+  %array = call ptr @tb_bootstrap_string_array_new(i32 %line.count)
+  br label %fill
+fill:
+  %start = phi ptr [%src, %allocate], [%next.start, %advance]
+  %index = phi i32 [0, %allocate], [%next.index, %advance]
+  %lf = call ptr @strchr(ptr %start, i32 10)
+  %is.tail = icmp eq ptr %lf, null
+  %stop = select i1 %is.tail, ptr %end, ptr %lf
+  %start.addr = ptrtoint ptr %start to i64
+  %stop.addr = ptrtoint ptr %stop to i64
+  %line.length = sub i64 %stop.addr, %start.addr
+  %line = call ptr @tb_string_clone_len(ptr %start, i64 %line.length)
+  call void @tb_bootstrap_string_array_set_owned(ptr %array, i32 %index, ptr %line, i1 true)
+  %next.index = add i32 %index, 1
+  %finished = icmp eq i32 %next.index, %line.count
+  br i1 %finished, label %done, label %advance
+advance:
+  %next.start = getelementptr inbounds i8, ptr %lf, i64 1
+  br label %fill
 done:
   ret ptr %array
 }

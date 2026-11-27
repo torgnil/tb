@@ -759,7 +759,7 @@ Core IO and string helpers
     `read_file: unable to read <path>`; failed reads discard partial text.
 
 - split_lines(text: string) -> string[]
-  - Split text efficiently at newline characters.
+  - Split at each LF, preserving empty lines and any preceding CR. A final LF ends the last line. Empty input returns an empty array.
 
 - write_all(path: string, text: string) -> void
   - The self-hosted compiler supports this helper. It overwrites or creates `path` at runtime, writing `text` exactly without adding a newline. Empty text creates or truncates the file to zero bytes.
