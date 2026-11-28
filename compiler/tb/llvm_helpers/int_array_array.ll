@@ -9,16 +9,19 @@ invalid.length:
 allocate.array:
   %array = call ptr @malloc(i64 24)
   %array.failed = icmp eq ptr %array, null
-  br i1 %array.failed, label %array.abort, label %allocate.data
+  br i1 %array.failed, label %array.abort, label %check.empty
 array.abort:
   call void @abort()
   unreachable
-allocate.data:
-  %len64 = sext i32 %len to i64
+check.empty:
   %is.empty = icmp eq i32 %len, 0
-  %bytes.required = mul i64 %len64, 8
-  %bytes = select i1 %is.empty, i64 8, i64 %bytes.required
-  %alloc.len64 = select i1 %is.empty, i64 1, i64 %len64
+  br i1 %is.empty, label %empty, label %allocate.data
+empty:
+  call void @llvm.memset.p0.i64(ptr %array, i8 0, i64 24, i1 false)
+  ret ptr %array
+allocate.data:
+  %len64 = zext i32 %len to i64
+  %bytes = mul i64 %len64, 8
   %data = call ptr @malloc(i64 %bytes)
   %data.failed = icmp eq ptr %data, null
   br i1 %data.failed, label %data.abort, label %allocate.owned
@@ -27,7 +30,7 @@ data.abort:
   call void @abort()
   unreachable
 allocate.owned:
-  %owned = call ptr @malloc(i64 %alloc.len64)
+  %owned = call ptr @malloc(i64 %len64)
   %owned.failed = icmp eq ptr %owned, null
   br i1 %owned.failed, label %owned.abort, label %initialize
 owned.abort:
