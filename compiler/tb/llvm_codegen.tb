@@ -6950,6 +6950,8 @@ string emit_call_value_instruction_core(ProgramIR program, ParsedFunction functi
             push_lines.push('  ' + lhs + '.len32 = call i32 ' + push_helper + '(ptr ' + temp_ref(op.args[1]) + ', ptr ' + stored_push_value + ', i1 ' + push_owned_flag + ')')
             push_lines.push('  ' + lhs + ' = sext i32 ' + temp_ref(op.lhs + '.len32') + ' to i64')
             return emit_array_scalar_query_with_release(function_ir, op.args[1], op.lhs, join_llvm_strings(push_lines, '\n'))
+        if (call_arg1_type == 'bool[][]'):
+            return emit_bool_grid_push(function_ir, op)
         if (call_arg1_type == 'int[][]'):
             string row_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.args[2]))
             if (row_type != 'int[]'):
@@ -7715,6 +7717,18 @@ string emit_array_index_of_value(ParsedFunction function_ir, string result_name,
     string query_line = '  ' + temp_ref(result_name) + ' = call i64 ' + helper_name + '(ptr ' + temp_ref(array_name) + ', ' + llvm_type(expected_item_type) + ' ' + temp_ref(item_name) + ')'
     return emit_array_scalar_query_with_release(function_ir, array_name, result_name, query_line)
 
+private string emit_bool_grid_push(ParsedFunction function_ir, LinearInstruction op):
+    if (op.args.length() != 3):
+        throw 'unsupported llvm bool[][] push arity'
+    string row = op.args[2]
+    string suffix = op.lhs + '.push'
+    string[] lines = emit_bool_array_materialize_if_needed(function_ir, row, suffix)
+    string stored_row = emit_bool_array_owned_value(function_ir, row, suffix)
+    string length = temp_ref(op.lhs + '.len32')
+    lines.push('  ' + length + ' = call i32 @tb_bootstrap_bool_array_array_push(ptr ' + temp_ref(op.args[1]) + ', ptr ' + stored_row + ')')
+    lines.push('  ' + temp_ref(op.lhs) + ' = sext i32 ' + length + ' to i64')
+    return emit_array_scalar_query_with_release(function_ir, op.args[1], op.lhs, join_llvm_strings(lines, '\n'))
+
 private string emit_nested_array_pop(ParsedFunction function_ir, LinearInstruction op, string grid_type):
     string element_type = array_item_type(array_item_type(grid_type))
     string helper = '@tb_bootstrap_' + element_type + '_array_array_pop'
@@ -8385,6 +8399,8 @@ string emit_method_call_value_instruction_core(ProgramIR program, ParsedFunction
         return emit_array_scalar_query_with_release(function_ir, op.args[1], op.lhs, '  ' + lhs + '.len32 = call i32 @tb_bootstrap_int_array_array_length(ptr ' + temp_ref(op.args[1]) + ')\n  ' + lhs + ' = icmp eq i32 ' + temp_ref(op.lhs + '.len32') + ', 0')
     if (method_name == 'is_empty' && method_base_type == 'bool[][]'):
         return emit_array_scalar_query_with_release(function_ir, op.args[1], op.lhs, '  ' + lhs + '.len32 = call i32 @tb_bootstrap_bool_array_array_length(ptr ' + temp_ref(op.args[1]) + ')\n  ' + lhs + ' = icmp eq i32 ' + temp_ref(op.lhs + '.len32') + ', 0')
+    if (method_name == 'push' && method_base_type == 'bool[][]'):
+        return emit_bool_grid_push(function_ir, op)
     if (method_name == 'push' && method_base_type == 'int[][]'):
         if (op.args.length() != 3):
             throw 'unsupported llvm int[][] push arity'

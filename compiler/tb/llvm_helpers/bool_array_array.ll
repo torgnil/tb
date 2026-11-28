@@ -267,3 +267,37 @@ remove:
   store i32 %index, ptr %len.ptr
   ret ptr %result
 }
+
+define private i32 @tb_bootstrap_bool_array_array_push(ptr %array, ptr %row) {
+entry:
+  %len = call i32 @tb_bootstrap_bool_array_array_length(ptr %array)
+  %full = icmp eq i32 %len, 2147483647
+  br i1 %full, label %fail, label %grow
+grow:
+  %next = add i32 %len, 1
+  %count = zext i32 %next to i64
+  %bytes = mul i64 %count, 8
+  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array_array, ptr %array, i32 0, i32 1
+  %old.data = load ptr, ptr %data.ptr
+  %data = call ptr @realloc(ptr %old.data, i64 %bytes)
+  %data.failed = icmp eq ptr %data, null
+  br i1 %data.failed, label %fail, label %grow.flags
+grow.flags:
+  store ptr %data, ptr %data.ptr
+  %owned.ptr = getelementptr inbounds %tb_bootstrap_bool_array_array, ptr %array, i32 0, i32 2
+  %old.owned = load ptr, ptr %owned.ptr
+  %owned = call ptr @realloc(ptr %old.owned, i64 %count)
+  %owned.failed = icmp eq ptr %owned, null
+  br i1 %owned.failed, label %fail, label %append
+append:
+  store ptr %owned, ptr %owned.ptr
+  %slot = getelementptr inbounds ptr, ptr %data, i32 %len
+  %flag = getelementptr inbounds i8, ptr %owned, i32 %len
+  store ptr %row, ptr %slot
+  store i8 1, ptr %flag
+  store i32 %next, ptr %array
+  ret i32 %next
+fail:
+  call void @abort()
+  unreachable
+}
