@@ -10,7 +10,13 @@ invalid.length:
 allocate.object:
   %array = call ptr @malloc(i64 16)
   %array.null = icmp eq ptr %array, null
-  br i1 %array.null, label %allocation.failed, label %allocate.data
+  br i1 %array.null, label %allocation.failed, label %check.empty
+check.empty:
+  %empty = icmp eq i32 %len, 0
+  br i1 %empty, label %initialize.empty, label %allocate.data
+initialize.empty:
+  call void @llvm.memset.p0.i64(ptr %array, i8 0, i64 16, i1 false)
+  ret ptr %array
 allocate.data:
   %cap.small = icmp slt i32 %len, 4
   %cap = select i1 %cap.small, i32 4, i32 %len
@@ -304,20 +310,21 @@ eq:
 }
 define private ptr @tb_bootstrap_int_array_sort_asc(ptr %array) {
 entry:
-  %len = call i32 @tb_bootstrap_int_array_length(ptr %array)
-  %len64 = sext i32 %len to i64
-  %data.ptr = getelementptr inbounds %tb_bootstrap_int_array, ptr %array, i32 0, i32 2
-  %data = load ptr, ptr %data.ptr
-  call void @qsort(ptr %data, i64 %len64, i64 8, ptr @tb_bootstrap_cmp_int_asc)
-  ret ptr %array
+  %sorted = call ptr @tb_bootstrap_int_array_sort_by(ptr %array, ptr @tb_bootstrap_cmp_int_asc)
+  ret ptr %sorted
 }
 define private ptr @tb_bootstrap_int_array_sort_by(ptr %array, ptr %cmp) {
 entry:
   %len = call i32 @tb_bootstrap_int_array_length(ptr %array)
+  %has.pair = icmp sgt i32 %len, 1
+  br i1 %has.pair, label %sort, label %done
+sort:
   %len64 = sext i32 %len to i64
   %data.ptr = getelementptr inbounds %tb_bootstrap_int_array, ptr %array, i32 0, i32 2
   %data = load ptr, ptr %data.ptr
   call void @qsort(ptr %data, i64 %len64, i64 8, ptr %cmp)
+  br label %done
+done:
   ret ptr %array
 }
 define private ptr @tb_bootstrap_int_array_reverse(ptr %array) {
@@ -350,12 +357,8 @@ done:
 }
 define private ptr @tb_bootstrap_int_array_sort_desc(ptr %array) {
 entry:
-  %len = call i32 @tb_bootstrap_int_array_length(ptr %array)
-  %len64 = sext i32 %len to i64
-  %data.ptr = getelementptr inbounds %tb_bootstrap_int_array, ptr %array, i32 0, i32 2
-  %data = load ptr, ptr %data.ptr
-  call void @qsort(ptr %data, i64 %len64, i64 8, ptr @tb_bootstrap_cmp_int_desc)
-  ret ptr %array
+  %sorted = call ptr @tb_bootstrap_int_array_sort_by(ptr %array, ptr @tb_bootstrap_cmp_int_desc)
+  ret ptr %sorted
 }
 define private ptr @tb_bootstrap_create_prio_q_int_by(ptr %array, ptr %cmp) {
 entry:
@@ -484,7 +487,7 @@ grow:
   %doubled.cap64 = mul i64 %cap64, 2
   %cap.too.large = icmp sgt i64 %doubled.cap64, 2147483647
   %bounded.cap64 = select i1 %cap.too.large, i64 2147483647, i64 %doubled.cap64
-  ; Empty thread-pool snapshots have no backing storage.
+  ; Empty arrays have no backing storage.
   %cap.empty = icmp eq i32 %cap, 0
   %new.cap64 = select i1 %cap.empty, i64 4, i64 %bounded.cap64
   %new.cap = trunc i64 %new.cap64 to i32
