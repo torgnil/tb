@@ -73,14 +73,29 @@ entry:
   %order = call i32 @strcmp(ptr %left.value, ptr %right.value)
   ret i32 %order
 }
+declare i32 @memcmp(ptr, ptr, i64)
 define private ptr @tb_bootstrap_string_array_sort_lexicographic(ptr %array) {
 entry:
   %len.ptr = getelementptr inbounds %tb_bootstrap_string_array, ptr %array, i32 0, i32 0
   %len = load i32, ptr %len.ptr
   %needs.sort = icmp ugt i32 %len, 1
-  br i1 %needs.sort, label %allocate.entries, label %done
-allocate.entries:
+  br i1 %needs.sort, label %check.flags, label %done
+check.flags:
   %len64 = zext i32 %len to i64
+  %data.ptr = getelementptr inbounds %tb_bootstrap_string_array, ptr %array, i32 0, i32 2
+  %data = load ptr, ptr %data.ptr
+  %owned.ptr = getelementptr inbounds %tb_bootstrap_string_array, ptr %array, i32 0, i32 3
+  %owned = load ptr, ptr %owned.ptr
+  ; Adjacent equal flags need no permutation when the pointers move.
+  %second.flag = getelementptr inbounds i8, ptr %owned, i64 1
+  %pairs = sub i64 %len64, 1
+  %difference = call i32 @memcmp(ptr %owned, ptr %second.flag, i64 %pairs)
+  %uniform = icmp eq i32 %difference, 0
+  br i1 %uniform, label %sort.pointers, label %allocate.entries
+sort.pointers:
+  call void @qsort(ptr %data, i64 %len64, i64 8, ptr @tb_bootstrap_string_array_sort_compare)
+  br label %done
+allocate.entries:
   %bytes = mul i64 %len64, 16
   %entries = call ptr @malloc(i64 %bytes)
   %entries.null = icmp eq ptr %entries, null
@@ -89,10 +104,6 @@ allocation.failed:
   call void @abort()
   unreachable
 copy.in.start:
-  %data.ptr = getelementptr inbounds %tb_bootstrap_string_array, ptr %array, i32 0, i32 2
-  %data = load ptr, ptr %data.ptr
-  %owned.ptr = getelementptr inbounds %tb_bootstrap_string_array, ptr %array, i32 0, i32 3
-  %owned = load ptr, ptr %owned.ptr
   br label %copy.in.cond
 copy.in.cond:
   %in.index = phi i32 [ 0, %copy.in.start ], [ %in.next, %copy.in.body ]
