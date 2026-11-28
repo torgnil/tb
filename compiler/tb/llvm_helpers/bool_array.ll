@@ -65,8 +65,6 @@ pop:
   store i32 %last.index, ptr %len.ptr
   ret i1 %value
 }
-declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1 immarg)
-
 define private ptr @tb_grow_bool_array(ptr %array, i32 %len) {
 entry:
   %full = icmp eq i32 %len, 2147483647

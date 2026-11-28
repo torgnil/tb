@@ -383,6 +383,17 @@ append:
   store i32 %next.len, ptr %len.ptr
   ret i32 %next.len
 }
+define private void @tb_string_array_move_slots(ptr %data, ptr %owned, i64 %from, i64 %to, i64 %count) {
+entry:
+  %source = getelementptr inbounds ptr, ptr %data, i64 %from
+  %dest = getelementptr inbounds ptr, ptr %data, i64 %to
+  %bytes = mul i64 %count, 8
+  call void @llvm.memmove.p0.p0.i64(ptr %dest, ptr %source, i64 %bytes, i1 false)
+  %source.flags = getelementptr inbounds i8, ptr %owned, i64 %from
+  %dest.flags = getelementptr inbounds i8, ptr %owned, i64 %to
+  call void @llvm.memmove.p0.p0.i64(ptr %dest.flags, ptr %source.flags, i64 %count, i1 false)
+  ret void
+}
 define private void @tb_bootstrap_string_array_insert(ptr %array, i64 %index, ptr %value, i1 %is_owned) {
 entry:
   %len.ptr = getelementptr inbounds %tb_bootstrap_string_array, ptr %array, i32 0, i32 0
@@ -398,27 +409,9 @@ entry:
   %data = load ptr, ptr %data.ptr
   %owned.ptr = getelementptr inbounds %tb_bootstrap_string_array, ptr %array, i32 0, i32 3
   %owned = load ptr, ptr %owned.ptr
-  %last.index = sub i32 %len, 1
-  br label %shift.cond
-shift.cond:
-  %src.index = phi i32 [%last.index, %entry], [%next.src.index, %shift.step]
-  %shift.continues = icmp sge i32 %src.index, %index32
-  br i1 %shift.continues, label %shift.body, label %insert.value
-shift.body:
-  %src.slot = getelementptr inbounds ptr, ptr %data, i32 %src.index
-  %src.value = load ptr, ptr %src.slot
-  %dest.index = add i32 %src.index, 1
-  %dest.slot = getelementptr inbounds ptr, ptr %data, i32 %dest.index
-  store ptr %src.value, ptr %dest.slot
-  %src.owned.slot = getelementptr inbounds i8, ptr %owned, i32 %src.index
-  %src.owned.byte = load i8, ptr %src.owned.slot
-  %dest.owned.slot = getelementptr inbounds i8, ptr %owned, i32 %dest.index
-  store i8 %src.owned.byte, ptr %dest.owned.slot
-  br label %shift.step
-shift.step:
-  %next.src.index = sub i32 %src.index, 1
-  br label %shift.cond
-insert.value:
+  %to = add i64 %index.clamped, 1
+  %tail = sub i64 %len64, %index.clamped
+  call void @tb_string_array_move_slots(ptr %data, ptr %owned, i64 %index.clamped, i64 %to, i64 %tail)
   %insert.slot = getelementptr inbounds ptr, ptr %data, i32 %index32
   store ptr %value, ptr %insert.slot
   %insert.owned.byte = zext i1 %is_owned to i8
@@ -715,26 +708,9 @@ copy:
 selected:
   %result = phi ptr [ %removed.value, %transfer ], [ %copy.value, %copy ]
   %last.index = sub i32 %len, 1
-  br label %shift.cond
-shift.cond:
-  %dest.index = phi i32 [ %index32, %selected ], [ %next.dest.index, %shift.step ]
-  %shift.continues = icmp slt i32 %dest.index, %last.index
-  br i1 %shift.continues, label %shift.body, label %shift.done
-shift.body:
-  %src.index = add i32 %dest.index, 1
-  %src.slot = getelementptr inbounds ptr, ptr %data, i32 %src.index
-  %src.value = load ptr, ptr %src.slot
-  %dst.slot = getelementptr inbounds ptr, ptr %data, i32 %dest.index
-  store ptr %src.value, ptr %dst.slot
-  %src.owned.slot = getelementptr inbounds i8, ptr %owned, i32 %src.index
-  %src.owned.byte = load i8, ptr %src.owned.slot
-  %dst.owned.slot = getelementptr inbounds i8, ptr %owned, i32 %dest.index
-  store i8 %src.owned.byte, ptr %dst.owned.slot
-  br label %shift.step
-shift.step:
-  %next.dest.index = add i32 %dest.index, 1
-  br label %shift.cond
-shift.done:
+  %from = add i64 %index, 1
+  %tail = sub i64 %len64, %from
+  call void @tb_string_array_move_slots(ptr %data, ptr %owned, i64 %from, i64 %index, i64 %tail)
   %last.slot = getelementptr inbounds ptr, ptr %data, i32 %last.index
   store ptr null, ptr %last.slot
   %last.owned.slot = getelementptr inbounds i8, ptr %owned, i32 %last.index
