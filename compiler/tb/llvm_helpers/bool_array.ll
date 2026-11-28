@@ -189,19 +189,16 @@ entry:
   %slice.len64 = sub i64 %end.clamped, %start.clamped
   %slice.len32 = trunc i64 %slice.len64 to i32
   %result = call ptr @tb_bootstrap_bool_array_new(i32 %slice.len32)
-  br label %loop.cond
-loop.cond:
-  %index = phi i32 [0, %entry], [%next.index, %loop.body]
-  %index64 = sext i32 %index to i64
-  %keep.loop = icmp slt i64 %index64, %slice.len64
-  br i1 %keep.loop, label %loop.body, label %done
-loop.body:
-  %source.index64 = add i64 %start.clamped, %index64
-  %source.index32 = trunc i64 %source.index64 to i32
-  %value = call i1 @tb_bootstrap_bool_array_get(ptr %array, i32 %source.index32)
-  call void @tb_bootstrap_bool_array_set(ptr %result, i32 %index, i1 %value)
-  %next.index = add i32 %index, 1
-  br label %loop.cond
+  %empty = icmp eq i64 %slice.len64, 0
+  br i1 %empty, label %done, label %copy
+copy:
+  %source.slot = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 1
+  %source = load ptr, ptr %source.slot
+  %first = getelementptr inbounds i8, ptr %source, i64 %start.clamped
+  %dest.slot = getelementptr inbounds %tb_bootstrap_bool_array, ptr %result, i32 0, i32 1
+  %dest = load ptr, ptr %dest.slot
+  call void @llvm.memcpy.p0.p0.i64(ptr %dest, ptr %first, i64 %slice.len64, i1 false)
+  br label %done
 done:
   ret ptr %result
 }
