@@ -483,20 +483,19 @@ grow:
   %cap64 = sext i32 %cap to i64
   %doubled.cap64 = mul i64 %cap64, 2
   %cap.too.large = icmp sgt i64 %doubled.cap64, 2147483647
-  %new.cap64 = select i1 %cap.too.large, i64 2147483647, i64 %doubled.cap64
+  %bounded.cap64 = select i1 %cap.too.large, i64 2147483647, i64 %doubled.cap64
+  ; Empty thread-pool snapshots have no backing storage.
+  %cap.empty = icmp eq i32 %cap, 0
+  %new.cap64 = select i1 %cap.empty, i64 4, i64 %bounded.cap64
   %new.cap = trunc i64 %new.cap64 to i32
   %new.bytes = mul i64 %new.cap64, 8
-  %new.data = call ptr @malloc(i64 %new.bytes)
+  %new.data = call ptr @realloc(ptr %data.old, i64 %new.bytes)
   %new.data.null = icmp eq ptr %new.data, null
-  br i1 %new.data.null, label %allocation.failed, label %copy
+  br i1 %new.data.null, label %allocation.failed, label %update.storage
 allocation.failed:
   call void @abort()
   unreachable
-copy:
-  %old.cap64 = sext i32 %cap to i64
-  %old.bytes = mul i64 %old.cap64, 8
-  call void @llvm.memcpy.p0.p0.i64(ptr %new.data, ptr %data.old, i64 %old.bytes, i1 false)
-  call void @free(ptr %data.old)
+update.storage:
   store i32 %new.cap, ptr %cap.ptr
   store ptr %new.data, ptr %data.ptr
   br label %store
