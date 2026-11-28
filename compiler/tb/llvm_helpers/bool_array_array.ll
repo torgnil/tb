@@ -2,15 +2,18 @@
 
 define private ptr @tb_bootstrap_bool_array_array_new(i32 %len) {
 entry:
-  %array = call ptr @malloc(i64 24)
+  %invalid = icmp slt i32 %len, 0
+  br i1 %invalid, label %fail, label %allocate.header
+allocate.header:
+  %array = call ptr @calloc(i64 1, i64 24)
   %array.null = icmp eq ptr %array, null
   br i1 %array.null, label %fail, label %allocate
 allocate:
   %is.empty = icmp eq i32 %len, 0
-  %alloc.len = select i1 %is.empty, i32 1, i32 %len
-  %len64 = sext i32 %alloc.len to i64
-  %data.bytes = mul i64 %len64, 8
-  %data = call ptr @calloc(i64 1, i64 %data.bytes)
+  br i1 %is.empty, label %done, label %allocate.rows
+allocate.rows:
+  %len64 = zext i32 %len to i64
+  %data = call ptr @calloc(i64 %len64, i64 8)
   %data.null = icmp eq ptr %data, null
   br i1 %data.null, label %fail.array, label %allocate.owned
 allocate.owned:
@@ -24,6 +27,8 @@ initialize:
   store ptr %data, ptr %data.ptr
   %owned.ptr = getelementptr inbounds %tb_bootstrap_bool_array_array, ptr %array, i32 0, i32 2
   store ptr %owned, ptr %owned.ptr
+  br label %done
+done:
   ret ptr %array
 fail.data:
   call void @free(ptr %data)
