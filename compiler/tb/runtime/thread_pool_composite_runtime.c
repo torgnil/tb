@@ -105,9 +105,12 @@ void* tb_thread_pool_string_array_snapshot(void* raw_array) {
     tb_thread_pool_string_array* snapshot = (tb_thread_pool_string_array*)tb_thread_pool_checked_malloc(sizeof(tb_thread_pool_string_array));
     snapshot->length = source->length;
     snapshot->capacity = source->length;
-    size_t storage_length = source->length > 0 ? (size_t)source->length : 1;
-    snapshot->data = (char**)tb_thread_pool_checked_calloc(storage_length, sizeof(char*));
-    snapshot->owned = (unsigned char*)tb_thread_pool_checked_calloc(storage_length, sizeof(unsigned char));
+    snapshot->data = source->length > 0
+        ? (char**)tb_thread_pool_checked_calloc((size_t)source->length, sizeof(char*))
+        : NULL;
+    snapshot->owned = source->length > 0
+        ? (unsigned char*)tb_thread_pool_checked_calloc((size_t)source->length, sizeof(unsigned char))
+        : NULL;
     for (int32_t index = 0; index < source->length; index += 1) {
         if (source->data[index] != NULL) {
             snapshot->data[index] = (char*)tb_runtime_retain(source->data[index]);
