@@ -362,10 +362,16 @@ entry:
 }
 define private ptr @tb_bootstrap_create_prio_q_int_by(ptr %array, ptr %cmp) {
 entry:
+  %pq = call ptr @malloc(i64 16)
+  %failed = icmp eq ptr %pq, null
+  br i1 %failed, label %allocation.failed, label %prepare
+allocation.failed:
+  call void @abort()
+  unreachable
+prepare:
   %clone = call ptr @tb_bootstrap_int_array_clone(ptr %array)
   %ascending = call ptr @tb_bootstrap_int_array_sort_by(ptr %clone, ptr %cmp)
   %sorted = call ptr @tb_bootstrap_int_array_reverse(ptr %ascending)
-  %pq = call ptr @malloc(i64 16)
   %array.ptr = getelementptr inbounds %tb_bootstrap_prio_q_int, ptr %pq, i32 0, i32 0
   %cmp.ptr = getelementptr inbounds %tb_bootstrap_prio_q_int, ptr %pq, i32 0, i32 1
   store ptr %sorted, ptr %array.ptr
