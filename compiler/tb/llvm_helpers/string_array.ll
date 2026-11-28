@@ -265,6 +265,43 @@ read:
   %result = call ptr @tb_bootstrap_string_copy(ptr %value)
   ret ptr %result
 }
+; Callers provide a range within the source length.
+define private ptr @tb_string_array_copy_range(ptr %array, i32 %start, i32 %len) {
+entry:
+  %clone = call ptr @tb_bootstrap_string_array_new(i32 %len)
+  br label %loop.cond
+loop.cond:
+  %index = phi i32 [0, %entry], [%next.index, %loop.step]
+  %keep.loop = icmp slt i32 %index, %len
+  br i1 %keep.loop, label %loop.body, label %done
+loop.body:
+  %source.index = add i32 %start, %index
+  %item = call ptr @tb_bootstrap_string_array_get(ptr %array, i32 %source.index)
+  %is.item.null = icmp eq ptr %item, null
+  br i1 %is.item.null, label %store.null, label %copy.item
+copy.item:
+  %owned.ptr = getelementptr inbounds %tb_bootstrap_string_array, ptr %array, i32 0, i32 3
+  %owned = load ptr, ptr %owned.ptr
+  %owned.slot = getelementptr inbounds i8, ptr %owned, i32 %source.index
+  %owned.byte = load i8, ptr %owned.slot
+  %item.owned = icmp ne i8 %owned.byte, 0
+  br i1 %item.owned, label %copy.owned, label %copy.borrowed
+copy.owned:
+  %item.copy = call ptr @tb_retain(ptr %item)
+  call void @tb_bootstrap_string_array_set_owned(ptr %clone, i32 %index, ptr %item.copy, i1 true)
+  br label %loop.step
+copy.borrowed:
+  call void @tb_bootstrap_string_array_set_owned(ptr %clone, i32 %index, ptr %item, i1 false)
+  br label %loop.step
+store.null:
+  call void @tb_bootstrap_string_array_set_owned(ptr %clone, i32 %index, ptr null, i1 false)
+  br label %loop.step
+loop.step:
+  %next.index = add i32 %index, 1
+  br label %loop.cond
+done:
+  ret ptr %clone
+}
 define private ptr @tb_bootstrap_string_array_slice(ptr %array, i64 %start, i64 %end) {
 entry:
   %len32 = call i32 @tb_bootstrap_string_array_length(ptr %array)
@@ -287,34 +324,8 @@ entry:
   %end.clamped = select i1 %end.before.start, i64 %start.clamped, i64 %end.clamped.high
   %slice.len64 = sub i64 %end.clamped, %start.clamped
   %slice.len32 = trunc i64 %slice.len64 to i32
-  %result = call ptr @tb_bootstrap_string_array_new(i32 %slice.len32)
-  br label %loop.cond
-loop.cond:
-  %index = phi i32 [0, %entry], [%next.index, %loop.step]
-  %index64 = sext i32 %index to i64
-  %keep.loop = icmp slt i64 %index64, %slice.len64
-  br i1 %keep.loop, label %loop.body, label %done
-loop.body:
-  %source.index64 = add i64 %start.clamped, %index64
-  %source.index32 = trunc i64 %source.index64 to i32
-  %value = call ptr @tb_bootstrap_string_array_get(ptr %array, i32 %source.index32)
-  %owned.ptr = getelementptr inbounds %tb_bootstrap_string_array, ptr %array, i32 0, i32 3
-  %owned = load ptr, ptr %owned.ptr
-  %owned.slot = getelementptr inbounds i8, ptr %owned, i32 %source.index32
-  %owned.byte = load i8, ptr %owned.slot
-  %value.owned = icmp ne i8 %owned.byte, 0
-  br i1 %value.owned, label %copy.owned, label %copy.borrowed
-copy.owned:
-  %value.copy = call ptr @tb_retain(ptr %value)
-  call void @tb_bootstrap_string_array_set_owned(ptr %result, i32 %index, ptr %value.copy, i1 true)
-  br label %loop.step
-copy.borrowed:
-  call void @tb_bootstrap_string_array_set_owned(ptr %result, i32 %index, ptr %value, i1 false)
-  br label %loop.step
-loop.step:
-  %next.index = add i32 %index, 1
-  br label %loop.cond
-done:
+  %start32 = trunc i64 %start.clamped to i32
+  %result = call ptr @tb_string_array_copy_range(ptr %array, i32 %start32, i32 %slice.len32)
   ret ptr %result
 }
 define private i32 @tb_bootstrap_string_array_push(ptr %array, ptr %value, i1 %is_owned) {
@@ -573,37 +584,7 @@ null:
   ret ptr null
 copy:
   %len = call i32 @tb_bootstrap_string_array_length(ptr %array)
-  %clone = call ptr @tb_bootstrap_string_array_new(i32 %len)
-  br label %loop.cond
-loop.cond:
-  %index = phi i32 [0, %copy], [%next.index, %loop.step]
-  %keep.loop = icmp slt i32 %index, %len
-  br i1 %keep.loop, label %loop.body, label %done
-loop.body:
-  %item = call ptr @tb_bootstrap_string_array_get(ptr %array, i32 %index)
-  %is.item.null = icmp eq ptr %item, null
-  br i1 %is.item.null, label %store.null, label %copy.item
-copy.item:
-  %owned.ptr = getelementptr inbounds %tb_bootstrap_string_array, ptr %array, i32 0, i32 3
-  %owned = load ptr, ptr %owned.ptr
-  %owned.slot = getelementptr inbounds i8, ptr %owned, i32 %index
-  %owned.byte = load i8, ptr %owned.slot
-  %item.owned = icmp ne i8 %owned.byte, 0
-  br i1 %item.owned, label %copy.owned, label %copy.borrowed
-copy.owned:
-  %item.copy = call ptr @tb_retain(ptr %item)
-  call void @tb_bootstrap_string_array_set_owned(ptr %clone, i32 %index, ptr %item.copy, i1 true)
-  br label %loop.step
-copy.borrowed:
-  call void @tb_bootstrap_string_array_set_owned(ptr %clone, i32 %index, ptr %item, i1 false)
-  br label %loop.step
-store.null:
-  call void @tb_bootstrap_string_array_set_owned(ptr %clone, i32 %index, ptr null, i1 false)
-  br label %loop.step
-loop.step:
-  %next.index = add i32 %index, 1
-  br label %loop.cond
-done:
+  %clone = call ptr @tb_string_array_copy_range(ptr %array, i32 0, i32 %len)
   ret ptr %clone
 }
 define private void @tb_bootstrap_string_array_free(ptr %array) {
