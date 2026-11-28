@@ -139,39 +139,31 @@ grow:
   %next.len = add i32 %index, 1
   %next.len64 = sext i32 %next.len to i64
   %data.bytes = mul i64 %next.len64, 8
-  %owned.bytes = mul i64 %next.len64, 1
-  %data.new = call ptr @malloc(i64 %data.bytes)
-  %owned.new = call ptr @malloc(i64 %owned.bytes)
-  %data.failed = icmp eq ptr %data.new, null
-  %owned.failed = icmp eq ptr %owned.new, null
-  %allocation.failed = or i1 %data.failed, %owned.failed
-  br i1 %allocation.failed, label %allocation.abort, label %allocation.ready
-allocation.abort:
-  call void @free(ptr %data.new)
-  call void @free(ptr %owned.new)
-  call void @abort()
-  unreachable
-allocation.ready:
-  call void @llvm.memset.p0.i64(ptr %data.new, i8 0, i64 %data.bytes, i1 false)
-  call void @llvm.memset.p0.i64(ptr %owned.new, i8 0, i64 %owned.bytes, i1 false)
   %data.ptr.grow = getelementptr inbounds %tb_bootstrap_int_array_array, ptr %array, i32 0, i32 1
   %data.old = load ptr, ptr %data.ptr.grow
+  %data.new = call ptr @realloc(ptr %data.old, i64 %data.bytes)
+  %data.failed = icmp eq ptr %data.new, null
+  br i1 %data.failed, label %allocation.abort, label %grow.owned
+grow.owned:
+  store ptr %data.new, ptr %data.ptr.grow
   %owned.ptr.grow = getelementptr inbounds %tb_bootstrap_int_array_array, ptr %array, i32 0, i32 2
   %owned.old = load ptr, ptr %owned.ptr.grow
-  %has.items = icmp sgt i32 %len, 0
-  br i1 %has.items, label %copy.old, label %store.new.ptrs
-copy.old:
-  %len64 = sext i32 %len to i64
-  %old.data.bytes = mul i64 %len64, 8
-  %old.owned.bytes = mul i64 %len64, 1
-  call void @llvm.memcpy.p0.p0.i64(ptr %data.new, ptr %data.old, i64 %old.data.bytes, i1 false)
-  call void @llvm.memcpy.p0.p0.i64(ptr %owned.new, ptr %owned.old, i64 %old.owned.bytes, i1 false)
-  br label %store.new.ptrs
-store.new.ptrs:
-  call void @free(ptr %data.old)
-  call void @free(ptr %owned.old)
-  store ptr %data.new, ptr %data.ptr.grow
+  %owned.new = call ptr @realloc(ptr %owned.old, i64 %next.len64)
+  %owned.failed = icmp eq ptr %owned.new, null
+  br i1 %owned.failed, label %allocation.abort, label %initialize.gap
+allocation.abort:
+  call void @abort()
+  unreachable
+initialize.gap:
   store ptr %owned.new, ptr %owned.ptr.grow
+  ; The target slot is written below. Only skipped rows need initialization.
+  %gap = sub i32 %index, %len
+  %gap64 = zext i32 %gap to i64
+  %gap.bytes = mul i64 %gap64, 8
+  %gap.data = getelementptr inbounds ptr, ptr %data.new, i32 %len
+  %gap.owned = getelementptr inbounds i8, ptr %owned.new, i32 %len
+  call void @llvm.memset.p0.i64(ptr %gap.data, i8 0, i64 %gap.bytes, i1 false)
+  call void @llvm.memset.p0.i64(ptr %gap.owned, i8 0, i64 %gap64, i1 false)
   store i32 %next.len, ptr %len.ptr
   br label %store.ready
 store.ready:
