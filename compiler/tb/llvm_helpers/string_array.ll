@@ -336,15 +336,7 @@ check.capacity:
   %data.old = load ptr, ptr %data.ptr
   %owned.ptr = getelementptr inbounds %tb_bootstrap_string_array, ptr %array, i32 0, i32 3
   %owned.old = load ptr, ptr %owned.ptr
-  br i1 %has.capacity, label %store.existing, label %grow
-store.existing:
-  %slot.existing = getelementptr inbounds ptr, ptr %data.old, i32 %len
-  store ptr %value, ptr %slot.existing
-  %owned.slot.existing = getelementptr inbounds i8, ptr %owned.old, i32 %len
-  %owned.byte.existing = zext i1 %is_owned to i8
-  store i8 %owned.byte.existing, ptr %owned.slot.existing
-  store i32 %next.len, ptr %len.ptr
-  ret i32 %next.len
+  br i1 %has.capacity, label %append, label %grow
 grow:
   %cap64 = sext i32 %cap to i64
   %cap.twice64 = mul i64 %cap64, 2
@@ -359,44 +351,35 @@ grow:
   %ag.old = atomicrmw add ptr @tb_rt_ag, i64 1 seq_cst, align 8
   %ah.old = atomicrmw add ptr @tb_rt_ah, i64 %new.cap64 seq_cst, align 8
   %data.bytes = mul i64 %new.cap64, 8
-  %owned.bytes = mul i64 %new.cap64, 1
-  %data.new = call ptr @malloc(i64 %data.bytes)
-  %data.new.null = icmp eq ptr %data.new, null
-  br i1 %data.new.null, label %data.growth.failed, label %allocate.owned.growth
-data.growth.failed:
+  %data.new = call ptr @realloc(ptr %data.old, i64 %data.bytes)
+  %data.failed = icmp eq ptr %data.new, null
+  br i1 %data.failed, label %growth.failed, label %grow.owned
+grow.owned:
+  store ptr %data.new, ptr %data.ptr
+  %owned.new = call ptr @realloc(ptr %owned.old, i64 %new.cap64)
+  %owned.failed = icmp eq ptr %owned.new, null
+  br i1 %owned.failed, label %growth.failed, label %initialize.spare
+growth.failed:
   call void @abort()
   unreachable
-allocate.owned.growth:
-  %owned.new = call ptr @malloc(i64 %owned.bytes)
-  %owned.new.null = icmp eq ptr %owned.new, null
-  br i1 %owned.new.null, label %owned.growth.failed, label %initialize.growth
-owned.growth.failed:
-  call void @free(ptr %data.new)
-  call void @abort()
-  unreachable
-initialize.growth:
-  call void @llvm.memset.p0.i64(ptr %data.new, i8 0, i64 %data.bytes, i1 false)
-  call void @llvm.memset.p0.i64(ptr %owned.new, i8 0, i64 %owned.bytes, i1 false)
-  %has.items = icmp sgt i32 %len, 0
-  br i1 %has.items, label %copy.old, label %store.new
-copy.old:
-  %len64 = sext i32 %len to i64
-  %old.data.bytes = mul i64 %len64, 8
-  %old.owned.bytes = mul i64 %len64, 1
-  call void @llvm.memcpy.p0.p0.i64(ptr %data.new, ptr %data.old, i64 %old.data.bytes, i1 false)
-  call void @llvm.memcpy.p0.p0.i64(ptr %owned.new, ptr %owned.old, i64 %old.owned.bytes, i1 false)
-  br label %store.new
-store.new:
-  %slot = getelementptr inbounds ptr, ptr %data.new, i32 %len
+initialize.spare:
+  %spare = sub i64 %new.cap64, %next.len64
+  %spare.bytes = mul i64 %spare, 8
+  %data.spare = getelementptr inbounds ptr, ptr %data.new, i64 %next.len64
+  %owned.spare = getelementptr inbounds i8, ptr %owned.new, i64 %next.len64
+  call void @llvm.memset.p0.i64(ptr %data.spare, i8 0, i64 %spare.bytes, i1 false)
+  call void @llvm.memset.p0.i64(ptr %owned.spare, i8 0, i64 %spare, i1 false)
+  store ptr %owned.new, ptr %owned.ptr
+  store i32 %new.cap, ptr %cap.ptr
+  br label %append
+append:
+  %data = phi ptr [%data.old, %check.capacity], [%data.new, %initialize.spare]
+  %owned = phi ptr [%owned.old, %check.capacity], [%owned.new, %initialize.spare]
+  %slot = getelementptr inbounds ptr, ptr %data, i32 %len
   store ptr %value, ptr %slot
-  %owned.slot = getelementptr inbounds i8, ptr %owned.new, i32 %len
+  %owned.slot = getelementptr inbounds i8, ptr %owned, i32 %len
   %owned.byte = zext i1 %is_owned to i8
   store i8 %owned.byte, ptr %owned.slot
-  call void @free(ptr %data.old)
-  call void @free(ptr %owned.old)
-  store i32 %new.cap, ptr %cap.ptr
-  store ptr %data.new, ptr %data.ptr
-  store ptr %owned.new, ptr %owned.ptr
   store i32 %next.len, ptr %len.ptr
   ret i32 %next.len
 }
