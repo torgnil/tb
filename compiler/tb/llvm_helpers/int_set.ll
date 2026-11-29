@@ -15,12 +15,24 @@ entry:
   ret i64 %hash
 }
 
+define private ptr @tb_int_set_alloc(i64 %bytes) {
+entry:
+  %storage = call ptr @malloc(i64 %bytes)
+  %failed = icmp eq ptr %storage, null
+  br i1 %failed, label %abort, label %done
+abort:
+  call void @abort()
+  unreachable
+done:
+  ret ptr %storage
+}
+
 define private ptr @tb_bootstrap_int_set_new() {
 entry:
-  %set = call ptr @malloc(i64 40)
-  %data = call ptr @malloc(i64 32)
-  %hashes = call ptr @malloc(i64 64)
-  %index.values = call ptr @malloc(i64 64)
+  %set = call ptr @tb_int_set_alloc(i64 40)
+  %data = call ptr @tb_int_set_alloc(i64 32)
+  %hashes = call ptr @tb_int_set_alloc(i64 64)
+  %index.values = call ptr @tb_int_set_alloc(i64 64)
   call void @llvm.memset.p0.i64(ptr %data, i8 0, i64 32, i1 false)
   call void @llvm.memset.p0.i64(ptr %hashes, i8 0, i64 64, i1 false)
   %len.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 0
@@ -136,9 +148,9 @@ grow:
   %new.index.bytes = mul i64 %new.index.cap64, 8
   %old.hashes = load ptr, ptr %hashes.ptr
   %old.index.values = load ptr, ptr %index.values.ptr
-  %new.data = call ptr @malloc(i64 %new.data.bytes)
-  %new.hashes = call ptr @malloc(i64 %new.index.bytes)
-  %new.index.values = call ptr @malloc(i64 %new.index.bytes)
+  %new.data = call ptr @tb_int_set_alloc(i64 %new.data.bytes)
+  %new.hashes = call ptr @tb_int_set_alloc(i64 %new.index.bytes)
+  %new.index.values = call ptr @tb_int_set_alloc(i64 %new.index.bytes)
   call void @llvm.memset.p0.i64(ptr %new.data, i8 0, i64 %new.data.bytes, i1 false)
   call void @llvm.memset.p0.i64(ptr %new.hashes, i8 0, i64 %new.index.bytes, i1 false)
   store i32 %new.cap, ptr %cap.ptr
