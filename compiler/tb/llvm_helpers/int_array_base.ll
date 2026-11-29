@@ -525,24 +525,15 @@ entry:
   %index.nonneg = select i1 %index.low, i64 0, i64 %index
   %index.high = icmp sgt i64 %index.nonneg, %len64
   %index.clamped64 = select i1 %index.high, i64 %len64, i64 %index.nonneg
-  %index.clamped = trunc i64 %index.clamped64 to i32
   %new.len = call i32 @tb_bootstrap_int_array_push(ptr %array, i64 0)
-  %old.last = sub i32 %new.len, 2
-  %need.shift = icmp sge i32 %old.last, %index.clamped
-  br label %loop.cond
-loop.cond:
-  %current = phi i32 [%old.last, %entry], [%prev.current, %loop.body]
-  %keep.loop = icmp sge i32 %current, %index.clamped
-  %can.loop = and i1 %need.shift, %keep.loop
-  br i1 %can.loop, label %loop.body, label %store
-loop.body:
-  %item = call i64 @tb_bootstrap_int_array_get(ptr %array, i32 %current)
-  %dest = add i32 %current, 1
-  call void @tb_bootstrap_int_array_set(ptr %array, i32 %dest, i64 %item)
-  %prev.current = sub i32 %current, 1
-  br label %loop.cond
-store:
-  call void @tb_bootstrap_int_array_set(ptr %array, i32 %index.clamped, i64 %value)
+  %data.ptr = getelementptr inbounds %tb_bootstrap_int_array, ptr %array, i32 0, i32 2
+  %data = load ptr, ptr %data.ptr
+  %slot = getelementptr inbounds i64, ptr %data, i64 %index.clamped64
+  %next = getelementptr inbounds i64, ptr %slot, i64 1
+  %tail = sub i64 %len64, %index.clamped64
+  %bytes = mul i64 %tail, 8
+  call void @llvm.memmove.p0.p0.i64(ptr %next, ptr %slot, i64 %bytes, i1 false)
+  store i64 %value, ptr %slot
   ret i32 %new.len
 }
 define private i64 @tb_bootstrap_int_array_pop(ptr %array) {
@@ -574,22 +565,16 @@ entry:
 empty:
   ret i64 0
 remove:
-  %index32 = trunc i64 %index to i32
-  %value = call i64 @tb_bootstrap_int_array_get(ptr %array, i32 %index32)
+  %data.ptr = getelementptr inbounds %tb_bootstrap_int_array, ptr %array, i32 0, i32 2
+  %data = load ptr, ptr %data.ptr
+  %slot = getelementptr inbounds i64, ptr %data, i64 %index
+  %value = load i64, ptr %slot
+  %next.index = add i64 %index, 1
+  %next = getelementptr inbounds i64, ptr %data, i64 %next.index
+  %tail = sub i64 %len64, %next.index
+  %bytes = mul i64 %tail, 8
+  call void @llvm.memmove.p0.p0.i64(ptr %slot, ptr %next, i64 %bytes, i1 false)
   %last.index = sub i32 %len, 1
-  %has.tail = icmp slt i32 %index32, %last.index
-  br i1 %has.tail, label %loop.cond, label %shrink
-loop.cond:
-  %current = phi i32 [%index32, %remove], [%next.current, %loop.body]
-  %keep.loop = icmp slt i32 %current, %last.index
-  br i1 %keep.loop, label %loop.body, label %shrink
-loop.body:
-  %src = add i32 %current, 1
-  %item = call i64 @tb_bootstrap_int_array_get(ptr %array, i32 %src)
-  call void @tb_bootstrap_int_array_set(ptr %array, i32 %current, i64 %item)
-  %next.current = add i32 %current, 1
-  br label %loop.cond
-shrink:
   store i32 %last.index, ptr %len.ptr
   ret i64 %value
 }
