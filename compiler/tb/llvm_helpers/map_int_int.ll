@@ -33,10 +33,10 @@ entry:
   %new.cap = add i32 %grown, 1
   %new.cap64 = zext i32 %new.cap to i64
   %key.bytes = mul i64 %new.cap64, 8
-  %keys.new = call ptr @malloc(i64 %key.bytes)
+  %keys.new = call ptr @tb_checked_alloc(i64 %key.bytes)
   %value.bytes = mul i64 %new.cap64, 8
-  %values.new = call ptr @malloc(i64 %value.bytes)
-  %states.new = call ptr @malloc(i64 %new.cap64)
+  %values.new = call ptr @tb_checked_alloc(i64 %value.bytes)
+  %states.new = call ptr @tb_checked_alloc(i64 %new.cap64)
   call void @llvm.memset.p0.i64(ptr %keys.new, i8 0, i64 %key.bytes, i1 false)
   call void @llvm.memset.p0.i64(ptr %values.new, i8 0, i64 %value.bytes, i1 false)
   call void @llvm.memset.p0.i64(ptr %states.new, i8 0, i64 %new.cap64, i1 false)
@@ -81,17 +81,17 @@ define private ptr __MAP_NEW_NAME__(i32 %len) {
 entry:
   %size.ptr = getelementptr __MAP_STRUCT__, ptr null, i32 1
   %size = ptrtoint ptr %size.ptr to i64
-  %map = call ptr @malloc(i64 %size)
+  %map = call ptr @tb_checked_alloc(i64 %size)
   %double.len = mul i32 %len, 2
   %requested.cap = add i32 %double.len, 1
   %small = icmp slt i32 %requested.cap, 8
   %cap = select i1 %small, i32 8, i32 %requested.cap
   %cap64 = zext i32 %cap to i64
   %key.bytes = mul i64 %cap64, 8
-  %keys = call ptr @malloc(i64 %key.bytes)
+  %keys = call ptr @tb_checked_alloc(i64 %key.bytes)
   %value.bytes = mul i64 %cap64, 8
-  %values = call ptr @malloc(i64 %value.bytes)
-  %states = call ptr @malloc(i64 %cap64)
+  %values = call ptr @tb_checked_alloc(i64 %value.bytes)
+  %states = call ptr @tb_checked_alloc(i64 %cap64)
   call void @llvm.memset.p0.i64(ptr %keys, i8 0, i64 %key.bytes, i1 false)
   call void @llvm.memset.p0.i64(ptr %values, i8 0, i64 %value.bytes, i1 false)
   call void @llvm.memset.p0.i64(ptr %states, i8 0, i64 %cap64, i1 false)
