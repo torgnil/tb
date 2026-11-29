@@ -9,15 +9,19 @@ invalid.length:
 allocate.object:
   %array = call ptr @malloc(i64 24)
   %array.null = icmp eq ptr %array, null
-  br i1 %array.null, label %array.failed, label %allocate.data
+  br i1 %array.null, label %array.failed, label %check.empty
 array.failed:
   call void @abort()
   unreachable
+check.empty:
+  %is.empty = icmp eq i32 %len, 0
+  br i1 %is.empty, label %empty, label %allocate.data
+empty:
+  call void @llvm.memset.p0.i64(ptr %array, i8 0, i64 24, i1 false)
+  ret ptr %array
 allocate.data:
-  %len64 = sext i32 %len to i64
-  %has.items = icmp sgt i32 %len, 0
-  %alloc.len64 = select i1 %has.items, i64 %len64, i64 1
-  %bytes = mul i64 %alloc.len64, 8
+  %len64 = zext i32 %len to i64
+  %bytes = mul i64 %len64, 8
   %data = call ptr @malloc(i64 %bytes)
   %data.null = icmp eq ptr %data, null
   br i1 %data.null, label %data.failed, label %allocate.owned
@@ -26,7 +30,7 @@ data.failed:
   call void @abort()
   unreachable
 allocate.owned:
-  %owned = call ptr @malloc(i64 %alloc.len64)
+  %owned = call ptr @malloc(i64 %len64)
   %owned.null = icmp eq ptr %owned, null
   br i1 %owned.null, label %owned.failed, label %initialize
 owned.failed:
@@ -36,14 +40,13 @@ owned.failed:
   unreachable
 initialize:
   call void @llvm.memset.p0.i64(ptr %data, i8 0, i64 %bytes, i1 false)
-  call void @llvm.memset.p0.i64(ptr %owned, i8 0, i64 %alloc.len64, i1 false)
+  call void @llvm.memset.p0.i64(ptr %owned, i8 0, i64 %len64, i1 false)
   %len.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 0
   %cap.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 1
   %data.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 2
   %owned.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 3
   store i32 %len, ptr %len.ptr
-  %cap32 = trunc i64 %alloc.len64 to i32
-  store i32 %cap32, ptr %cap.ptr
+  store i32 %len, ptr %cap.ptr
   store ptr %data, ptr %data.ptr
   store ptr %owned, ptr %owned.ptr
   ret ptr %array
