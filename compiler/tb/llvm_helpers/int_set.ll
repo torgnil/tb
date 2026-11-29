@@ -118,6 +118,9 @@ entry:
   ret void
 }
 
+declare i32 @llvm.sadd.sat.i32(i32, i32)
+declare i32 @llvm.uadd.sat.i32(i32, i32)
+
 define private void @tb_bootstrap_int_set_reserve_for_add(ptr %set) {
 entry:
   %len.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 0
@@ -130,20 +133,26 @@ entry:
   %cap = load i32, ptr %cap.ptr
   %data = load ptr, ptr %data.ptr
   %index.cap = load i32, ptr %index.cap.ptr
+  %at.limit = icmp eq i32 %len, 2147483647
+  br i1 %at.limit, label %length.failed, label %check.capacity
+length.failed:
+  call void @abort()
+  unreachable
+check.capacity:
+  ; Twice a valid length fits in an unsigned i32, as does the hash capacity.
   %next.len = add i32 %len, 1
   %next.used.twice = mul i32 %next.len, 2
-  %has.index.capacity = icmp slt i32 %next.used.twice, %index.cap
+  %has.index.capacity = icmp ult i32 %next.used.twice, %index.cap
   %has.data.capacity = icmp slt i32 %len, %cap
   %has.capacity = and i1 %has.index.capacity, %has.data.capacity
   br i1 %has.capacity, label %done, label %grow
 grow:
-  %cap.doubled = mul i32 %cap, 2
+  %cap.doubled = call i32 @llvm.sadd.sat.i32(i32 %cap, i32 %cap)
   %new.cap = select i1 %has.data.capacity, i32 %cap, i32 %cap.doubled
-  %index.cap.is_zero = icmp eq i32 %index.cap, 0
-  %index.doubled = mul i32 %index.cap, 2
+  %index.doubled = call i32 @llvm.uadd.sat.i32(i32 %index.cap, i32 %index.cap)
   %new.index.cap = select i1 %has.index.capacity, i32 %index.cap, i32 %index.doubled
   %new.cap64 = sext i32 %new.cap to i64
-  %new.index.cap64 = sext i32 %new.index.cap to i64
+  %new.index.cap64 = zext i32 %new.index.cap to i64
   %new.data.bytes = mul i64 %new.cap64, 8
   %new.index.bytes = mul i64 %new.index.cap64, 8
   %old.hashes = load ptr, ptr %hashes.ptr
