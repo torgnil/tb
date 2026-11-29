@@ -234,7 +234,12 @@ entry:
   %data.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 2
   %index.cap.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 3
   %hashes.ptr.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 4
-  %present = call i1 @tb_bootstrap_int_set_contains(ptr %set, i64 %value)
+  %hashes = load ptr, ptr %hashes.ptr.ptr
+  %hash = call i64 @tb_bootstrap_int_set_hash(i64 %value)
+  %slot = call i64 @tb_bootstrap_int_set_find_slot(ptr %set, i64 %hash, i64 %value)
+  %hash.slot = getelementptr inbounds i64, ptr %hashes, i64 %slot
+  %stored.hash = load i64, ptr %hash.slot
+  %present = icmp ne i64 %stored.hash, 0
   br i1 %present, label %find.data, label %absent
 find.data:
   %len = load i32, ptr %len.ptr
@@ -270,24 +275,42 @@ shift.done:
   store i64 0, ptr %last.slot
   %next.len = sub i32 %len, 1
   store i32 %next.len, ptr %len.ptr
-  %hashes.ptr = load ptr, ptr %hashes.ptr.ptr
   %index.cap = load i32, ptr %index.cap.ptr
-  %index.cap64 = zext i32 %index.cap to i64
-  %hash.bytes = mul i64 %index.cap64, 8
-  call void @llvm.memset.p0.i64(ptr %hashes.ptr, i8 0, i64 %hash.bytes, i1 false)
-  br label %rebuild.loop
-rebuild.loop:
-  %rebuild.index = phi i32 [0, %shift.done], [%rebuild.next, %rebuild.body]
-  %has.items = icmp slt i32 %rebuild.index, %next.len
-  br i1 %has.items, label %rebuild.body, label %removed
-rebuild.body:
-  %rebuild.slot = getelementptr inbounds i64, ptr %data, i32 %rebuild.index
-  %rebuild.value = load i64, ptr %rebuild.slot
-  %rebuild.hash = call i64 @tb_bootstrap_int_set_hash(i64 %rebuild.value)
-  call void @tb_bootstrap_int_set_insert_index(ptr %set, i64 %rebuild.hash, i64 %rebuild.value)
-  %rebuild.next = add i32 %rebuild.index, 1
-  br label %rebuild.loop
+  %capacity = zext i32 %index.cap to i64
+  %values.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 5
+  %values = load ptr, ptr %values.ptr
+  br label %scan
+scan:
+  %hole = phi i64 [%slot, %shift.done], [%next.hole, %advance]
+  %previous = phi i64 [%slot, %shift.done], [%current, %advance]
+  %next = add i64 %previous, 1
+  %at.end = icmp eq i64 %next, %capacity
+  %current = select i1 %at.end, i64 0, i64 %next
+  %current.hash.slot = getelementptr inbounds i64, ptr %hashes, i64 %current
+  %current.hash = load i64, ptr %current.hash.slot
+  %empty = icmp eq i64 %current.hash, 0
+  br i1 %empty, label %removed, label %check.path
+check.path:
+  ; In circular order from home, move the entry if the hole precedes it.
+  %home = urem i64 %current.hash, %capacity
+  %hole.offset = sub i64 %hole, %home
+  %current.offset = sub i64 %current, %home
+  %crosses.hole = icmp ult i64 %hole.offset, %current.offset
+  br i1 %crosses.hole, label %move, label %advance
+move:
+  %dest.hash = getelementptr inbounds i64, ptr %hashes, i64 %hole
+  store i64 %current.hash, ptr %dest.hash
+  %source.value = getelementptr inbounds i64, ptr %values, i64 %current
+  %item = load i64, ptr %source.value
+  %dest.value = getelementptr inbounds i64, ptr %values, i64 %hole
+  store i64 %item, ptr %dest.value
+  br label %advance
+advance:
+  %next.hole = phi i64 [%hole, %check.path], [%current, %move]
+  br label %scan
 removed:
+  %final.hole = getelementptr inbounds i64, ptr %hashes, i64 %hole
+  store i64 0, ptr %final.hole
   ret i1 true
 absent:
   ret i1 false
