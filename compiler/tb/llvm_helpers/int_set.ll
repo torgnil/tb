@@ -144,46 +144,49 @@ check.capacity:
   %next.used.twice = mul i32 %next.len, 2
   %has.index.capacity = icmp ult i32 %next.used.twice, %index.cap
   %has.data.capacity = icmp slt i32 %len, %cap
-  %has.capacity = and i1 %has.index.capacity, %has.data.capacity
-  br i1 %has.capacity, label %done, label %grow
-grow:
-  %cap.doubled = call i32 @llvm.sadd.sat.i32(i32 %cap, i32 %cap)
-  %new.cap = select i1 %has.data.capacity, i32 %cap, i32 %cap.doubled
-  %index.doubled = call i32 @llvm.uadd.sat.i32(i32 %index.cap, i32 %index.cap)
-  %new.index.cap = select i1 %has.index.capacity, i32 %index.cap, i32 %index.doubled
-  %new.cap64 = sext i32 %new.cap to i64
-  %new.index.cap64 = zext i32 %new.index.cap to i64
+  br i1 %has.data.capacity, label %check.index, label %grow.data
+grow.data:
+  %new.cap = call i32 @llvm.sadd.sat.i32(i32 %cap, i32 %cap)
+  %new.cap64 = zext i32 %new.cap to i64
   %new.data.bytes = mul i64 %new.cap64, 8
+  %new.data = call ptr @realloc(ptr %data, i64 %new.data.bytes)
+  %data.failed = icmp eq ptr %new.data, null
+  br i1 %data.failed, label %allocation.failed, label %store.data
+allocation.failed:
+  call void @abort()
+  unreachable
+store.data:
+  store ptr %new.data, ptr %data.ptr
+  store i32 %new.cap, ptr %cap.ptr
+  br label %check.index
+check.index:
+  br i1 %has.index.capacity, label %done, label %grow.index
+grow.index:
+  %new.index.cap = call i32 @llvm.uadd.sat.i32(i32 %index.cap, i32 %index.cap)
+  %new.index.cap64 = zext i32 %new.index.cap to i64
   %new.index.bytes = mul i64 %new.index.cap64, 8
   %old.hashes = load ptr, ptr %hashes.ptr
   %old.index.values = load ptr, ptr %index.values.ptr
-  %new.data = call ptr @tb_int_set_alloc(i64 %new.data.bytes)
   %new.hashes = call ptr @tb_int_set_alloc(i64 %new.index.bytes)
   %new.index.values = call ptr @tb_int_set_alloc(i64 %new.index.bytes)
-  call void @llvm.memset.p0.i64(ptr %new.data, i8 0, i64 %new.data.bytes, i1 false)
   call void @llvm.memset.p0.i64(ptr %new.hashes, i8 0, i64 %new.index.bytes, i1 false)
-  store i32 %new.cap, ptr %cap.ptr
-  store ptr %new.data, ptr %data.ptr
   store i32 %new.index.cap, ptr %index.cap.ptr
   store ptr %new.hashes, ptr %hashes.ptr
   store ptr %new.index.values, ptr %index.values.ptr
-  %len64 = sext i32 %len to i64
-  %old.data.bytes = mul i64 %len64, 8
-  call void @llvm.memcpy.p0.p0.i64(ptr %new.data, ptr %data, i64 %old.data.bytes, i1 false)
+  %elements = load ptr, ptr %data.ptr
   br label %rehash.loop
 rehash.loop:
-  %rehash.index = phi i32 [0, %grow], [%rehash.next.index, %rehash.body]
+  %rehash.index = phi i32 [0, %grow.index], [%rehash.next.index, %rehash.body]
   %rehash.more = icmp slt i32 %rehash.index, %len
   br i1 %rehash.more, label %rehash.body, label %grow.done
 rehash.body:
-  %value.slot = getelementptr inbounds i64, ptr %data, i32 %rehash.index
+  %value.slot = getelementptr inbounds i64, ptr %elements, i32 %rehash.index
   %value = load i64, ptr %value.slot
   %hash = call i64 @tb_bootstrap_int_set_hash(i64 %value)
   call void @tb_bootstrap_int_set_insert_index(ptr %set, i64 %hash, i64 %value)
   %rehash.next.index = add i32 %rehash.index, 1
   br label %rehash.loop
 grow.done:
-  call void @free(ptr %data)
   call void @free(ptr %old.hashes)
   call void @free(ptr %old.index.values)
   ret void
