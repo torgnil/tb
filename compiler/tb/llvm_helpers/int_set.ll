@@ -255,25 +255,14 @@ find.next.block:
   %find.next = add i32 %find.index, 1
   br label %find.loop
 shift.start:
-  %shift.index = add i32 %find.index, 1
-  br label %shift.loop
-shift.loop:
-  %current.index = phi i32 [%shift.index, %shift.start], [%next.shift.index, %shift.body]
-  %has.more = icmp slt i32 %current.index, %len
-  br i1 %has.more, label %shift.body, label %shift.done
-shift.body:
-  %previous.index = sub i32 %current.index, 1
-  %current.slot = getelementptr inbounds i64, ptr %data, i32 %current.index
-  %previous.slot = getelementptr inbounds i64, ptr %data, i32 %previous.index
-  %current.value = load i64, ptr %current.slot
-  store i64 %current.value, ptr %previous.slot
-  %next.shift.index = add i32 %current.index, 1
-  br label %shift.loop
-shift.done:
-  %last.index = sub i32 %len, 1
-  %last.slot = getelementptr inbounds i64, ptr %data, i32 %last.index
-  store i64 0, ptr %last.slot
   %next.len = sub i32 %len, 1
+  %tail = sub i32 %next.len, %find.index
+  %tail64 = zext i32 %tail to i64
+  %bytes = mul i64 %tail64, 8
+  %source = getelementptr inbounds i64, ptr %find.slot, i64 1
+  call void @llvm.memmove.p0.p0.i64(ptr %find.slot, ptr %source, i64 %bytes, i1 false)
+  %last.slot = getelementptr inbounds i64, ptr %data, i32 %next.len
+  store i64 0, ptr %last.slot
   store i32 %next.len, ptr %len.ptr
   %index.cap = load i32, ptr %index.cap.ptr
   %capacity = zext i32 %index.cap to i64
@@ -281,8 +270,8 @@ shift.done:
   %values = load ptr, ptr %values.ptr
   br label %scan
 scan:
-  %hole = phi i64 [%slot, %shift.done], [%next.hole, %advance]
-  %previous = phi i64 [%slot, %shift.done], [%current, %advance]
+  %hole = phi i64 [%slot, %shift.start], [%next.hole, %advance]
+  %previous = phi i64 [%slot, %shift.start], [%current, %advance]
   %next = add i64 %previous, 1
   %at.end = icmp eq i64 %next, %capacity
   %current = select i1 %at.end, i64 0, i64 %next
