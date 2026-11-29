@@ -397,17 +397,6 @@ append:
   store i32 %next.len, ptr %len.ptr
   ret i32 %next.len
 }
-define private void @tb_string_array_move_slots(ptr %data, ptr %owned, i64 %from, i64 %to, i64 %count) {
-entry:
-  %source = getelementptr inbounds ptr, ptr %data, i64 %from
-  %dest = getelementptr inbounds ptr, ptr %data, i64 %to
-  %bytes = mul i64 %count, 8
-  call void @llvm.memmove.p0.p0.i64(ptr %dest, ptr %source, i64 %bytes, i1 false)
-  %source.flags = getelementptr inbounds i8, ptr %owned, i64 %from
-  %dest.flags = getelementptr inbounds i8, ptr %owned, i64 %to
-  call void @llvm.memmove.p0.p0.i64(ptr %dest.flags, ptr %source.flags, i64 %count, i1 false)
-  ret void
-}
 define private void @tb_bootstrap_string_array_insert(ptr %array, i64 %index, ptr %value, i1 %is_owned) {
 entry:
   %len.ptr = getelementptr inbounds %tb_bootstrap_string_array, ptr %array, i32 0, i32 0
@@ -425,7 +414,7 @@ entry:
   %owned = load ptr, ptr %owned.ptr
   %to = add i64 %index.clamped, 1
   %tail = sub i64 %len64, %index.clamped
-  call void @tb_string_array_move_slots(ptr %data, ptr %owned, i64 %index.clamped, i64 %to, i64 %tail)
+  call void @tb_array_move_owned_slots(ptr %data, ptr %owned, i64 %index.clamped, i64 %to, i64 %tail)
   %insert.slot = getelementptr inbounds ptr, ptr %data, i32 %index32
   store ptr %value, ptr %insert.slot
   %insert.owned.byte = zext i1 %is_owned to i8
@@ -694,7 +683,7 @@ selected:
   %last.index = sub i32 %len, 1
   %from = add i64 %index, 1
   %tail = sub i64 %len64, %from
-  call void @tb_string_array_move_slots(ptr %data, ptr %owned, i64 %from, i64 %index, i64 %tail)
+  call void @tb_array_move_owned_slots(ptr %data, ptr %owned, i64 %from, i64 %index, i64 %tail)
   %last.slot = getelementptr inbounds ptr, ptr %data, i32 %last.index
   store ptr null, ptr %last.slot
   %last.owned.slot = getelementptr inbounds i8, ptr %owned, i32 %last.index
