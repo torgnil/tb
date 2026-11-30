@@ -230,15 +230,10 @@ entry:
   %len.ptr = getelementptr inbounds __MAP_STRUCT__, ptr %map, i32 0, i32 0
   %len = load i32, ptr %len.ptr
   %cap.ptr = getelementptr inbounds __MAP_STRUCT__, ptr %map, i32 0, i32 1
-  %cap = load i32, ptr %cap.ptr
-  %needs.grow = call i1 @tb_map_needs_growth(i32 %len, i32 %cap)
-  br i1 %needs.grow, label %grow, label %probe.setup
-grow:
-  call void __MAP_GROW_NAME__(ptr %map)
+  %hash = call i64 __MAP_KEY_HASH_NAME__(ptr %key)
   br label %probe.setup
 probe.setup:
-  %cap.ptr.reload = getelementptr inbounds __MAP_STRUCT__, ptr %map, i32 0, i32 1
-  %cap.reload = load i32, ptr %cap.ptr.reload
+  %cap = load i32, ptr %cap.ptr
   %keys.ptr = getelementptr inbounds __MAP_STRUCT__, ptr %map, i32 0, i32 2
   %keys = load ptr, ptr %keys.ptr
   %values.ptr = getelementptr inbounds __MAP_STRUCT__, ptr %map, i32 0, i32 3
@@ -249,8 +244,7 @@ probe.setup:
   %states = load ptr, ptr %states.ptr
   %order.ptr = getelementptr inbounds __MAP_STRUCT__, ptr %map, i32 0, i32 6
   %order = load ptr, ptr %order.ptr
-  %hash = call i64 __MAP_KEY_HASH_NAME__(ptr %key)
-  %cap64 = zext i32 %cap.reload to i64
+  %cap64 = zext i32 %cap to i64
   %slot64 = urem i64 %hash, %cap64
   %slot = trunc i64 %slot64 to i32
   br label %probe
@@ -259,7 +253,7 @@ probe:
   %state.slot = getelementptr inbounds i8, ptr %states, i32 %index
   %state = load i8, ptr %state.slot
   %is.empty = icmp eq i8 %state, 0
-  br i1 %is.empty, label %insert, label %check
+  br i1 %is.empty, label %check.capacity, label %check
 check:
   %key.slot = getelementptr inbounds ptr, ptr %keys, i32 %index
   %key.value = load ptr, ptr %key.slot
@@ -272,6 +266,12 @@ update:
   %owned.byte = zext i1 %is_owned to i8
   store i8 %owned.byte, ptr %owned.slot
   ret void
+check.capacity:
+  %needs.grow = call i1 @tb_map_needs_growth(i32 %len, i32 %cap)
+  br i1 %needs.grow, label %grow, label %insert
+grow:
+  call void __MAP_GROW_NAME__(ptr %map)
+  br label %probe.setup
 insert:
   %key.copy = call ptr __MAP_KEY_CLONE_NAME__(ptr %key)
   %key.slot.insert = getelementptr inbounds ptr, ptr %keys, i32 %index
@@ -282,15 +282,14 @@ insert:
   %owned.byte.insert = zext i1 %is_owned to i8
   store i8 %owned.byte.insert, ptr %owned.slot.insert
   store i8 1, ptr %state.slot
-  %len.old = load i32, ptr %len.ptr
-  %order.slot = getelementptr inbounds i32, ptr %order, i32 %len.old
+  %order.slot = getelementptr inbounds i32, ptr %order, i32 %len
   store i32 %index, ptr %order.slot
-  %len.new = add i32 %len.old, 1
+  %len.new = add i32 %len, 1
   store i32 %len.new, ptr %len.ptr
   ret void
 step:
   %next.raw = add i32 %index, 1
-  %wrap = icmp eq i32 %next.raw, %cap.reload
+  %wrap = icmp eq i32 %next.raw, %cap
   %next.index = select i1 %wrap, i32 0, i32 %next.raw
   br label %probe
 }
