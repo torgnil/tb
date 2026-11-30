@@ -3,6 +3,12 @@ entry:
   %size.ptr = getelementptr __MAP_STRUCT__, ptr null, i32 1
   %size = ptrtoint ptr %size.ptr to i64
   %map = call ptr @tb_checked_alloc(i64 %size)
+  %empty = icmp eq i32 %len, 0
+  br i1 %empty, label %empty.map, label %allocate.tables
+empty.map:
+  store __MAP_STRUCT__ zeroinitializer, ptr %map
+  ret ptr %map
+allocate.tables:
   %len64 = sext i32 %len to i64
   %key.bytes = mul i64 %len64, 8
   %keys = call ptr @tb_checked_alloc(i64 %key.bytes)
