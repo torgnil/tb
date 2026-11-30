@@ -141,6 +141,12 @@ loop.step:
 done:
   ret void
 insert:
+  %at.limit = icmp eq i32 %len, 2147483647
+  br i1 %at.limit, label %length.overflow, label %grow
+length.overflow:
+  call void @abort()
+  unreachable
+grow:
   %next.len = add i32 %len, 1
   %next.len64 = sext i32 %next.len to i64
   %key.bytes = mul i64 %next.len64, 8
