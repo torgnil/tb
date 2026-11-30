@@ -31,8 +31,7 @@ define private void __MAP_GROW_NAME__(ptr %map) {
 entry:
   %cap.ptr = getelementptr inbounds __MAP_STRUCT__, ptr %map, i32 0, i32 1
   %old.cap = load i32, ptr %cap.ptr
-  %grown = mul i32 %old.cap, 2
-  %new.cap = add i32 %grown, 1
+  %new.cap = call i32 @tb_map_capacity(i32 %old.cap)
   %new.cap64 = zext i32 %new.cap to i64
   %key.bytes = mul i64 %new.cap64, 8
   %keys.new = call ptr @tb_checked_alloc(i64 %key.bytes)
@@ -103,10 +102,7 @@ entry:
   %size.ptr = getelementptr __MAP_STRUCT__, ptr null, i32 1
   %size = ptrtoint ptr %size.ptr to i64
   %map = call ptr @tb_checked_alloc(i64 %size)
-  %double.len = mul i32 %len, 2
-  %requested.cap = add i32 %double.len, 1
-  %small = icmp slt i32 %requested.cap, 8
-  %cap = select i1 %small, i32 8, i32 %requested.cap
+  %cap = call i32 @tb_map_capacity(i32 %len)
   %cap64 = zext i32 %cap to i64
   %key.bytes = mul i64 %cap64, 8
   %keys = call ptr @tb_checked_alloc(i64 %key.bytes)
@@ -235,10 +231,7 @@ entry:
   %len = load i32, ptr %len.ptr
   %cap.ptr = getelementptr inbounds __MAP_STRUCT__, ptr %map, i32 0, i32 1
   %cap = load i32, ptr %cap.ptr
-  %next.len = add i32 %len, 1
-  %load.left = mul i32 %next.len, 10
-  %load.right = mul i32 %cap, 7
-  %needs.grow = icmp sgt i32 %load.left, %load.right
+  %needs.grow = call i1 @tb_map_needs_growth(i32 %len, i32 %cap)
   br i1 %needs.grow, label %grow, label %probe.setup
 grow:
   call void __MAP_GROW_NAME__(ptr %map)
