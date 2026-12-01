@@ -1155,8 +1155,12 @@ ParseResult parse_statement(Token[] tokens, int index):
 
 record RecordTemplate(string name, string[] parameters, Token[] fields, int start, int end, string module_id, bool is_private);
 
-bool has_record_templates(Token[] tokens):
+bool needs_record_specialization(Token[] tokens):
     for (int i = 0; i + 2 < tokens.length(); i++):
+        if (token_is(tokens[i], 'IDENTIFIER', 'Entry') && token_is(tokens[i + 1], 'SYMBOL', '<')):
+            return true
+        if (token_is(tokens[i], 'IDENTIFIER', 'entries') && token_is(tokens[i + 1], 'SYMBOL', '(')):
+            return true
         if (tokens[i].value == 'record' && tokens[i].kind == 'KEYWORD' && tokens[i + 2].value == '<'):
             return true
     return false
@@ -1237,7 +1241,7 @@ string instantiate_record_type(string type_name, RecordTemplate[] templates, map
     RecordTemplate definition = templates[by_name[base]]
     if (args.length() != definition.parameters.length()):
         throw parser_error(origin, base + ' expects ' + definition.parameters.length().to_string() + ' type parameter(s)')
-    if (definition.module_id == '<builtin:maps>' && base == 'Entry'):
+    if (base == 'Entry'):
         for (int i = 0; i < args.length(); i++):
             args[i] = entry_storage_type(args[i], integer_enums)
     string concrete = specialized_record_name(base, args)
@@ -1282,8 +1286,8 @@ Token[] specialize_record_tokens(Token[] tokens):
     for (int i = 0; i + 2 < tokens.length(); i++):
         if (tokens[i].kind == 'MODULE'):
             module_id = tokens[i].value
-            if (module_id == '<builtin:maps>'):
-                map_entries = true
+        if (token_is(tokens[i], 'IDENTIFIER', 'entries') && token_is(tokens[i + 1], 'SYMBOL', '(')):
+            map_entries = true
         if (token_is(tokens[i], 'KEYWORD', 'enum')):
             Node enumeration = parse_enum_declaration(tokens, i).node
             if (!enumeration.children.is_empty() && enumeration.children[0].value.contains('=')):
@@ -1318,6 +1322,8 @@ Token[] specialize_record_tokens(Token[] tokens):
             j += 1
         while (tokens[j].kind == 'NEWLINE'):
             j += 1
+        if (name.value == 'Entry'):
+            throw parser_error(name, 'Entry is a built-in generic record')
         if (by_name.contains(name.value)):
             throw parser_error(name, 'duplicate generic record')
         by_name[name.value] = templates.length()
@@ -1334,6 +1340,8 @@ Token[] specialize_record_tokens(Token[] tokens):
             template_index += 1
         else:
             body.push(tokens[i])
+    by_name['Entry'] = templates.length()
+    templates.push(RecordTemplate('Entry', ['K', 'V'], lex_source('(K key, V value)'), 0, 0, '', false))
     map<string, bool> declared = {}
     map<string, bool> helpers = {}
     Token[] prefix = []
@@ -1396,8 +1404,11 @@ Token[] specialize_record_tokens(Token[] tokens):
     return prefix
 
 Node parse_program(Token[] tokens):
-    if (has_record_templates(tokens)):
-        return parse_program(specialize_record_tokens(tokens))
+    if (needs_record_specialization(tokens)):
+        return parse_specialized_program(specialize_record_tokens(tokens))
+    return parse_specialized_program(tokens)
+
+Node parse_specialized_program(Token[] tokens):
     Node[] statements = []
     int current = skip_statement_separators(tokens, 0)
 
