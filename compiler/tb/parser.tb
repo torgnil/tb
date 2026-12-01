@@ -462,7 +462,7 @@ TypeParseResult parse_type_info(Token[] tokens, int index):
             else:
                 throw parser_error(token_at(tokens, current), 'expected symbol >')
         result = result + '<' + join_type_strings(inner_types, ', ') + '>'
-    while (current + 1 < tokens.length()):
+    while (pending_closers == 0 && current + 1 < tokens.length()):
         if (!token_is(token_at(tokens, current), 'SYMBOL', '[')):
             break
         if (!token_is(token_at(tokens, current + 1), 'SYMBOL', ']')):
@@ -1153,7 +1153,247 @@ ParseResult parse_statement(Token[] tokens, int index):
 
     return parse_expression_statement(tokens, index)
 
+record RecordTemplate(string name, string[] parameters, Token[] fields, int start, int end, string module_id, bool is_private);
+
+bool has_record_templates(Token[] tokens):
+    for (int i = 0; i + 2 < tokens.length(); i++):
+        if (tokens[i].value == 'record' && tokens[i].kind == 'KEYWORD' && tokens[i + 2].value == '<'):
+            return true
+    return false
+
+string specialized_record_name(string name, string[] args, bool legacy_entries):
+    if (legacy_entries && name == 'Entry' && args.length() == 2 && args[1] == 'int'):
+        if (args[0] == 'string'):
+            return 'MapEntry'
+        if (args[0] == 'int'):
+            return 'IntMapEntry'
+    string result = '__tb_record_' + name.length().to_string() + '_' + name
+    for (string arg : args):
+        result += '_' + arg.length().to_string() + '_'
+        for (int i = 0; i < arg.length(); i++):
+            string ch = arg[i]
+            if (ch == '_'):
+                result += '_u'
+            else if (ch == '['):
+                result += '_a'
+            else if (ch == ']'):
+                result += '_b'
+            else if (ch == '<'):
+                result += '_l'
+            else if (ch == '>'):
+                result += '_r'
+            else if (ch == ','):
+                result += '_c'
+            else if (ch != ' '):
+                result += ch
+    return result
+
+void append_generic_source(Token[] result, string source, bool multiline):
+    Token[] generated = lex_source(source)
+    for (Token token : generated):
+        if (token.kind != 'EOF' && (multiline || token.kind != 'NEWLINE')):
+            result.push(token)
+
+string entry_storage_type(string type_name, map<string, bool> integer_enums):
+    if (integer_enums.is_empty()):
+        return type_name
+    Token[] parts = lex_source(type_name)
+    string result = ''
+    for (Token part : parts):
+        if (part.kind == 'IDENTIFIER' && integer_enums.contains(part.value)):
+            result += 'int'
+        else if (part.kind != 'NEWLINE' && part.kind != 'EOF'):
+            result += part.value
+            if (part.value == ','):
+                result += ' '
+    return result
+
+# Resolve a complete type recursively so a nested specialization uses the same
+# concrete record identity in a field, constructor, or function signature.
+string instantiate_record_type(string type_name, RecordTemplate[] templates, map<string, int> by_name, map<string, bool> declared, map<string, bool> integer_enums, Token[] prefix, Token origin, int depth):
+    if (depth > 64):
+        throw parser_error(origin, 'generic record nesting exceeds 64 levels')
+    int opening = type_name.index_of('<')
+    if (opening < 0):
+        return type_name
+    string base = type_name.substring(0, opening)
+    int start = opening + 1
+    int nesting = 0
+    string[] args = []
+    int end = start
+    while (end < type_name.length()):
+        string ch = type_name[end]
+        if (nesting == 0 && (ch == ',' || ch == '>')):
+            string arg = type_name.substring(start, end).trim()
+            args.push(instantiate_record_type(arg, templates, by_name, declared, integer_enums, prefix, origin, depth + 1))
+            if (ch == '>'):
+                break
+            start = end + 1
+        else if (ch == '<'):
+            nesting += 1
+        else if (ch == '>'):
+            nesting -= 1
+        end += 1
+    string suffix = type_name.substring(end + 1)
+    if (!by_name.contains(base)):
+        return base + '<' + join_type_strings(args, ', ') + '>' + suffix
+    RecordTemplate definition = templates[by_name[base]]
+    if (args.length() != definition.parameters.length()):
+        throw parser_error(origin, base + ' expects ' + definition.parameters.length().to_string() + ' type parameter(s)')
+    if (definition.module_id == '<builtin:maps>' && base == 'Entry'):
+        for (int i = 0; i < args.length(); i++):
+            args[i] = entry_storage_type(args[i], integer_enums)
+    string concrete = specialized_record_name(base, args, definition.module_id == '<builtin:maps>')
+    if (!declared.contains(concrete)):
+        declared[concrete] = true
+        string[] fields = []
+        int f = 1
+        while (definition.fields[f].value != ')'):
+            TypeParseResult field = parse_type_info(definition.fields, f)
+            string substituted = ''
+            for (int k = f; k < field.next_index; k++):
+                string part = definition.fields[k].value
+                int param = definition.parameters.index_of(part)
+                if (param >= 0):
+                    part = args[param]
+                substituted += part
+            string resolved = instantiate_record_type(substituted, templates, by_name, declared, integer_enums, prefix, origin, depth + 1)
+            fields.push(resolved + ' ' + definition.fields[field.next_index].value)
+            f = field.next_index + 1
+            if (definition.fields[f].value == ','):
+                f += 1
+        prefix.push(Token('MODULE', definition.module_id, origin.line, origin.column))
+        string keyword = 'record '
+        if (definition.is_private):
+            keyword = 'private record '
+        append_generic_source(prefix, keyword + concrete + '(' + join_type_strings(fields, ', ') + ');', true)
+    return concrete + suffix
+
+Token[] specialize_record_tokens(Token[] tokens):
+    RecordTemplate[] templates = []
+    map<string, int> by_name = {}
+    map<string, bool> integer_enums = {}
+    bool map_entries = false
+    string module_id = ''
+    for (int i = 0; i + 2 < tokens.length(); i++):
+        if (tokens[i].kind == 'MODULE'):
+            module_id = tokens[i].value
+            if (module_id == '<builtin:maps>'):
+                map_entries = true
+        if (token_is(tokens[i], 'KEYWORD', 'enum')):
+            Node enumeration = parse_enum_declaration(tokens, i).node
+            if (!enumeration.children.is_empty() && enumeration.children[0].value.contains('=')):
+                integer_enums[enumeration.value] = true
+        if (!token_is(tokens[i], 'KEYWORD', 'record') || tokens[i + 2].value != '<'):
+            continue
+        Token name = tokens[i + 1]
+        int j = i + 3
+        string[] params = []
+        while (true):
+            if (tokens[j].kind != 'IDENTIFIER' || params.contains(tokens[j].value)):
+                throw parser_error(tokens[j], 'expected distinct type parameter')
+            params.push(tokens[j].value)
+            j += 1
+            if (!token_is(tokens[j], 'SYMBOL', ',')):
+                break
+            j += 1
+        j = expect_symbol(tokens, j, '>')
+        int start = j
+        j = expect_symbol(tokens, j, '(')
+        while (!token_is(tokens[j], 'SYMBOL', ')')):
+            j = type_end(tokens, j)
+            if (tokens[j].kind != 'IDENTIFIER'):
+                throw parser_error(tokens[j], 'expected record field name')
+            j += 1
+            if (!token_is(tokens[j], 'SYMBOL', ',')):
+                break
+            j += 1
+        j = expect_symbol(tokens, j, ')')
+        Token[] fields = tokens[start:j]
+        if (token_is(tokens[j], 'SYMBOL', ';')):
+            j += 1
+        while (tokens[j].kind == 'NEWLINE'):
+            j += 1
+        if (by_name.contains(name.value)):
+            throw parser_error(name, 'duplicate generic record')
+        by_name[name.value] = templates.length()
+        int declaration_start = i
+        bool is_private = i > 0 && token_is(tokens[i - 1], 'KEYWORD', 'private')
+        if (is_private):
+            declaration_start -= 1
+        templates.push(RecordTemplate(name.value, params, fields, declaration_start, j, module_id, is_private))
+    Token[] body = []
+    int template_index = 0
+    for (int i = 0; i < tokens.length(); i++):
+        if (template_index < templates.length() && i == templates[template_index].start):
+            i = templates[template_index].end - 1
+            template_index += 1
+        else:
+            body.push(tokens[i])
+    map<string, bool> declared = {}
+    map<string, bool> helpers = {}
+    Token[] prefix = []
+    Token[] rewritten = []
+    for (int i = 0; i + 1 < body.length(); i++):
+        Token token = body[i]
+        bool is_map = map_entries && token_is(token, 'IDENTIFIER', 'map')
+        if ((!is_map && (token.kind != 'IDENTIFIER' || !by_name.contains(token.value))) || !token_is(body[i + 1], 'SYMBOL', '<')):
+            rewritten.push(token)
+            continue
+        int j = i + 2
+        string[] args = []
+        int pending = 0
+        while (true):
+            TypeParseResult part = parse_type_info(body, j)
+            args.push(part.value)
+            j = part.next_index
+            if (part.pending_closers > 0):
+                break
+            if (token_is(body[j], 'SYMBOL', ',')):
+                j += 1
+                continue
+            if (token_is(body[j], 'SYMBOL', '>>')):
+                pending = 1
+                j += 1
+            else:
+                j = expect_symbol(body, j, '>')
+            break
+        string template_name = token.value
+        if (is_map):
+            template_name = 'Entry'
+        for (int arg_index = 0; arg_index < args.length(); arg_index++):
+            args[arg_index] = instantiate_record_type(args[arg_index], templates, by_name, declared, integer_enums, prefix, token, 0)
+            if (is_map):
+                args[arg_index] = entry_storage_type(args[arg_index], integer_enums)
+        string concrete = instantiate_record_type(template_name + '<' + join_type_strings(args, ', ') + '>', templates, by_name, declared, integer_enums, prefix, token, 0)
+        if (is_map && !helpers.contains(concrete)):
+            helpers[concrete] = true
+            string source = concrete + '[] __tb_entries_' + concrete + '(const map<' + join_type_strings(args, ', ') + '> counts):\n'
+            source += '    ' + concrete + '[] result = []\n'
+            if (args[0].ends_with('[][]')):
+                source += '    for (int i = 0; i < counts.length(); i++):\n        ' + args[0] + ' key = counts.__tb_grid_key_at(i)\n'
+            else:
+                string key_method = 'int_keys'
+                if (args[0] == 'string' || args[0].ends_with('[]')):
+                    key_method = 'keys'
+                source += '    ' + args[0] + '[] keys = counts.' + key_method + '()\n    for (' + args[0] + ' key : keys):\n'
+            source += '        result.push(' + concrete + '(key, counts[key]))\n    return result\n'
+            append_generic_source(prefix, source, true)
+        if (is_map):
+            rewritten.push(token)
+        else:
+            rewritten.push(Token('IDENTIFIER', concrete, token.line, token.column))
+            if (pending > 0):
+                rewritten.push(Token('SYMBOL', '>', token.line, token.column))
+            i = j - 1
+    for (Token token : rewritten):
+        prefix.push(token)
+    prefix.push(body[body.length() - 1])
+    return prefix
+
 Node parse_program(Token[] tokens):
+    if (has_record_templates(tokens)):
+        return parse_program(specialize_record_tokens(tokens))
     Node[] statements = []
     int current = skip_statement_separators(tokens, 0)
 

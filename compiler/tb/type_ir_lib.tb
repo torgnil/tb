@@ -2027,10 +2027,12 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
     if (op.kind != 'value'):
         return op
     if ((op.detail == 'call' || op.detail == 'method-call') && op.args.length() == 2 && op.args[0] == 'entries'):
-        if (normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1])) == 'map<int, int>' && !has_matching_ufcs_signature(op, 'entries', functions, enum_types, temp_types)):
-            FunctionSigIR int_entries = lookup_function_sig(functions, '__tb_maps_int_entries')
-            if (int_entries.return_type == 'IntMapEntry[]' && has_matching_direct_signature(op, int_entries, enum_types, temp_types)):
-                return LinearInstruction('value', op.lhs, int_entries.return_type, 'owned', 'call', [int_entries.name, op.args[1]])
+        string receiver = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
+        if (receiver.starts_with('map<') && !has_matching_ufcs_signature(op, 'entries', functions, enum_types, temp_types)):
+            string concrete = specialized_record_name('Entry', [map_key_type(receiver), map_value_type(receiver)], true)
+            FunctionSigIR helper = lookup_function_sig(functions, '__tb_entries_' + concrete)
+            if (helper.return_type == concrete + '[]' && has_matching_direct_signature(op, helper, enum_types, temp_types)):
+                return LinearInstruction('value', op.lhs, helper.return_type, 'owned', 'call', [helper.name, op.args[1]])
     if (op.detail == 'call' && !op.args.is_empty() && op.args[0] == '__tb_internal_process_capture_environment'):
         if (op.args.length() != 3):
             throw 'process capture with environment expects two arguments'
@@ -2730,6 +2732,10 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                 throw 'bool[] clear requires no arguments'
             return refined_value_op(op, 'void', 'plain')
         string normalized_base_type = normalize_llvm_type_name(base_type)
+        if (method_name == '__tb_grid_key_at' && map_key_type(normalized_base_type) == 'int[][]'):
+            if (op.args.length() != 3 || normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2])) != 'int'):
+                throw 'grid map key index must be an int'
+            return refined_value_op(op, 'int[][]', 'owned')
         if (method_name == 'int_keys' && is_native_int_key_map_type(normalized_base_type)):
             if (has_matching_ufcs_signature(op, method_name, functions, enum_types, temp_types)):
                 FunctionSigIR keys_sig = lookup_function_sig(functions, method_name)

@@ -473,3 +473,24 @@ loop.done:
 done:
   ret void
 }
+
+define private ptr __MAP_KEY_AT_NAME__(ptr %map, i64 %index) {
+entry:
+  %len = call i32 __MAP_LENGTH_NAME__(ptr %map)
+  %size = zext i32 %len to i64
+  %valid = icmp ult i64 %index, %size
+  br i1 %valid, label %read, label %missing
+read:
+  %order.ptr = getelementptr inbounds __MAP_STRUCT__, ptr %map, i32 0, i32 6
+  %order = load ptr, ptr %order.ptr
+  %ordered = getelementptr inbounds i32, ptr %order, i64 %index
+  %slot = load i32, ptr %ordered
+  %keys.ptr = getelementptr inbounds __MAP_STRUCT__, ptr %map, i32 0, i32 2
+  %keys = load ptr, ptr %keys.ptr
+  %address = getelementptr inbounds ptr, ptr %keys, i32 %slot
+  %key = load ptr, ptr %address
+  %copy = call ptr __MAP_KEY_CLONE_NAME__(ptr %key)
+  ret ptr %copy
+missing:
+  ret ptr null
+}
