@@ -2026,6 +2026,11 @@ private string validate_native_abs_method_call(LinearInstruction op, string[] te
 private LinearInstruction refine_value_instruction(LinearInstruction op, BindingIR[] bindings, FunctionSigIR[] functions, RecordFieldIR[] record_fields, map<string, string> field_types, string[] record_names, EnumTypeIR[] enum_types, string[] temp_types):
     if (op.kind != 'value'):
         return op
+    if ((op.detail == 'call' || op.detail == 'method-call') && op.args.length() == 2 && op.args[0] == 'entries'):
+        if (normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1])) == 'map<int, int>' && !has_matching_ufcs_signature(op, 'entries', functions, enum_types, temp_types)):
+            FunctionSigIR int_entries = lookup_function_sig(functions, '__tb_maps_int_entries')
+            if (int_entries.return_type == 'IntMapEntry[]' && has_matching_direct_signature(op, int_entries, enum_types, temp_types)):
+                return LinearInstruction('value', op.lhs, int_entries.return_type, 'owned', 'call', [int_entries.name, op.args[1]])
     if (op.detail == 'call' && !op.args.is_empty() && op.args[0] == '__tb_internal_process_capture_environment'):
         if (op.args.length() != 3):
             throw 'process capture with environment expects two arguments'
@@ -2744,6 +2749,12 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             return refined_value_op(op, peek_result_type, 'owned')
         if (method_name == 'slice' && (normalized_base_type == 'bool[]' || normalized_base_type == 'int[]' || normalized_base_type == 'string[]') && lookup_function_return_type(functions, method_name) == 'unknown'):
             throw 'array slice methods are not supported; use values[start:end]'
+        if (method_name == 'reverse' && normalized_base_type.ends_with('[]') && record_type_exists(record_names, array_item_type(normalized_base_type)) && lookup_function_return_type(functions, method_name) == 'unknown'):
+            if (op.args.length() != 2):
+                throw 'record array reverse takes no arguments'
+            return refined_value_op(op, 'void', 'plain')
+        if (method_name == 'to_int' && normalized_base_type != 'string' && normalized_base_type != 'unknown' && lookup_function_return_type(functions, method_name) == 'unknown' && !record_type_exists(record_names, method_name)):
+            throw 'to_int requires a string receiver, got: ' + normalized_base_type
         if (method_name == 'to_int' && normalized_base_type == 'string'):
             if (op.args.length() != 2):
                 throw 'to_int expects no arguments'
@@ -2981,7 +2992,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                 return refined_value_op(op, 'int[]', 'borrowed')
             if (op.args[0] == 'sort_int_asc' && base_type == 'int[]'):
                 return refined_value_op(op, 'int[]', 'borrowed')
-            if (op.args[0] == 'sort_record_field_asc' && base_type.ends_with('[]') && record_name_from_type(array_item_type(base_type)) != ''):
+            if ((op.args[0] == 'sort_record_field_asc' || op.args[0] == 'sort_record_field_desc') && base_type.ends_with('[]') && record_name_from_type(array_item_type(base_type)) != ''):
                 return refined_value_op(op, base_type, 'borrowed')
             if (op.args[0] == 'map_to_parse_point' && base_type == 'string[]'):
                 return refined_value_op(op, 'Point[]', 'owned')
@@ -2990,7 +3001,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             if (op.args[0] == 'map_to_string_expr'):
                 if (normalize_llvm_type_name(base_type) != 'string[]'):
                     throw 'string[] map_to callback requires string[] receiver; got ' + base_type
-                return refined_value_op(op, 'string[]', 'owned')
+                return refined_value_op(op, lookup_function_return_type(functions, op.args[3]) + '[]', 'owned')
             if (op.args[0] == 'map_to_string_expr_captured'):
                 if (normalize_llvm_type_name(base_type) != 'string[]'):
                     throw 'string[] map_to callback requires string[] receiver; got ' + base_type
@@ -3002,7 +3013,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                     if (!(capture_type == 'int' || capture_type == 'bool' || capture_type == 'string' || capture_type == 'int[]' || capture_type == 'bool[]' || capture_type == 'string[]' || capture_type == 'set<string>')):
                         throw 'string[] map_to callback captures must be int, bool, string, int[], bool[], string[], or set<string>; got ' + capture_type
                     capture_index += 1
-                return refined_value_op(op, 'string[]', 'owned')
+                return refined_value_op(op, lookup_function_return_type(functions, op.args[3]) + '[]', 'owned')
             if (op.args[0] == 'map_to_edge_distance' && base_type == 'int[]'):
                 return refined_value_op(op, 'Edge[]', 'owned')
             if (op.args[0] == 'flat_map_edges_for_point' && base_type == 'int[]'):
@@ -4159,6 +4170,21 @@ ProgramIR refine_program_ir_with_regex(ProgramIR program, bool regex_imported):
     BindingIR[] globals = normalize_enum_bindings(collect_global_bindings(program.globals), enum_types)
     FunctionSigIR[] functions = collect_function_sigs(program.functions, enum_types)
     map<string, string> field_types = index_record_field_types(record_fields)
+
+    # Resolve lifted expression callbacks before typing their map_to callers.
+    for (int i = 0; i < functions.length(); i++):
+        if (functions[i].return_type == '$map_result'):
+            ParsedFunction callback = refine_function(program.functions[i], globals, functions, record_fields, field_types, record_names, enum_types, regex_imported)
+            LinearInstruction[] instructions = flatten_type_function_instructions(callback)
+            string result_type = ''
+            for (BlockIR block : callback.blocks):
+                if ((block.terminator.kind == 'return' || block.terminator.kind == 'return_owned') && block.terminator.args.length() == 1):
+                    result_type = normalize_llvm_type_name(lookup_temp_type(instructions, block.terminator.args[0]))
+            if (result_type != 'int' && result_type != 'string'):
+                throw 'string[] map_to expression must return int or string; got ' + result_type
+            functions[i].return_type = result_type
+            program.functions[i].return_type = result_type
+            program.functions[i].header = 'func ' + result_type + ' ' + callback.name
 
     GlobalDeclIR[] refined_globals = []
     LinearInstruction[] prior_global_instructions = []

@@ -200,6 +200,7 @@ int LLVM_SCAN_NEEDS_RUNTIME_STRING_COPY = 0;
 int LLVM_SCAN_NEEDS_BACKEND_FREE = 0;
 int LLVM_SCAN_NEEDS_MAIN_ARGS = 0;
 int LLVM_SCAN_NEEDS_NUM = 0;
+string[] LLVM_PRINT_RECORD_ARRAYS = [];
 int LLVM_SCAN_NEEDS_PRINT_INT = 0;
 int LLVM_SCAN_NEEDS_PRINT_STRING_ARRAY = 0;
 int LLVM_SCAN_NEEDS_PRINT_INT_ARRAY = 0;
@@ -740,6 +741,7 @@ void reset_llvm_backend_helper_stats():
     LLVM_SCAN_NEEDS_BACKEND_FREE = 0
     LLVM_SCAN_NEEDS_MAIN_ARGS = 0
     LLVM_SCAN_NEEDS_NUM = 0
+    LLVM_PRINT_RECORD_ARRAYS = []
     LLVM_SCAN_NEEDS_PRINT_INT = 0
     LLVM_SCAN_NEEDS_PRINT_STRING_ARRAY = 0
     LLVM_SCAN_NEEDS_PRINT_INT_ARRAY = 0
@@ -1706,7 +1708,7 @@ bool instruction_uses_temp_at(LinearInstruction[] instructions, int instruction_
                 index += 1
             return false
         if (instructions[instruction_index].detail == 'method-call-lambda'):
-            if (instructions[instruction_index].args[0] == 'create_prio_q_int_desc' || instructions[instruction_index].args[0] == 'sort_int_desc' || instructions[instruction_index].args[0] == 'sort_int_asc' || instructions[instruction_index].args[0] == 'create_prio_q_record_field_desc' || instructions[instruction_index].args[0] == 'sort_record_field_asc'):
+            if (instructions[instruction_index].args[0] == 'create_prio_q_int_desc' || instructions[instruction_index].args[0] == 'sort_int_desc' || instructions[instruction_index].args[0] == 'sort_int_asc' || instructions[instruction_index].args[0] == 'create_prio_q_record_field_desc' || instructions[instruction_index].args[0] == 'sort_record_field_asc' || instructions[instruction_index].args[0] == 'sort_record_field_desc'):
                 if (operand_limit > 1):
                     if (temp_name == instructions[instruction_index].args[1]):
                         return true
@@ -2164,6 +2166,8 @@ bool temp_needs_backend_free(ParsedFunction function_ir, string temp_name):
             if (llvm_is_supported_array_key_map_type(target_type)):
                 return true
         if (op.detail == 'method-call-lambda'):
+            if (!op.args.is_empty() && (op.args[0] == 'map_to_string_expr' || op.args[0] == 'map_to_string_expr_captured')):
+                return true
             if (op.args.length() == 4):
                 if (op.args[0] == 'map_to_self' || op.args[0] == 'map_to_expr' || op.args[0] == 'map_to_bool_expr' || op.args[0] == 'filter_int_expr' || op.args[0] == 'flat_map_int_expr' || op.args[0] == 'flat_map_string_int_expr'):
                     return true
@@ -2249,7 +2253,7 @@ string emit_checked_to_int_call(ParsedFunction function_ir, string receiver_name
 
 string emit_owned_print_container_release(ParsedFunction function_ir, string value_name, string consumer_temp_name, string consumer_line):
     string value_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, value_name))
-    if (value_type != 'int[]' && value_type != 'string[]' && value_type != 'set<int>'):
+    if (value_type != 'int[]' && value_type != 'string[]' && value_type != 'set<int>' && !(value_type.ends_with('[]') && record_name_from_type(array_item_type(value_type)) != '')):
         return consumer_line
     if (!temp_needs_backend_free(function_ir, value_name) || temp_is_moved(function_ir, value_name)):
         return consumer_line
@@ -3793,6 +3797,7 @@ void analyze_program_features(ProgramIR program, string[] map_types):
     LLVM_SCAN_NEEDS_BACKEND_FREE = 0
     LLVM_SCAN_NEEDS_MAIN_ARGS = 0
     LLVM_SCAN_NEEDS_NUM = 0
+    LLVM_PRINT_RECORD_ARRAYS = []
     LLVM_SCAN_NEEDS_PRINT_INT = 0
     LLVM_SCAN_NEEDS_PRINT_STRING_ARRAY = 0
     LLVM_SCAN_NEEDS_PRINT_INT_ARRAY = 0
@@ -4248,6 +4253,10 @@ void analyze_program_features(ProgramIR program, string[] map_types):
                         string print_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.args[1]))
                         if (print_type == 'int'):
                             needs_print_int = true
+                        if (print_type.ends_with('[]') && record_name_from_type(array_item_type(print_type)) != ''):
+                            string record_name = array_item_type(print_type)
+                            if (!LLVM_PRINT_RECORD_ARRAYS.contains(record_name)):
+                                LLVM_PRINT_RECORD_ARRAYS.push(record_name)
                         if (print_type == 'string[]'):
                             needs_print_string_array = true
                         if (print_type == 'int[]'):
@@ -5989,7 +5998,7 @@ string emit_bootstrap_fixture_lambda_instruction(ProgramIR program, ParsedFuncti
         string release_flag = 'false'
         if (release_receiver):
             release_flag = 'true'
-        string call_line = '  ' + lhs + ' = call ptr @tb_bootstrap_string_array_map_string_expr(ptr ' + temp_ref(op.args[1]) + ', ptr @' + op.args[3] + ', i1 ' + release_flag + ')'
+        string call_line = '  ' + lhs + ' = call ptr @tb_bootstrap_string_array_map_' + array_item_type(op.result_type) + '_expr(ptr ' + temp_ref(op.args[1]) + ', ptr @' + op.args[3] + ', i1 ' + release_flag + ')'
         return emit_array_scalar_query_with_release(function_ir, op.args[1], op.lhs, call_line)
     if (op.args[0] == 'map_to_string_expr_captured'):
         if (op.args.length() < 5):
@@ -6028,7 +6037,7 @@ string emit_bootstrap_fixture_lambda_instruction(ProgramIR program, ParsedFuncti
             release_flag = 'true'
         string callback_name = 'tb_bootstrap_string_array_map_capture_' + op.args[3]
         string cleanup_name = 'tb_bootstrap_string_array_map_capture_cleanup_' + op.args[3]
-        string call_line = '  ' + lhs + ' = call ptr @tb_bootstrap_string_array_map_string_expr_captured(ptr ' + temp_ref(op.args[1]) + ', ptr @' + callback_name + ', ptr ' + context_ref + ', ptr @' + cleanup_name + ', i1 ' + release_flag + ')'
+        string call_line = '  ' + lhs + ' = call ptr @tb_bootstrap_string_array_map_' + array_item_type(op.result_type) + '_expr_captured(ptr ' + temp_ref(op.args[1]) + ', ptr @' + callback_name + ', ptr ' + context_ref + ', ptr @' + cleanup_name + ', i1 ' + release_flag + ')'
         lines += '\n' + call_line
         return emit_array_scalar_query_with_release(function_ir, op.args[1], op.lhs, lines)
     if (op.args[0] == 'map_to_string_length'):
@@ -6160,7 +6169,7 @@ string emit_sort_lambda_instruction(ProgramIR program, ParsedFunction function_i
         return '  ' + lhs + ' = call ptr @tb_bootstrap_int_array_sort_asc(ptr ' + temp_ref(op.args[1]) + ')'
     if (op.args[0] == 'sort_int_desc'):
         return '  ' + lhs + ' = call ptr @tb_bootstrap_int_array_sort_desc(ptr ' + temp_ref(op.args[1]) + ')'
-    if (op.args[0] == 'sort_record_field_asc'):
+    if (op.args[0] == 'sort_record_field_asc' || op.args[0] == 'sort_record_field_desc'):
         string base_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.args[1]))
         string record_name = record_name_from_type(array_item_type(base_type))
         RecordDeclIR record_decl = lookup_record_decl(program, record_name)
@@ -6171,8 +6180,9 @@ string emit_sort_lambda_instruction(ProgramIR program, ParsedFunction function_i
             throw 'sort comparator field does not exist: ' + record_name + '.' + op.args[4]
         if (normalize_llvm_type_name(field.type_name) != 'int'):
             throw 'sort comparator field must be int: ' + record_name + '.' + op.args[4]
-        register_inline_record_field_comparator(record_name, op.args[4], 'asc')
-        return '  ' + lhs + ' = call ptr @tb_bootstrap_record_array_sort_by_' + record_name + '(ptr ' + temp_ref(op.args[1]) + ', ptr ' + llvm_inline_record_field_comparator_symbol(record_name, op.args[4], 'asc') + ')'
+        string direction = op.args[0] == 'sort_record_field_desc' ? 'desc' : 'asc'
+        register_inline_record_field_comparator(record_name, op.args[4], direction)
+        return '  ' + lhs + ' = call ptr @tb_bootstrap_record_array_sort_by_' + record_name + '(ptr ' + temp_ref(op.args[1]) + ', ptr ' + llvm_inline_record_field_comparator_symbol(record_name, op.args[4], direction) + ')'
     throw 'unsupported llvm sort lambda op: ' + join_llvm_strings(op.args, ' ')
 
 string emit_prio_q_lambda_instruction(ProgramIR program, ParsedFunction function_ir, LinearInstruction op):
@@ -6193,6 +6203,20 @@ string emit_prio_q_lambda_instruction(ProgramIR program, ParsedFunction function
         register_inline_record_field_comparator(record_name, op.args[4], 'desc')
         return '  ' + lhs + ' = call ptr @tb_bootstrap_create_prio_q_generic_' + record_name + '_by(ptr ' + temp_ref(op.args[1]) + ', ptr ' + llvm_inline_record_field_comparator_symbol(record_name, op.args[4], 'desc') + ')'
     throw 'unsupported llvm prio_q lambda op: ' + join_llvm_strings(op.args, ' ')
+
+string[] emit_string_array_map_helpers():
+    string[] lines = llvm_embedded_helper_text('string_array_map_expr.ll').split_lines()
+    string[] outputs = ['string', 'int']
+    for (string output : outputs):
+        string[] helper = llvm_embedded_helper_text('string_array_map_result.ll').split_lines()
+        helper = replace_llvm_template_lines(helper, '__OUTPUT__', output)
+        helper = replace_llvm_template_lines(helper, '__VALUE__', llvm_type(output))
+        string store = '@tb_bootstrap_int_array_set(ptr %result, i32 %index, i64 %mapped)'
+        if (output == 'string'):
+            store = '@tb_bootstrap_string_array_set_owned(ptr %result, i32 %index, ptr %mapped, i1 true)'
+        for (string line : replace_llvm_template_lines(helper, '__STORE__', store)):
+            lines.push(line)
+    return lines
 
 string[] emit_string_length_map_helper():
     string[] lines = []
@@ -6809,6 +6833,9 @@ string emit_call_value_instruction_core(ProgramIR program, ParsedFunction functi
                 container_print_line = '  ' + lhs + ' = call i32 @tb_bootstrap_print_int_set(ptr ' + temp_ref(op.args[1]) + ')'
             container_print_line = emit_owned_print_container_release(function_ir, op.args[1], op.lhs, container_print_line)
             return emit_tracked_builtin_call_line(container_print_line)
+        if (call_arg1_type.ends_with('[]') && record_name_from_type(array_item_type(call_arg1_type)) != ''):
+            string line = '  ' + lhs + ' = call i32 @tb_print_array_' + array_item_type(call_arg1_type) + '(ptr ' + temp_ref(op.args[1]) + ')'
+            return emit_tracked_builtin_call_line(emit_owned_print_container_release(function_ir, op.args[1], op.lhs, line))
         throw 'unsupported llvm print arg type: ' + call_arg1_type
     if (call_name == 'read_lines'):
         if (op.args.length() != 2):
@@ -7446,7 +7473,7 @@ string emit_string_method_call_value_instruction(ProgramIR program, ParsedFuncti
             return '  ' + lhs + ' = call i64 @tb_bootstrap_hash_string(ptr ' + temp_ref(op.args[1]) + ')'
         if (method_base_type == 'num'):
             return '  ' + lhs + '.text = call ptr @tb_bootstrap_num_to_string(%tb_bootstrap_num ' + temp_ref(op.args[1]) + ')\n  ' + lhs + ' = call i64 @tb_bootstrap_hash_string(ptr ' + temp_ref(op.lhs + '.text') + ')\n  call void @tb_release(ptr ' + temp_ref(op.lhs + '.text') + ')'
-    if (method_name == 'to_int'):
+    if (method_name == 'to_int' && method_base_type == 'string'):
         return emit_checked_to_int_call(function_ir, op.args[1], op.lhs)
     if (method_name == 'index_of' && method_base_type == 'string'):
         if (op.args.length() != 3):
@@ -8090,6 +8117,9 @@ string emit_method_call_value_instruction_core(ProgramIR program, ParsedFunction
                 owned_flag = 'true'
         lines.push('  call void @tb_bootstrap_string_array_insert(ptr ' + temp_ref(op.args[1]) + ', i64 ' + temp_ref(op.args[2]) + ', ptr ' + stored_value + ', i1 ' + owned_flag + ')')
         return emit_array_scalar_query_with_release(function_ir, op.args[1], op.lhs, join_llvm_strings(lines, '\n'))
+    if (method_name == 'reverse' && method_base_type.ends_with('[]') && record_name_from_type(array_item_type(method_base_type)) != '' && lookup_call_meta_index(method_name) < 0):
+        string record_name = record_name_from_type(array_item_type(method_base_type))
+        return emit_array_scalar_query_with_release(function_ir, op.args[1], op.lhs, '  call void @tb_bootstrap_record_array_reverse_' + record_name + '(ptr ' + temp_ref(op.args[1]) + ')')
     if (method_name == 'insert' && method_base_type == 'bool[]' && lookup_call_meta_index(method_name) < 0):
         if (op.args.length() != 4):
             throw 'unsupported llvm bool[] insert arity'
@@ -9025,7 +9055,7 @@ string emit_value_instruction(ProgramIR program, ParsedFunction function_ir, Lin
                 return emit_prio_q_lambda_instruction(program, function_ir, op)
             if (op.args[0] == 'create_prio_q_record_field_desc'):
                 return emit_prio_q_lambda_instruction(program, function_ir, op)
-            if (op.args[0] == 'sort_int_asc' || op.args[0] == 'sort_int_desc' || op.args[0] == 'sort_record_field_asc'):
+            if (op.args[0] == 'sort_int_asc' || op.args[0] == 'sort_int_desc' || op.args[0] == 'sort_record_field_asc' || op.args[0] == 'sort_record_field_desc'):
                 return emit_sort_lambda_instruction(program, function_ir, op)
             if (op.args[0] == 'filter_string_expr' || op.args[0] == 'filter_string_expr_captured' || op.args[0] == 'map_to_string_expr' || op.args[0] == 'map_to_string_expr_captured' || op.args[0] == 'map_to_parse_point' || op.args[0] == 'map_to_string_length' || op.args[0] == 'map_to_edge_distance' || op.args[0] == 'flat_map_edges_for_point'):
                 return emit_bootstrap_fixture_lambda_instruction(program, function_ir, op)
@@ -11123,6 +11153,8 @@ string[] emit_string_array_capture_thunks(ProgramIR program):
                 string callback_name = op.args[3]
                 string thunk_prefix = 'tb_bootstrap_string_array_map_capture_'
                 string callback_return_type = 'ptr'
+                if (op.args[0] == 'map_to_string_expr_captured'):
+                    callback_return_type = llvm_type(array_item_type(op.result_type))
                 if (op.args[0] == 'filter_string_expr_captured'):
                     thunk_prefix = 'tb_bootstrap_string_array_filter_capture_'
                     callback_return_type = 'i1'
@@ -11898,6 +11930,53 @@ string[] replace_llvm_template_block_lines(string[] template_lines, string marke
             lines.push(line)
     return lines
 
+
+string[] emit_print_record_arrays(ProgramIR program):
+    string[] lines = []
+    if (LLVM_PRINT_RECORD_ARRAYS.is_empty()):
+        return lines
+    lines.push('@.record.array.open = private constant [2 x i8] c"[\\00"')
+    lines.push('@.record.array.close = private constant [3 x i8] c"]\\0A\\00"')
+    lines.push('@.record.array.sep = private constant [3 x i8] c", \\00"')
+    lines.push('@.record.array.null = private constant [5 x i8] c"null\\00"')
+    lines.push('@.record.array.true = private constant [5 x i8] c"true\\00"')
+    lines.push('@.record.array.false = private constant [6 x i8] c"false\\00"')
+    for (string name : LLVM_PRINT_RECORD_ARRAYS):
+        string format = name + '('
+        string args = ''
+        string[] fields = []
+        int index = 0
+        for (BindingIR field : record_field_bindings(lookup_record_decl(program, name))):
+            if (index > 0):
+                format += ', '
+            format += field.name + '='
+            string n = index.to_string()
+            string t = normalize_llvm_type_name(field.type_name)
+            fields.push('  %slot' + n + ' = getelementptr inbounds ' + llvm_record_type_name(name) + ', ptr %record, i32 0, i32 ' + n)
+            fields.push('  %v' + n + ' = load ' + llvm_type(t) + ', ptr %slot' + n)
+            if (t == 'int'):
+                format += '%lld'
+                args += ', i64 %v' + n
+            else if (t == 'string'):
+                format += '\'%s\''
+                fields.push('  %missing' + n + ' = icmp eq ptr %v' + n + ', null')
+                fields.push('  %text' + n + ' = select i1 %missing' + n + ', ptr @.record.array.null, ptr %v' + n)
+                args += ', ptr %text' + n
+            else if (t == 'bool'):
+                format += '%s'
+                fields.push('  %text' + n + ' = select i1 %v' + n + ', ptr @.record.array.true, ptr @.record.array.false')
+                args += ', ptr %text' + n
+            else:
+                throw 'unsupported print field type: ' + name + '.' + field.name + ' (' + t + ')'
+            index += 1
+        format += ')'
+        string symbol = '.record.array.format.' + name
+        lines.push(emit_string_constant(encode_tb_string_literal(symbol, '\'' + format + '\'')))
+        fields.push('  call i32 (ptr, ...) @printf(ptr @' + symbol + args + ')')
+        string[] helper = replace_llvm_template_lines(llvm_embedded_helper_text('print_record_array.ll').split_lines(), '__RECORD__', name)
+        for (string line : replace_llvm_template_block_lines(helper, '__PRINT_FIELDS__', fields)):
+            lines.push(line)
+    return lines
 
 string[] emit_record_array_helpers(string record_name):
     string[] lines = replace_llvm_template_lines(llvm_embedded_helper_text('record_array_base.ll').split_lines(), '__RECORD__', record_name)
@@ -12899,7 +12978,7 @@ string[] llvm_codegen_ir_borrowed(ProgramIR program):
         lines.push('declare void @longjmp(ptr, i32) noreturn')
     if (needs_string_array_helpers || needs_string_array_array || needs_bool_array || needs_int_array || needs_int_array_array || needs_record_array || needs_backend_free || needs_records || needs_maps || needs_read_lines || needs_read_file):
         lines.push('declare void @free(ptr)')
-    if (needs_print_int || needs_print_string_array || needs_print_int_array || needs_print_num || needs_num || needs_int_array || needs_int_set || needs_string_array_helpers || needs_read_lines || needs_read_file || needs_file_output || needs_path_write):
+    if (!LLVM_PRINT_RECORD_ARRAYS.is_empty() || needs_print_int || needs_print_string_array || needs_print_int_array || needs_print_num || needs_num || needs_int_array || needs_int_set || needs_string_array_helpers || needs_read_lines || needs_read_file || needs_file_output || needs_path_write):
         lines.push('declare i32 @printf(ptr, ...)')
     if (needs_int_set):
         lines.push('declare i32 @putchar(i32)')
@@ -13044,7 +13123,7 @@ string[] llvm_codegen_ir_borrowed(ProgramIR program):
         for (string helper in emit_string_length_map_helper()):
             lines.push(helper)
     if (needs_string_array_map_expression):
-        for (string helper in llvm_embedded_helper_text('string_array_map_expr.ll').split_lines()):
+        for (string helper in emit_string_array_map_helpers()):
             lines.push(helper)
     if (needs_string_array_filter_expression):
         for (string helper in llvm_embedded_helper_text('string_array_filter_expr.ll').split_lines()):
@@ -13155,6 +13234,8 @@ string[] llvm_codegen_ir_borrowed(ProgramIR program):
         lines.push(line)
     for (string line in emit_int_array_flat_map_capture_thunks(program)):
         lines.push(line)
+    for (string helper in emit_print_record_arrays(program)):
+        lines.push(helper)
     for (string comparator_name in LLVM_NAMED_INT_SORT_COMPARATOR_NAMES):
         for (string helper in emit_named_int_sort_helper(comparator_name)):
             lines.push(helper)
@@ -13329,7 +13410,7 @@ void llvm_print_ir(ProgramIR program):
     if (needs_bool_array_array):
         print('declare ptr @calloc(i64, i64)')
         emitted_any_header = true
-    if (needs_print_int || needs_print_string_array || needs_print_int_array || needs_print_num || needs_num || needs_int_array || needs_int_set || needs_string_array_helpers || needs_read_lines || needs_read_file || needs_file_output || needs_path_write):
+    if (!LLVM_PRINT_RECORD_ARRAYS.is_empty() || needs_print_int || needs_print_string_array || needs_print_int_array || needs_print_num || needs_num || needs_int_array || needs_int_set || needs_string_array_helpers || needs_read_lines || needs_read_file || needs_file_output || needs_path_write):
         print('declare i32 @printf(ptr, ...)')
         emitted_any_header = true
     if (needs_int_set):
@@ -13511,7 +13592,7 @@ void llvm_print_ir(ProgramIR program):
         for (string line in string_length_map_helper_lines):
             print(line)
     if (needs_string_array_map_expression):
-        for (string line in llvm_embedded_helper_text('string_array_map_expr.ll').split_lines()):
+        for (string line in emit_string_array_map_helpers()):
             print(line)
     if (needs_string_array_filter_expression):
         for (string line in llvm_embedded_helper_text('string_array_filter_expr.ll').split_lines()):
@@ -13616,6 +13697,7 @@ void llvm_print_ir(ProgramIR program):
         print('')
     print_llvm_lines(emit_string_array_capture_thunks(program))
     print_llvm_lines(emit_int_array_flat_map_capture_thunks(program))
+    print_llvm_lines(emit_print_record_arrays(program))
     for (string comparator_name in LLVM_NAMED_INT_SORT_COMPARATOR_NAMES):
         print_llvm_lines(emit_named_int_sort_helper(comparator_name))
         print('')

@@ -307,3 +307,37 @@ loop.done:
 done:
   ret void
 }
+
+define private void @tb_bootstrap_record_array_reverse___RECORD__(ptr %array) {
+entry:
+  %len = call i32 @tb_bootstrap_record_array_length___RECORD__(ptr %array)
+  %pairs = lshr i32 %len, 1
+  %last = sub i32 %len, 1
+  br label %loop
+loop:
+  %left = phi i32 [0, %entry], [%next, %swap]
+  %more = icmp ult i32 %left, %pairs
+  br i1 %more, label %swap, label %done
+swap:
+  %right = sub i32 %last, %left
+  %data.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 2
+  %data = load ptr, ptr %data.ptr
+  %a = getelementptr inbounds ptr, ptr %data, i32 %left
+  %b = getelementptr inbounds ptr, ptr %data, i32 %right
+  %av = load ptr, ptr %a
+  %bv = load ptr, ptr %b
+  store ptr %av, ptr %b
+  store ptr %bv, ptr %a
+  %owned.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 3
+  %owned = load ptr, ptr %owned.ptr
+  %af = getelementptr inbounds i8, ptr %owned, i32 %left
+  %bf = getelementptr inbounds i8, ptr %owned, i32 %right
+  %ao = load i8, ptr %af
+  %bo = load i8, ptr %bf
+  store i8 %ao, ptr %bf
+  store i8 %bo, ptr %af
+  %next = add i32 %left, 1
+  br label %loop
+done:
+  ret void
+}
