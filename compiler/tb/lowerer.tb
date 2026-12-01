@@ -2205,7 +2205,89 @@ SubmitRangeListRewrite rewrite_submit_range_foreach_list(Node[] statements, stri
             rewritten.push(statement)
     return SubmitRangeListRewrite(rewritten, current_names, current_index)
 
+# Resolve the receiver in the lexical environment used for callback captures.
+private string callback_expression_type(Node node, BindingIR[] bindings, Node[] declarations):
+    string known = const_type_of_expression(node, bindings, declarations)
+    if (known.starts_with('const ')):
+        return known.substring(6)
+    if (known != ''):
+        return known
+    if (node.kind == 'Field' || node.kind == 'Index'):
+        string base = callback_expression_type(node.children[0], bindings, declarations)
+        if (base != '' && base != 'unknown'):
+            Node access = Node(node.kind, node.value, [Node('Identifier', 'receiver', [])])
+            return const_type_of_expression(access, [BindingIR(base, 'receiver')], declarations)
+    if (node.kind == 'Slice'):
+        return callback_expression_type(node.children[0], bindings, declarations)
+    if (node.kind == 'Array' && !node.children.is_empty()):
+        string element = callback_expression_type(node.children[0], bindings, declarations)
+        if (element != '' && element != 'unknown'):
+            return element + '[]'
+    if (node.kind == 'Int'):
+        return 'int'
+    if (node.kind == 'String'):
+        return 'string'
+    if (node.kind == 'Bool'):
+        return 'bool'
+    if (node.kind == 'Call' || node.kind == 'MethodCall'):
+        Node helper = submit_lambda_helper(declarations, node.value)
+        if (helper.kind != ''):
+            return ir_parse_binding_decl(helper.value).type_name
+        if (const_record_name_exists(declarations, node.value)):
+            return node.value
+        if (node.kind == 'Call'):
+            return infer_call_type(node.value, [])
+    if (node.kind == 'MethodCall' && node.children.length() > 0):
+        string receiver = callback_expression_type(node.children[0], bindings, declarations)
+        if (node.value == 'entries'):
+            for (Node decl : declarations):
+                if (decl.kind == 'Function' && decl.value.contains(' __tb_entries_')):
+                    BindingIR source = ir_parse_binding_decl(decl.children[0].value)
+                    if (source.type_name == 'const ' + receiver):
+                        return ir_parse_binding_decl(decl.value).type_name
+        if (node.value == 'filter' || node.value == 'copy'):
+            return receiver
+        if ((node.value == 'map_to' || node.value == 'flat_map') && receiver.ends_with('[]') && node.children.length() == 2):
+            Node cb = node.children[1]
+            if (cb.kind == 'Lambda'):
+                BindingIR param = ir_parse_binding_decl(cb.value)
+                BindingIR[] inner = const_copy_bindings(bindings)
+                inner.push(BindingIR(receiver.substring(0, receiver.length() - 2), param.name))
+                string result = callback_expression_type(cb.children[0], inner, declarations)
+                if (result != '' && result != 'unknown' && node.value == 'map_to'):
+                    return result + '[]'
+                return result
+        string result = infer_method_call_type(node.value, receiver, [])
+        if (result == 'unknown'):
+            return infer_call_type(node.value, [])
+        return result
+    if (node.kind == 'Binary'):
+        return infer_binary_type(node.value, callback_expression_type(node.children[0], bindings, declarations), callback_expression_type(node.children[1], bindings, declarations))
+    if (node.kind == 'Unary'):
+        return infer_unary_type(node.value, callback_expression_type(node.children[0], bindings, declarations))
+    return ''
+
+private Node infer_receiver_callback(Node node, BindingIR[] bindings, Node[] declarations):
+    Node cb = node.children[1]
+    bool binary = node.value == 'sort' || node.value == 'reduce' || node.value == 'create_prio_q'
+    if (binary && cb.kind != 'Lambda2'):
+        throw node.value + ' callback requires two parameters'
+    if (!binary && cb.kind != 'Lambda'):
+        throw node.value + ' callback requires one parameter'
+    string receiver = callback_expression_type(node.children[0], bindings, declarations)
+    if (!receiver.ends_with('[]')):
+        throw 'cannot infer ' + node.value + ' callback parameter type from receiver'
+    string element = receiver.substring(0, receiver.length() - 2)
+    string binding = element + ' ' + ir_parse_binding_decl(lambda2_left_binding(cb.value)).name
+    if (cb.kind == 'Lambda2'):
+        binding += ' | ' + element + ' ' + ir_parse_binding_decl(lambda2_right_binding(cb.value)).name
+    return Node(node.kind, node.value, [node.children[0], Node(cb.kind, binding, cb.children)])
+
 SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, int next_index, Node[] functions, BindingIR[] bindings, bool include_submit, bool top_level_global_initializer):
+    if (node.kind == 'MethodCall' && node.children.length() == 2):
+        Node callback = node.children[1]
+        if ((callback.kind == 'Lambda' || callback.kind == 'Lambda2') && callback.value.starts_with('? ')):
+            node = infer_receiver_callback(node, bindings, functions)
     BindingIR[] captured = []
     string worker_return_type = ''
     bool rewrite_worker = false
@@ -2981,6 +3063,9 @@ SubmitLambdaRewrite rewrite_submit_lambdas_in_program(Node program, bool include
             rewritten_children.push(child)
             continue
         Node[] visible_functions = program_visible_function_nodes(program.children, current_module_id)
+        for (Node decl : program.children):
+            if (decl.kind == 'RecordDecl'):
+                visible_functions.push(decl)
         if (child.kind == 'Function' || child.kind == 'CachedFunction' || child.kind == 'PrivateFunction' || child.kind == 'PrivateCachedFunction'):
             BindingIR[] bindings = []
             for (BindingIR global_binding : global_bindings):
@@ -6416,7 +6501,7 @@ ProgramIR lower_tokens_ir(Token[] tokens):
 
 ProgramIR lower_specialized_tokens_ir(Token[] tokens):
     LOWER_DIRECT_RANGE_FOREACH = false
-    bool has_reduce_identifier = false
+    bool has_binary_callback_identifier = false
     bool has_submit_identifier = false
     bool has_map_to_identifier = false
     bool has_filter_identifier = false
@@ -6425,8 +6510,8 @@ ProgramIR lower_specialized_tokens_ir(Token[] tokens):
     bool has_named_array_callback = false
     bool has_local_function = tokens_have_local_function_declaration(tokens)
     for (Token token : tokens):
-        if (token_is(token, 'IDENTIFIER', 'reduce')):
-            has_reduce_identifier = true
+        if (token_is(token, 'IDENTIFIER', 'reduce') || token_is(token, 'IDENTIFIER', 'sort') || token_is(token, 'IDENTIFIER', 'create_prio_q')):
+            has_binary_callback_identifier = true
         if (token_is(token, 'IDENTIFIER', 'submit')):
             has_submit_identifier = true
         if (token_is(token, 'SYMBOL', '->')):
@@ -6443,7 +6528,7 @@ ProgramIR lower_specialized_tokens_ir(Token[] tokens):
             has_const = true
     if (!has_arrow_symbol && (has_map_to_identifier || has_filter_identifier) && tokens_may_have_bare_array_callback(tokens)):
         has_named_array_callback = program_has_visible_named_array_callback(parse_specialized_program(tokens))
-    bool needs_program = has_named_array_callback || ((has_reduce_identifier || has_submit_identifier || has_map_to_identifier || has_filter_identifier || has_flat_map_identifier) && has_arrow_symbol)
+    bool needs_program = has_named_array_callback || ((has_binary_callback_identifier || has_submit_identifier || has_map_to_identifier || has_filter_identifier || has_flat_map_identifier) && has_arrow_symbol)
     bool has_range_foreach = tokens_have_direct_range_foreach(tokens)
     bool has_private_global = false
     bool has_private_record = false

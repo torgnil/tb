@@ -603,6 +603,25 @@ loop.step:
 done:
   ret i64 %sum
 }
+define private i64 @tb_bootstrap_int_array_product(ptr %array) {
+entry:
+  %len = call i32 @tb_bootstrap_int_array_length(ptr %array)
+  br label %loop.cond
+loop.cond:
+  %index = phi i32 [0, %entry], [%next.index, %loop.step]
+  %product = phi i64 [1, %entry], [%next.product, %loop.step]
+  %keep.loop = icmp slt i32 %index, %len
+  br i1 %keep.loop, label %loop.body, label %done
+loop.body:
+  %value = call i64 @tb_bootstrap_int_array_get(ptr %array, i32 %index)
+  %next.product = mul i64 %product, %value
+  br label %loop.step
+loop.step:
+  %next.index = add i32 %index, 1
+  br label %loop.cond
+done:
+  ret i64 %product
+}
 define private i32 @tb_bootstrap_print_int_array(ptr %array) {
 entry:
   %open = call i32 (ptr, ...) @printf(ptr @.fmt.array.open)

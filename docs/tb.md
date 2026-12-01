@@ -978,6 +978,8 @@ Array helpers
   - Record arrays also accept inline integer-field comparators such as `(Item left, Item right) -> left.key - right.key` for ascending order and `(Item left, Item right) -> right.key - left.key` for descending order when `key` is a declared `int` field. The backend compares signed field values using their declared record offsets; this form sorts in place and the result borrows the source array. Missing or non-`int` fields produce a compiler diagnostic before LLVM emission.
   - Invalid named comparators for those native array sort methods produce a compiler diagnostic. Scalar functions named `sort` keep normal method-call dispatch, for example `value.sort()` can call `int sort(int value)`.
 
+- Inline callbacks on `map_to`, `filter`, `flat_map`, `sort`, `reduce`, and `create_prio_q` can omit parameter types when the receiver's array element type is known. For example, `entries.map_to(e -> e.key)` projects a record field, `entries.sort((a, b) -> b.value - a.value)` sorts by descending value, and `ids.reduce(a, b -> a * b)` multiplies integers. A typed empty array provides an element type. A bare `[]` does not.
+- `values.product()` multiplies the elements of an `int[]` and returns an `int`. An empty array returns `1`. Multiplication follows the ordinary `int` overflow behavior.
 - `values.reduce(int acc, int item -> expression)` folds an `int[]` from left to right. The first element initializes the accumulator. Each later element is combined with it using the integer expression. A singleton returns its element, and an empty array raises `reduce: empty array`. For example, `values.reduce(int a, int b -> a * b)` multiplies all elements.
 
 - map_to(arr: T[], item -> expr) -> U[]
