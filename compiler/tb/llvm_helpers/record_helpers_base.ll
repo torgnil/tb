@@ -7,7 +7,7 @@ null:
 copy:
   %size.ptr = getelementptr __RECORD_TYPE__, ptr null, i32 1
   %size = ptrtoint ptr %size.ptr to i64
-  %clone = call ptr @malloc(i64 %size)
+  %clone = call ptr @tb_checked_alloc(i64 %size)
 __CLONE_FIELD_LINES__
   ret ptr %clone
 }

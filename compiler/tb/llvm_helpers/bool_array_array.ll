@@ -2,15 +2,18 @@
 
 define private ptr @tb_bootstrap_bool_array_array_new(i32 %len) {
 entry:
-  %array = call ptr @malloc(i64 24)
+  %invalid = icmp slt i32 %len, 0
+  br i1 %invalid, label %fail, label %allocate.header
+allocate.header:
+  %array = call ptr @calloc(i64 1, i64 24)
   %array.null = icmp eq ptr %array, null
   br i1 %array.null, label %fail, label %allocate
 allocate:
   %is.empty = icmp eq i32 %len, 0
-  %alloc.len = select i1 %is.empty, i32 1, i32 %len
-  %len64 = sext i32 %alloc.len to i64
-  %data.bytes = mul i64 %len64, 8
-  %data = call ptr @calloc(i64 1, i64 %data.bytes)
+  br i1 %is.empty, label %done, label %allocate.rows
+allocate.rows:
+  %len64 = zext i32 %len to i64
+  %data = call ptr @calloc(i64 %len64, i64 8)
   %data.null = icmp eq ptr %data, null
   br i1 %data.null, label %fail.array, label %allocate.owned
 allocate.owned:
@@ -24,6 +27,8 @@ initialize:
   store ptr %data, ptr %data.ptr
   %owned.ptr = getelementptr inbounds %tb_bootstrap_bool_array_array, ptr %array, i32 0, i32 2
   store ptr %owned, ptr %owned.ptr
+  br label %done
+done:
   ret ptr %array
 fail.data:
   call void @free(ptr %data)
@@ -108,22 +113,24 @@ done:
 
 define private void @tb_bootstrap_bool_array_array_fill(ptr %array, ptr %value) {
 entry:
-  %hold = call ptr @tb_bootstrap_bool_array_clone(ptr %value)
   %len = call i32 @tb_bootstrap_bool_array_array_length(ptr %array)
-  br label %fill.cond
-fill.cond:
-  %index = phi i32 [ 0, %entry ], [ %next, %fill.step ]
-  %more = icmp slt i32 %index, %len
-  br i1 %more, label %fill.body, label %fill.done
-fill.body:
-  %copy = call ptr @tb_bootstrap_bool_array_clone(ptr %hold)
-  call void @tb_bootstrap_bool_array_array_set_owned(ptr %array, i32 %index, ptr %copy, i1 true)
-  br label %fill.step
-fill.step:
+  %empty = icmp eq i32 %len, 0
+  br i1 %empty, label %done, label %prepare
+prepare:
+  ; Snapshot before replacing any slot, since value may be a row of array.
+  %first = call ptr @tb_bootstrap_bool_array_clone(ptr %value)
+  br label %store
+store:
+  %index = phi i32 [0, %prepare], [%next, %clone]
+  %row = phi ptr [%first, %prepare], [%copy, %clone]
+  call void @tb_bootstrap_bool_array_array_set_owned(ptr %array, i32 %index, ptr %row, i1 true)
   %next = add i32 %index, 1
-  br label %fill.cond
-fill.done:
-  call void @tb_bootstrap_bool_array_free(ptr %hold)
+  %finished = icmp eq i32 %next, %len
+  br i1 %finished, label %done, label %clone
+clone:
+  %copy = call ptr @tb_bootstrap_bool_array_clone(ptr %first)
+  br label %store
+done:
   ret void
 }
 
@@ -178,7 +185,7 @@ entry:
   ret void
 }
 
-define private void @tb_bootstrap_bool_array_array_free(ptr %array) {
+define private void @tb_bootstrap_bool_array_array_clear(ptr %array) {
 entry:
   %is.null = icmp eq ptr %array, null
   br i1 %is.null, label %done, label %free.rows
@@ -202,8 +209,100 @@ free.storage:
   %owned.ptr = getelementptr inbounds %tb_bootstrap_bool_array_array, ptr %array, i32 0, i32 2
   %owned = load ptr, ptr %owned.ptr
   call void @free(ptr %owned)
-  call void @free(ptr %array)
+  store ptr null, ptr %data.ptr
+  store ptr null, ptr %owned.ptr
+  store i32 0, ptr %array
   br label %done
 done:
   ret void
+}
+
+define private void @tb_bootstrap_bool_array_array_free(ptr %array) {
+entry:
+  call void @tb_bootstrap_bool_array_array_clear(ptr %array)
+  call void @free(ptr %array)
+  ret void
+}
+
+define private ptr @tb_bootstrap_bool_array_array_last(ptr %array) {
+entry:
+  %len = call i32 @tb_bootstrap_bool_array_array_length(ptr %array)
+  %has.items = icmp sgt i32 %len, 0
+  br i1 %has.items, label %last, label %empty
+empty:
+  call void @abort()
+  unreachable
+last:
+  %index = sub i32 %len, 1
+  %row = call ptr @tb_bootstrap_bool_array_array_get(ptr %array, i32 %index)
+  %clone = call ptr @tb_bootstrap_bool_array_clone(ptr %row)
+  ret ptr %clone
+}
+
+define private ptr @tb_bootstrap_bool_array_array_pop(ptr %array) {
+entry:
+  %len.ptr = getelementptr inbounds %tb_bootstrap_bool_array_array, ptr %array, i32 0, i32 0
+  %len = load i32, ptr %len.ptr
+  %has.items = icmp sgt i32 %len, 0
+  br i1 %has.items, label %pop, label %empty
+empty:
+  %empty.row = call ptr @tb_bootstrap_bool_array_new(i32 0)
+  ret ptr %empty.row
+pop:
+  %index = sub i32 %len, 1
+  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array_array, ptr %array, i32 0, i32 1
+  %data = load ptr, ptr %data.ptr
+  %row.slot = getelementptr inbounds ptr, ptr %data, i32 %index
+  %row = load ptr, ptr %row.slot
+  %owned.ptr = getelementptr inbounds %tb_bootstrap_bool_array_array, ptr %array, i32 0, i32 2
+  %owned = load ptr, ptr %owned.ptr
+  %owned.slot = getelementptr inbounds i8, ptr %owned, i32 %index
+  %owned.byte = load i8, ptr %owned.slot
+  %row.owned = icmp ne i8 %owned.byte, 0
+  br i1 %row.owned, label %transfer, label %clone
+transfer:
+  br label %remove
+clone:
+  %row.clone = call ptr @tb_bootstrap_bool_array_clone(ptr %row)
+  br label %remove
+remove:
+  %result = phi ptr [%row, %transfer], [%row.clone, %clone]
+  store ptr null, ptr %row.slot
+  store i8 0, ptr %owned.slot
+  store i32 %index, ptr %len.ptr
+  ret ptr %result
+}
+
+define private i32 @tb_bootstrap_bool_array_array_push(ptr %array, ptr %row) {
+entry:
+  %len = call i32 @tb_bootstrap_bool_array_array_length(ptr %array)
+  %full = icmp eq i32 %len, 2147483647
+  br i1 %full, label %fail, label %grow
+grow:
+  %next = add i32 %len, 1
+  %count = zext i32 %next to i64
+  %bytes = mul i64 %count, 8
+  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array_array, ptr %array, i32 0, i32 1
+  %old.data = load ptr, ptr %data.ptr
+  %data = call ptr @realloc(ptr %old.data, i64 %bytes)
+  %data.failed = icmp eq ptr %data, null
+  br i1 %data.failed, label %fail, label %grow.flags
+grow.flags:
+  store ptr %data, ptr %data.ptr
+  %owned.ptr = getelementptr inbounds %tb_bootstrap_bool_array_array, ptr %array, i32 0, i32 2
+  %old.owned = load ptr, ptr %owned.ptr
+  %owned = call ptr @realloc(ptr %old.owned, i64 %count)
+  %owned.failed = icmp eq ptr %owned, null
+  br i1 %owned.failed, label %fail, label %append
+append:
+  store ptr %owned, ptr %owned.ptr
+  %slot = getelementptr inbounds ptr, ptr %data, i32 %len
+  %flag = getelementptr inbounds i8, ptr %owned, i32 %len
+  store ptr %row, ptr %slot
+  store i8 1, ptr %flag
+  store i32 %next, ptr %array
+  ret i32 %next
+fail:
+  call void @abort()
+  unreachable
 }

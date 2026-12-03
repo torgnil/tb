@@ -2,14 +2,20 @@ define private ptr __MAP_NEW_NAME__(i32 %len) {
 entry:
   %size.ptr = getelementptr __MAP_STRUCT__, ptr null, i32 1
   %size = ptrtoint ptr %size.ptr to i64
-  %map = call ptr @malloc(i64 %size)
+  %map = call ptr @tb_checked_alloc(i64 %size)
+  %empty = icmp eq i32 %len, 0
+  br i1 %empty, label %empty.map, label %allocate.tables
+empty.map:
+  store __MAP_STRUCT__ zeroinitializer, ptr %map
+  ret ptr %map
+allocate.tables:
   %len64 = sext i32 %len to i64
   %key.bytes = mul i64 %len64, 8
-  %keys = call ptr @malloc(i64 %key.bytes)
+  %keys = call ptr @tb_checked_alloc(i64 %key.bytes)
   %values.end = getelementptr __VALUE_LLVM_TYPE__, ptr null, i32 %len
   %value.bytes = ptrtoint ptr %values.end to i64
-  %values = call ptr @malloc(i64 %value.bytes)
-  %owned = call ptr @malloc(i64 %len64)
+  %values = call ptr @tb_checked_alloc(i64 %value.bytes)
+  %owned = call ptr @tb_checked_alloc(i64 %len64)
   call void @llvm.memset.p0.i64(ptr %keys, i8 0, i64 %key.bytes, i1 false)
   call void @llvm.memset.p0.i64(ptr %values, i8 0, i64 %value.bytes, i1 false)
   call void @llvm.memset.p0.i64(ptr %owned, i8 0, i64 %len64, i1 false)
@@ -135,14 +141,20 @@ loop.step:
 done:
   ret void
 insert:
+  %at.limit = icmp eq i32 %len, 2147483647
+  br i1 %at.limit, label %length.overflow, label %grow
+length.overflow:
+  call void @abort()
+  unreachable
+grow:
   %next.len = add i32 %len, 1
   %next.len64 = sext i32 %next.len to i64
   %key.bytes = mul i64 %next.len64, 8
-  %keys.new = call ptr @malloc(i64 %key.bytes)
+  %keys.new = call ptr @tb_checked_alloc(i64 %key.bytes)
   %values.end = getelementptr __VALUE_LLVM_TYPE__, ptr null, i32 %next.len
   %value.bytes = ptrtoint ptr %values.end to i64
-  %values.new = call ptr @malloc(i64 %value.bytes)
-  %owned.new = call ptr @malloc(i64 %next.len64)
+  %values.new = call ptr @tb_checked_alloc(i64 %value.bytes)
+  %owned.new = call ptr @tb_checked_alloc(i64 %next.len64)
   %has.items = icmp sgt i32 %len, 0
   br i1 %has.items, label %copy.old, label %store.new
 copy.old:

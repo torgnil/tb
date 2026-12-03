@@ -222,26 +222,31 @@ int tb_directory_walk(const char *path, char ***paths_out, int64_t *count_out) {
     char **pending_directories = NULL;
     size_t pending_count = 0;
     size_t pending_capacity = 0;
-    char **names = NULL;
-    int64_t name_count = 0;
+    DIR *directory = NULL;
     const char *current_directory = path;
     int failure_errno = 0;
 
     for (;;) {
-        if (current_directory == NULL) {
-            if (pending_count == 0) {
-                break;
-            }
-            current_directory = pending_directories[--pending_count];
-        }
-
-        if (tb_directory_list(current_directory, &names, &name_count) != 0) {
+        directory = opendir(current_directory);
+        if (directory == NULL) {
             failure_errno = errno;
             goto failure;
         }
 
-        for (int64_t index = 0; index < name_count; index += 1) {
-            char *child_path = tb_directory_join_path(current_directory, names[index]);
+        for (;;) {
+            errno = 0;
+            struct dirent *entry = readdir(directory);
+            if (entry == NULL) {
+                if (errno != 0) {
+                    failure_errno = errno;
+                    goto failure;
+                }
+                break;
+            }
+            if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+                continue;
+            }
+            char *child_path = tb_directory_join_path(current_directory, entry->d_name);
             if (child_path == NULL) {
                 failure_errno = errno;
                 goto failure;
@@ -280,10 +285,16 @@ int tb_directory_walk(const char *path, char ***paths_out, int64_t *count_out) {
             }
         }
 
-        tb_directory_list_free(names, name_count);
-        names = NULL;
-        name_count = 0;
-        current_directory = NULL;
+        int close_result = closedir(directory);
+        directory = NULL;
+        if (close_result != 0) {
+            failure_errno = errno;
+            goto failure;
+        }
+        if (pending_count == 0) {
+            break;
+        }
+        current_directory = pending_directories[--pending_count];
     }
 
     free(pending_directories);
@@ -295,7 +306,9 @@ int tb_directory_walk(const char *path, char ***paths_out, int64_t *count_out) {
     return 0;
 
 failure:
-    tb_directory_list_free(names, name_count);
+    if (directory != NULL) {
+        closedir(directory);
+    }
     tb_directory_list_free(paths, (int64_t)path_count);
     free(pending_directories);
     errno = failure_errno;

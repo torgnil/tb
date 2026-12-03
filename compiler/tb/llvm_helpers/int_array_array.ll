@@ -9,16 +9,19 @@ invalid.length:
 allocate.array:
   %array = call ptr @malloc(i64 24)
   %array.failed = icmp eq ptr %array, null
-  br i1 %array.failed, label %array.abort, label %allocate.data
+  br i1 %array.failed, label %array.abort, label %check.empty
 array.abort:
   call void @abort()
   unreachable
-allocate.data:
-  %len64 = sext i32 %len to i64
+check.empty:
   %is.empty = icmp eq i32 %len, 0
-  %bytes.required = mul i64 %len64, 8
-  %bytes = select i1 %is.empty, i64 8, i64 %bytes.required
-  %alloc.len64 = select i1 %is.empty, i64 1, i64 %len64
+  br i1 %is.empty, label %empty, label %allocate.data
+empty:
+  call void @llvm.memset.p0.i64(ptr %array, i8 0, i64 24, i1 false)
+  ret ptr %array
+allocate.data:
+  %len64 = zext i32 %len to i64
+  %bytes = mul i64 %len64, 8
   %data = call ptr @malloc(i64 %bytes)
   %data.failed = icmp eq ptr %data, null
   br i1 %data.failed, label %data.abort, label %allocate.owned
@@ -27,7 +30,7 @@ data.abort:
   call void @abort()
   unreachable
 allocate.owned:
-  %owned = call ptr @malloc(i64 %alloc.len64)
+  %owned = call ptr @malloc(i64 %len64)
   %owned.failed = icmp eq ptr %owned, null
   br i1 %owned.failed, label %owned.abort, label %initialize
 owned.abort:
@@ -139,39 +142,31 @@ grow:
   %next.len = add i32 %index, 1
   %next.len64 = sext i32 %next.len to i64
   %data.bytes = mul i64 %next.len64, 8
-  %owned.bytes = mul i64 %next.len64, 1
-  %data.new = call ptr @malloc(i64 %data.bytes)
-  %owned.new = call ptr @malloc(i64 %owned.bytes)
-  %data.failed = icmp eq ptr %data.new, null
-  %owned.failed = icmp eq ptr %owned.new, null
-  %allocation.failed = or i1 %data.failed, %owned.failed
-  br i1 %allocation.failed, label %allocation.abort, label %allocation.ready
-allocation.abort:
-  call void @free(ptr %data.new)
-  call void @free(ptr %owned.new)
-  call void @abort()
-  unreachable
-allocation.ready:
-  call void @llvm.memset.p0.i64(ptr %data.new, i8 0, i64 %data.bytes, i1 false)
-  call void @llvm.memset.p0.i64(ptr %owned.new, i8 0, i64 %owned.bytes, i1 false)
   %data.ptr.grow = getelementptr inbounds %tb_bootstrap_int_array_array, ptr %array, i32 0, i32 1
   %data.old = load ptr, ptr %data.ptr.grow
+  %data.new = call ptr @realloc(ptr %data.old, i64 %data.bytes)
+  %data.failed = icmp eq ptr %data.new, null
+  br i1 %data.failed, label %allocation.abort, label %grow.owned
+grow.owned:
+  store ptr %data.new, ptr %data.ptr.grow
   %owned.ptr.grow = getelementptr inbounds %tb_bootstrap_int_array_array, ptr %array, i32 0, i32 2
   %owned.old = load ptr, ptr %owned.ptr.grow
-  %has.items = icmp sgt i32 %len, 0
-  br i1 %has.items, label %copy.old, label %store.new.ptrs
-copy.old:
-  %len64 = sext i32 %len to i64
-  %old.data.bytes = mul i64 %len64, 8
-  %old.owned.bytes = mul i64 %len64, 1
-  call void @llvm.memcpy.p0.p0.i64(ptr %data.new, ptr %data.old, i64 %old.data.bytes, i1 false)
-  call void @llvm.memcpy.p0.p0.i64(ptr %owned.new, ptr %owned.old, i64 %old.owned.bytes, i1 false)
-  br label %store.new.ptrs
-store.new.ptrs:
-  call void @free(ptr %data.old)
-  call void @free(ptr %owned.old)
-  store ptr %data.new, ptr %data.ptr.grow
+  %owned.new = call ptr @realloc(ptr %owned.old, i64 %next.len64)
+  %owned.failed = icmp eq ptr %owned.new, null
+  br i1 %owned.failed, label %allocation.abort, label %initialize.gap
+allocation.abort:
+  call void @abort()
+  unreachable
+initialize.gap:
   store ptr %owned.new, ptr %owned.ptr.grow
+  ; The target slot is written below. Only skipped rows need initialization.
+  %gap = sub i32 %index, %len
+  %gap64 = zext i32 %gap to i64
+  %gap.bytes = mul i64 %gap64, 8
+  %gap.data = getelementptr inbounds ptr, ptr %data.new, i32 %len
+  %gap.owned = getelementptr inbounds i8, ptr %owned.new, i32 %len
+  call void @llvm.memset.p0.i64(ptr %gap.data, i8 0, i64 %gap.bytes, i1 false)
+  call void @llvm.memset.p0.i64(ptr %gap.owned, i8 0, i64 %gap64, i1 false)
   store i32 %next.len, ptr %len.ptr
   br label %store.ready
 store.ready:
@@ -433,22 +428,24 @@ done:
 }
 define private void @tb_bootstrap_int_array_array_fill(ptr %array, ptr %value) {
 entry:
-  %hold = call ptr @tb_bootstrap_int_array_clone(ptr %value)
   %len = call i32 @tb_bootstrap_int_array_array_length(ptr %array)
-  br label %fill.cond
-fill.cond:
-  %index = phi i32 [0, %entry], [%next.index, %fill.step]
-  %keep.loop = icmp slt i32 %index, %len
-  br i1 %keep.loop, label %fill.body, label %fill.done
-fill.body:
-  %copy = call ptr @tb_bootstrap_int_array_clone(ptr %hold)
+  %empty = icmp eq i32 %len, 0
+  br i1 %empty, label %done, label %prepare
+prepare:
+  ; Snapshot before replacing any slot, since value may be a row of array.
+  %first = call ptr @tb_bootstrap_int_array_clone(ptr %value)
+  br label %store
+store:
+  %index = phi i32 [0, %prepare], [%next, %clone]
+  %row = phi ptr [%first, %prepare], [%copy, %clone]
   call void @tb_bootstrap_int_array_array_release_slot(ptr %array, i32 %index)
-  call void @tb_bootstrap_int_array_array_set_owned(ptr %array, i32 %index, ptr %copy, i1 true)
-  br label %fill.step
-fill.step:
-  %next.index = add i32 %index, 1
-  br label %fill.cond
-fill.done:
-  call void @tb_bootstrap_int_array_free(ptr %hold)
+  call void @tb_bootstrap_int_array_array_set_owned(ptr %array, i32 %index, ptr %row, i1 true)
+  %next = add i32 %index, 1
+  %finished = icmp eq i32 %next, %len
+  br i1 %finished, label %done, label %clone
+clone:
+  %copy = call ptr @tb_bootstrap_int_array_clone(ptr %first)
+  br label %store
+done:
   ret void
 }

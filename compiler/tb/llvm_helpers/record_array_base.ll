@@ -9,15 +9,19 @@ invalid.length:
 allocate.object:
   %array = call ptr @malloc(i64 24)
   %array.null = icmp eq ptr %array, null
-  br i1 %array.null, label %array.failed, label %allocate.data
+  br i1 %array.null, label %array.failed, label %check.empty
 array.failed:
   call void @abort()
   unreachable
+check.empty:
+  %is.empty = icmp eq i32 %len, 0
+  br i1 %is.empty, label %empty, label %allocate.data
+empty:
+  call void @llvm.memset.p0.i64(ptr %array, i8 0, i64 24, i1 false)
+  ret ptr %array
 allocate.data:
-  %len64 = sext i32 %len to i64
-  %has.items = icmp sgt i32 %len, 0
-  %alloc.len64 = select i1 %has.items, i64 %len64, i64 1
-  %bytes = mul i64 %alloc.len64, 8
+  %len64 = zext i32 %len to i64
+  %bytes = mul i64 %len64, 8
   %data = call ptr @malloc(i64 %bytes)
   %data.null = icmp eq ptr %data, null
   br i1 %data.null, label %data.failed, label %allocate.owned
@@ -26,7 +30,7 @@ data.failed:
   call void @abort()
   unreachable
 allocate.owned:
-  %owned = call ptr @malloc(i64 %alloc.len64)
+  %owned = call ptr @malloc(i64 %len64)
   %owned.null = icmp eq ptr %owned, null
   br i1 %owned.null, label %owned.failed, label %initialize
 owned.failed:
@@ -36,14 +40,13 @@ owned.failed:
   unreachable
 initialize:
   call void @llvm.memset.p0.i64(ptr %data, i8 0, i64 %bytes, i1 false)
-  call void @llvm.memset.p0.i64(ptr %owned, i8 0, i64 %alloc.len64, i1 false)
+  call void @llvm.memset.p0.i64(ptr %owned, i8 0, i64 %len64, i1 false)
   %len.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 0
   %cap.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 1
   %data.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 2
   %owned.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 3
   store i32 %len, ptr %len.ptr
-  %cap32 = trunc i64 %alloc.len64 to i32
-  store i32 %cap32, ptr %cap.ptr
+  store i32 %len, ptr %cap.ptr
   store ptr %data, ptr %data.ptr
   store ptr %owned, ptr %owned.ptr
   ret ptr %array
@@ -99,29 +102,16 @@ entry:
   %owned.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 3
   %owned = load ptr, ptr %owned.ptr
   %last.index = sub i32 %len, 1
-  br label %shift.cond
-shift.cond:
-  %shift.index = phi i32 [%index, %entry], [%shift.next, %shift.body]
-  %has.next = icmp slt i32 %shift.index, %last.index
-  br i1 %has.next, label %shift.body, label %shift.done
-shift.body:
-  %shift.next = add i32 %shift.index, 1
-  %next.item.slot = getelementptr inbounds ptr, ptr %data, i32 %shift.next
-  %next.item = load ptr, ptr %next.item.slot
-  %item.slot = getelementptr inbounds ptr, ptr %data, i32 %shift.index
-  store ptr %next.item, ptr %item.slot
-  %next.owned.slot = getelementptr inbounds i8, ptr %owned, i32 %shift.next
-  %next.owned = load i8, ptr %next.owned.slot
-  %owned.slot = getelementptr inbounds i8, ptr %owned, i32 %shift.index
-  store i8 %next.owned, ptr %owned.slot
-  br label %shift.cond
-shift.done:
+  %to = zext i32 %index to i64
+  %from = add i64 %to, 1
+  %remaining = sub i32 %last.index, %index
+  %count = zext i32 %remaining to i64
+  call void @tb_array_move_owned_slots(ptr %data, ptr %owned, i64 %from, i64 %to, i64 %count)
   %tail.slot = getelementptr inbounds ptr, ptr %data, i32 %last.index
   store ptr null, ptr %tail.slot
   %tail.owned.slot = getelementptr inbounds i8, ptr %owned, i32 %last.index
   store i8 0, ptr %tail.owned.slot
-  %next.len = sub i32 %len, 1
-  store i32 %next.len, ptr %len.ptr
+  store i32 %last.index, ptr %len.ptr
   ret void
 }
 define private i32 @tb_bootstrap_record_array_length___RECORD__(ptr %array) {
@@ -153,15 +143,7 @@ check.capacity:
   %data.old = load ptr, ptr %data.ptr
   %owned.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 3
   %owned.old = load ptr, ptr %owned.ptr
-  br i1 %has.capacity, label %store.existing, label %grow
-store.existing:
-  %slot.existing = getelementptr inbounds ptr, ptr %data.old, i32 %len
-  store ptr %value, ptr %slot.existing
-  %owned.slot.existing = getelementptr inbounds i8, ptr %owned.old, i32 %len
-  %owned.byte.existing = zext i1 %is_owned to i8
-  store i8 %owned.byte.existing, ptr %owned.slot.existing
-  store i32 %next.len, ptr %len.ptr
-  ret i32 %next.len
+  br i1 %has.capacity, label %append, label %grow
 grow:
   %cap64 = sext i32 %cap to i64
   %cap.twice64 = mul i64 %cap64, 2
@@ -174,44 +156,35 @@ grow:
   %new.cap64 = select i1 %cap.big.enough, i64 %cap.base64, i64 %next.len64
   %new.cap = trunc i64 %new.cap64 to i32
   %data.bytes = mul i64 %new.cap64, 8
-  %owned.bytes = mul i64 %new.cap64, 1
-  %data.new = call ptr @malloc(i64 %data.bytes)
-  %data.new.null = icmp eq ptr %data.new, null
-  br i1 %data.new.null, label %data.growth.failed, label %allocate.owned.growth
-data.growth.failed:
+  %data.new = call ptr @realloc(ptr %data.old, i64 %data.bytes)
+  %data.failed = icmp eq ptr %data.new, null
+  br i1 %data.failed, label %growth.failed, label %grow.owned
+grow.owned:
+  store ptr %data.new, ptr %data.ptr
+  %owned.new = call ptr @realloc(ptr %owned.old, i64 %new.cap64)
+  %owned.failed = icmp eq ptr %owned.new, null
+  br i1 %owned.failed, label %growth.failed, label %initialize.spare
+growth.failed:
   call void @abort()
   unreachable
-allocate.owned.growth:
-  %owned.new = call ptr @malloc(i64 %owned.bytes)
-  %owned.new.null = icmp eq ptr %owned.new, null
-  br i1 %owned.new.null, label %owned.growth.failed, label %initialize.growth
-owned.growth.failed:
-  call void @free(ptr %data.new)
-  call void @abort()
-  unreachable
-initialize.growth:
-  call void @llvm.memset.p0.i64(ptr %data.new, i8 0, i64 %data.bytes, i1 false)
-  call void @llvm.memset.p0.i64(ptr %owned.new, i8 0, i64 %owned.bytes, i1 false)
-  %has.items = icmp sgt i32 %len, 0
-  br i1 %has.items, label %copy.old, label %store.new
-copy.old:
-  %len64 = sext i32 %len to i64
-  %old.data.bytes = mul i64 %len64, 8
-  %old.owned.bytes = mul i64 %len64, 1
-  call void @llvm.memcpy.p0.p0.i64(ptr %data.new, ptr %data.old, i64 %old.data.bytes, i1 false)
-  call void @llvm.memcpy.p0.p0.i64(ptr %owned.new, ptr %owned.old, i64 %old.owned.bytes, i1 false)
-  br label %store.new
-store.new:
-  %slot = getelementptr inbounds ptr, ptr %data.new, i32 %len
+initialize.spare:
+  %spare = sub i64 %new.cap64, %next.len64
+  %spare.bytes = mul i64 %spare, 8
+  %data.spare = getelementptr inbounds ptr, ptr %data.new, i64 %next.len64
+  %owned.spare = getelementptr inbounds i8, ptr %owned.new, i64 %next.len64
+  call void @llvm.memset.p0.i64(ptr %data.spare, i8 0, i64 %spare.bytes, i1 false)
+  call void @llvm.memset.p0.i64(ptr %owned.spare, i8 0, i64 %spare, i1 false)
+  store ptr %owned.new, ptr %owned.ptr
+  store i32 %new.cap, ptr %cap.ptr
+  br label %append
+append:
+  %data = phi ptr [%data.old, %check.capacity], [%data.new, %initialize.spare]
+  %owned = phi ptr [%owned.old, %check.capacity], [%owned.new, %initialize.spare]
+  %slot = getelementptr inbounds ptr, ptr %data, i32 %len
   store ptr %value, ptr %slot
-  %owned.slot = getelementptr inbounds i8, ptr %owned.new, i32 %len
+  %owned.slot = getelementptr inbounds i8, ptr %owned, i32 %len
   %owned.byte = zext i1 %is_owned to i8
   store i8 %owned.byte, ptr %owned.slot
-  call void @free(ptr %data.old)
-  call void @free(ptr %owned.old)
-  store i32 %new.cap, ptr %cap.ptr
-  store ptr %data.new, ptr %data.ptr
-  store ptr %owned.new, ptr %owned.ptr
   store i32 %next.len, ptr %len.ptr
   ret i32 %next.len
 }
@@ -331,6 +304,40 @@ loop.done:
   call void @free(ptr %data)
   call void @free(ptr %array)
   br label %done
+done:
+  ret void
+}
+
+define private void @tb_bootstrap_record_array_reverse___RECORD__(ptr %array) {
+entry:
+  %len = call i32 @tb_bootstrap_record_array_length___RECORD__(ptr %array)
+  %pairs = lshr i32 %len, 1
+  %last = sub i32 %len, 1
+  br label %loop
+loop:
+  %left = phi i32 [0, %entry], [%next, %swap]
+  %more = icmp ult i32 %left, %pairs
+  br i1 %more, label %swap, label %done
+swap:
+  %right = sub i32 %last, %left
+  %data.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 2
+  %data = load ptr, ptr %data.ptr
+  %a = getelementptr inbounds ptr, ptr %data, i32 %left
+  %b = getelementptr inbounds ptr, ptr %data, i32 %right
+  %av = load ptr, ptr %a
+  %bv = load ptr, ptr %b
+  store ptr %av, ptr %b
+  store ptr %bv, ptr %a
+  %owned.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 3
+  %owned = load ptr, ptr %owned.ptr
+  %af = getelementptr inbounds i8, ptr %owned, i32 %left
+  %bf = getelementptr inbounds i8, ptr %owned, i32 %right
+  %ao = load i8, ptr %af
+  %bo = load i8, ptr %bf
+  store i8 %ao, ptr %bf
+  store i8 %bo, ptr %af
+  %next = add i32 %left, 1
+  br label %loop
 done:
   ret void
 }

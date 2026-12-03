@@ -17,10 +17,10 @@ entry:
 
 define private ptr @tb_bootstrap_int_set_new() {
 entry:
-  %set = call ptr @malloc(i64 40)
-  %data = call ptr @malloc(i64 32)
-  %hashes = call ptr @malloc(i64 64)
-  %index.values = call ptr @malloc(i64 64)
+  %set = call ptr @tb_checked_alloc(i64 40)
+  %data = call ptr @tb_checked_alloc(i64 32)
+  %hashes = call ptr @tb_checked_alloc(i64 64)
+  %index.values = call ptr @tb_checked_alloc(i64 64)
   call void @llvm.memset.p0.i64(ptr %data, i8 0, i64 32, i1 false)
   call void @llvm.memset.p0.i64(ptr %hashes, i8 0, i64 64, i1 false)
   %len.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 0
@@ -106,6 +106,9 @@ entry:
   ret void
 }
 
+declare i32 @llvm.sadd.sat.i32(i32, i32)
+declare i32 @llvm.uadd.sat.i32(i32, i32)
+
 define private void @tb_bootstrap_int_set_reserve_for_add(ptr %set) {
 entry:
   %len.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 0
@@ -118,51 +121,60 @@ entry:
   %cap = load i32, ptr %cap.ptr
   %data = load ptr, ptr %data.ptr
   %index.cap = load i32, ptr %index.cap.ptr
+  %at.limit = icmp eq i32 %len, 2147483647
+  br i1 %at.limit, label %length.failed, label %check.capacity
+length.failed:
+  call void @abort()
+  unreachable
+check.capacity:
+  ; Twice a valid length fits in an unsigned i32, as does the hash capacity.
   %next.len = add i32 %len, 1
   %next.used.twice = mul i32 %next.len, 2
-  %has.index.capacity = icmp slt i32 %next.used.twice, %index.cap
+  %has.index.capacity = icmp ult i32 %next.used.twice, %index.cap
   %has.data.capacity = icmp slt i32 %len, %cap
-  %has.capacity = and i1 %has.index.capacity, %has.data.capacity
-  br i1 %has.capacity, label %done, label %grow
-grow:
-  %cap.doubled = mul i32 %cap, 2
-  %new.cap = select i1 %has.data.capacity, i32 %cap, i32 %cap.doubled
-  %index.cap.is_zero = icmp eq i32 %index.cap, 0
-  %index.doubled = mul i32 %index.cap, 2
-  %new.index.cap = select i1 %has.index.capacity, i32 %index.cap, i32 %index.doubled
-  %new.cap64 = sext i32 %new.cap to i64
-  %new.index.cap64 = sext i32 %new.index.cap to i64
+  br i1 %has.data.capacity, label %check.index, label %grow.data
+grow.data:
+  %new.cap = call i32 @llvm.sadd.sat.i32(i32 %cap, i32 %cap)
+  %new.cap64 = zext i32 %new.cap to i64
   %new.data.bytes = mul i64 %new.cap64, 8
+  %new.data = call ptr @realloc(ptr %data, i64 %new.data.bytes)
+  %data.failed = icmp eq ptr %new.data, null
+  br i1 %data.failed, label %allocation.failed, label %store.data
+allocation.failed:
+  call void @abort()
+  unreachable
+store.data:
+  store ptr %new.data, ptr %data.ptr
+  store i32 %new.cap, ptr %cap.ptr
+  br label %check.index
+check.index:
+  br i1 %has.index.capacity, label %done, label %grow.index
+grow.index:
+  %new.index.cap = call i32 @llvm.uadd.sat.i32(i32 %index.cap, i32 %index.cap)
+  %new.index.cap64 = zext i32 %new.index.cap to i64
   %new.index.bytes = mul i64 %new.index.cap64, 8
   %old.hashes = load ptr, ptr %hashes.ptr
   %old.index.values = load ptr, ptr %index.values.ptr
-  %new.data = call ptr @malloc(i64 %new.data.bytes)
-  %new.hashes = call ptr @malloc(i64 %new.index.bytes)
-  %new.index.values = call ptr @malloc(i64 %new.index.bytes)
-  call void @llvm.memset.p0.i64(ptr %new.data, i8 0, i64 %new.data.bytes, i1 false)
+  %new.hashes = call ptr @tb_checked_alloc(i64 %new.index.bytes)
+  %new.index.values = call ptr @tb_checked_alloc(i64 %new.index.bytes)
   call void @llvm.memset.p0.i64(ptr %new.hashes, i8 0, i64 %new.index.bytes, i1 false)
-  store i32 %new.cap, ptr %cap.ptr
-  store ptr %new.data, ptr %data.ptr
   store i32 %new.index.cap, ptr %index.cap.ptr
   store ptr %new.hashes, ptr %hashes.ptr
   store ptr %new.index.values, ptr %index.values.ptr
-  %len64 = sext i32 %len to i64
-  %old.data.bytes = mul i64 %len64, 8
-  call void @llvm.memcpy.p0.p0.i64(ptr %new.data, ptr %data, i64 %old.data.bytes, i1 false)
+  %elements = load ptr, ptr %data.ptr
   br label %rehash.loop
 rehash.loop:
-  %rehash.index = phi i32 [0, %grow], [%rehash.next.index, %rehash.body]
+  %rehash.index = phi i32 [0, %grow.index], [%rehash.next.index, %rehash.body]
   %rehash.more = icmp slt i32 %rehash.index, %len
   br i1 %rehash.more, label %rehash.body, label %grow.done
 rehash.body:
-  %value.slot = getelementptr inbounds i64, ptr %data, i32 %rehash.index
+  %value.slot = getelementptr inbounds i64, ptr %elements, i32 %rehash.index
   %value = load i64, ptr %value.slot
   %hash = call i64 @tb_bootstrap_int_set_hash(i64 %value)
   call void @tb_bootstrap_int_set_insert_index(ptr %set, i64 %hash, i64 %value)
   %rehash.next.index = add i32 %rehash.index, 1
   br label %rehash.loop
 grow.done:
-  call void @free(ptr %data)
   call void @free(ptr %old.hashes)
   call void @free(ptr %old.index.values)
   ret void
@@ -210,7 +222,12 @@ entry:
   %data.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 2
   %index.cap.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 3
   %hashes.ptr.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 4
-  %present = call i1 @tb_bootstrap_int_set_contains(ptr %set, i64 %value)
+  %hashes = load ptr, ptr %hashes.ptr.ptr
+  %hash = call i64 @tb_bootstrap_int_set_hash(i64 %value)
+  %slot = call i64 @tb_bootstrap_int_set_find_slot(ptr %set, i64 %hash, i64 %value)
+  %hash.slot = getelementptr inbounds i64, ptr %hashes, i64 %slot
+  %stored.hash = load i64, ptr %hash.slot
+  %present = icmp ne i64 %stored.hash, 0
   br i1 %present, label %find.data, label %absent
 find.data:
   %len = load i32, ptr %len.ptr
@@ -226,44 +243,51 @@ find.next.block:
   %find.next = add i32 %find.index, 1
   br label %find.loop
 shift.start:
-  %shift.index = add i32 %find.index, 1
-  br label %shift.loop
-shift.loop:
-  %current.index = phi i32 [%shift.index, %shift.start], [%next.shift.index, %shift.body]
-  %has.more = icmp slt i32 %current.index, %len
-  br i1 %has.more, label %shift.body, label %shift.done
-shift.body:
-  %previous.index = sub i32 %current.index, 1
-  %current.slot = getelementptr inbounds i64, ptr %data, i32 %current.index
-  %previous.slot = getelementptr inbounds i64, ptr %data, i32 %previous.index
-  %current.value = load i64, ptr %current.slot
-  store i64 %current.value, ptr %previous.slot
-  %next.shift.index = add i32 %current.index, 1
-  br label %shift.loop
-shift.done:
-  %last.index = sub i32 %len, 1
-  %last.slot = getelementptr inbounds i64, ptr %data, i32 %last.index
-  store i64 0, ptr %last.slot
   %next.len = sub i32 %len, 1
+  %tail = sub i32 %next.len, %find.index
+  %tail64 = zext i32 %tail to i64
+  %bytes = mul i64 %tail64, 8
+  %source = getelementptr inbounds i64, ptr %find.slot, i64 1
+  call void @llvm.memmove.p0.p0.i64(ptr %find.slot, ptr %source, i64 %bytes, i1 false)
+  %last.slot = getelementptr inbounds i64, ptr %data, i32 %next.len
+  store i64 0, ptr %last.slot
   store i32 %next.len, ptr %len.ptr
-  %hashes.ptr = load ptr, ptr %hashes.ptr.ptr
   %index.cap = load i32, ptr %index.cap.ptr
-  %index.cap64 = zext i32 %index.cap to i64
-  %hash.bytes = mul i64 %index.cap64, 8
-  call void @llvm.memset.p0.i64(ptr %hashes.ptr, i8 0, i64 %hash.bytes, i1 false)
-  br label %rebuild.loop
-rebuild.loop:
-  %rebuild.index = phi i32 [0, %shift.done], [%rebuild.next, %rebuild.body]
-  %has.items = icmp slt i32 %rebuild.index, %next.len
-  br i1 %has.items, label %rebuild.body, label %removed
-rebuild.body:
-  %rebuild.slot = getelementptr inbounds i64, ptr %data, i32 %rebuild.index
-  %rebuild.value = load i64, ptr %rebuild.slot
-  %rebuild.hash = call i64 @tb_bootstrap_int_set_hash(i64 %rebuild.value)
-  call void @tb_bootstrap_int_set_insert_index(ptr %set, i64 %rebuild.hash, i64 %rebuild.value)
-  %rebuild.next = add i32 %rebuild.index, 1
-  br label %rebuild.loop
+  %capacity = zext i32 %index.cap to i64
+  %values.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 5
+  %values = load ptr, ptr %values.ptr
+  br label %scan
+scan:
+  %hole = phi i64 [%slot, %shift.start], [%next.hole, %advance]
+  %previous = phi i64 [%slot, %shift.start], [%current, %advance]
+  %next = add i64 %previous, 1
+  %at.end = icmp eq i64 %next, %capacity
+  %current = select i1 %at.end, i64 0, i64 %next
+  %current.hash.slot = getelementptr inbounds i64, ptr %hashes, i64 %current
+  %current.hash = load i64, ptr %current.hash.slot
+  %empty = icmp eq i64 %current.hash, 0
+  br i1 %empty, label %removed, label %check.path
+check.path:
+  ; In circular order from home, move the entry if the hole precedes it.
+  %home = urem i64 %current.hash, %capacity
+  %hole.offset = sub i64 %hole, %home
+  %current.offset = sub i64 %current, %home
+  %crosses.hole = icmp ult i64 %hole.offset, %current.offset
+  br i1 %crosses.hole, label %move, label %advance
+move:
+  %dest.hash = getelementptr inbounds i64, ptr %hashes, i64 %hole
+  store i64 %current.hash, ptr %dest.hash
+  %source.value = getelementptr inbounds i64, ptr %values, i64 %current
+  %item = load i64, ptr %source.value
+  %dest.value = getelementptr inbounds i64, ptr %values, i64 %hole
+  store i64 %item, ptr %dest.value
+  br label %advance
+advance:
+  %next.hole = phi i64 [%hole, %check.path], [%current, %move]
+  br label %scan
 removed:
+  %final.hole = getelementptr inbounds i64, ptr %hashes, i64 %hole
+  store i64 0, ptr %final.hole
   ret i1 true
 absent:
   ret i1 false

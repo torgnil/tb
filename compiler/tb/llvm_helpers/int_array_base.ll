@@ -10,7 +10,13 @@ invalid.length:
 allocate.object:
   %array = call ptr @malloc(i64 16)
   %array.null = icmp eq ptr %array, null
-  br i1 %array.null, label %allocation.failed, label %allocate.data
+  br i1 %array.null, label %allocation.failed, label %check.empty
+check.empty:
+  %empty = icmp eq i32 %len, 0
+  br i1 %empty, label %initialize.empty, label %allocate.data
+initialize.empty:
+  call void @llvm.memset.p0.i64(ptr %array, i8 0, i64 16, i1 false)
+  ret ptr %array
 allocate.data:
   %cap.small = icmp slt i32 %len, 4
   %cap = select i1 %cap.small, i32 4, i32 %len
@@ -66,19 +72,17 @@ entry:
   %slice.len64 = sub i64 %end.clamped, %start.clamped
   %slice.len32 = trunc i64 %slice.len64 to i32
   %result = call ptr @tb_bootstrap_int_array_new(i32 %slice.len32)
-  br label %loop.cond
-loop.cond:
-  %index = phi i32 [0, %entry], [%next.index, %loop.body]
-  %index64 = sext i32 %index to i64
-  %keep.loop = icmp slt i64 %index64, %slice.len64
-  br i1 %keep.loop, label %loop.body, label %done
-loop.body:
-  %source.index64 = add i64 %start.clamped, %index64
-  %source.index32 = trunc i64 %source.index64 to i32
-  %value = call i64 @tb_bootstrap_int_array_get(ptr %array, i32 %source.index32)
-  call void @tb_bootstrap_int_array_set(ptr %result, i32 %index, i64 %value)
-  %next.index = add i32 %index, 1
-  br label %loop.cond
+  %empty = icmp eq i64 %slice.len64, 0
+  br i1 %empty, label %done, label %copy
+copy:
+  %source.slot = getelementptr inbounds %tb_bootstrap_int_array, ptr %array, i32 0, i32 2
+  %source = load ptr, ptr %source.slot
+  %first = getelementptr inbounds i64, ptr %source, i64 %start.clamped
+  %dest.slot = getelementptr inbounds %tb_bootstrap_int_array, ptr %result, i32 0, i32 2
+  %dest = load ptr, ptr %dest.slot
+  %bytes = mul i64 %slice.len64, 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %dest, ptr %first, i64 %bytes, i1 false)
+  br label %done
 done:
   ret ptr %result
 }
@@ -306,20 +310,21 @@ eq:
 }
 define private ptr @tb_bootstrap_int_array_sort_asc(ptr %array) {
 entry:
-  %len = call i32 @tb_bootstrap_int_array_length(ptr %array)
-  %len64 = sext i32 %len to i64
-  %data.ptr = getelementptr inbounds %tb_bootstrap_int_array, ptr %array, i32 0, i32 2
-  %data = load ptr, ptr %data.ptr
-  call void @qsort(ptr %data, i64 %len64, i64 8, ptr @tb_bootstrap_cmp_int_asc)
-  ret ptr %array
+  %sorted = call ptr @tb_bootstrap_int_array_sort_by(ptr %array, ptr @tb_bootstrap_cmp_int_asc)
+  ret ptr %sorted
 }
 define private ptr @tb_bootstrap_int_array_sort_by(ptr %array, ptr %cmp) {
 entry:
   %len = call i32 @tb_bootstrap_int_array_length(ptr %array)
+  %has.pair = icmp sgt i32 %len, 1
+  br i1 %has.pair, label %sort, label %done
+sort:
   %len64 = sext i32 %len to i64
   %data.ptr = getelementptr inbounds %tb_bootstrap_int_array, ptr %array, i32 0, i32 2
   %data = load ptr, ptr %data.ptr
   call void @qsort(ptr %data, i64 %len64, i64 8, ptr %cmp)
+  br label %done
+done:
   ret ptr %array
 }
 define private ptr @tb_bootstrap_int_array_reverse(ptr %array) {
@@ -352,19 +357,21 @@ done:
 }
 define private ptr @tb_bootstrap_int_array_sort_desc(ptr %array) {
 entry:
-  %len = call i32 @tb_bootstrap_int_array_length(ptr %array)
-  %len64 = sext i32 %len to i64
-  %data.ptr = getelementptr inbounds %tb_bootstrap_int_array, ptr %array, i32 0, i32 2
-  %data = load ptr, ptr %data.ptr
-  call void @qsort(ptr %data, i64 %len64, i64 8, ptr @tb_bootstrap_cmp_int_desc)
-  ret ptr %array
+  %sorted = call ptr @tb_bootstrap_int_array_sort_by(ptr %array, ptr @tb_bootstrap_cmp_int_desc)
+  ret ptr %sorted
 }
 define private ptr @tb_bootstrap_create_prio_q_int_by(ptr %array, ptr %cmp) {
 entry:
+  %pq = call ptr @malloc(i64 16)
+  %failed = icmp eq ptr %pq, null
+  br i1 %failed, label %allocation.failed, label %prepare
+allocation.failed:
+  call void @abort()
+  unreachable
+prepare:
   %clone = call ptr @tb_bootstrap_int_array_clone(ptr %array)
   %ascending = call ptr @tb_bootstrap_int_array_sort_by(ptr %clone, ptr %cmp)
   %sorted = call ptr @tb_bootstrap_int_array_reverse(ptr %ascending)
-  %pq = call ptr @malloc(i64 16)
   %array.ptr = getelementptr inbounds %tb_bootstrap_prio_q_int, ptr %pq, i32 0, i32 0
   %cmp.ptr = getelementptr inbounds %tb_bootstrap_prio_q_int, ptr %pq, i32 0, i32 1
   store ptr %sorted, ptr %array.ptr
@@ -485,20 +492,19 @@ grow:
   %cap64 = sext i32 %cap to i64
   %doubled.cap64 = mul i64 %cap64, 2
   %cap.too.large = icmp sgt i64 %doubled.cap64, 2147483647
-  %new.cap64 = select i1 %cap.too.large, i64 2147483647, i64 %doubled.cap64
+  %bounded.cap64 = select i1 %cap.too.large, i64 2147483647, i64 %doubled.cap64
+  ; Empty arrays have no backing storage.
+  %cap.empty = icmp eq i32 %cap, 0
+  %new.cap64 = select i1 %cap.empty, i64 4, i64 %bounded.cap64
   %new.cap = trunc i64 %new.cap64 to i32
   %new.bytes = mul i64 %new.cap64, 8
-  %new.data = call ptr @malloc(i64 %new.bytes)
+  %new.data = call ptr @realloc(ptr %data.old, i64 %new.bytes)
   %new.data.null = icmp eq ptr %new.data, null
-  br i1 %new.data.null, label %allocation.failed, label %copy
+  br i1 %new.data.null, label %allocation.failed, label %update.storage
 allocation.failed:
   call void @abort()
   unreachable
-copy:
-  %old.cap64 = sext i32 %cap to i64
-  %old.bytes = mul i64 %old.cap64, 8
-  call void @llvm.memcpy.p0.p0.i64(ptr %new.data, ptr %data.old, i64 %old.bytes, i1 false)
-  call void @free(ptr %data.old)
+update.storage:
   store i32 %new.cap, ptr %cap.ptr
   store ptr %new.data, ptr %data.ptr
   br label %store
@@ -519,24 +525,15 @@ entry:
   %index.nonneg = select i1 %index.low, i64 0, i64 %index
   %index.high = icmp sgt i64 %index.nonneg, %len64
   %index.clamped64 = select i1 %index.high, i64 %len64, i64 %index.nonneg
-  %index.clamped = trunc i64 %index.clamped64 to i32
   %new.len = call i32 @tb_bootstrap_int_array_push(ptr %array, i64 0)
-  %old.last = sub i32 %new.len, 2
-  %need.shift = icmp sge i32 %old.last, %index.clamped
-  br label %loop.cond
-loop.cond:
-  %current = phi i32 [%old.last, %entry], [%prev.current, %loop.body]
-  %keep.loop = icmp sge i32 %current, %index.clamped
-  %can.loop = and i1 %need.shift, %keep.loop
-  br i1 %can.loop, label %loop.body, label %store
-loop.body:
-  %item = call i64 @tb_bootstrap_int_array_get(ptr %array, i32 %current)
-  %dest = add i32 %current, 1
-  call void @tb_bootstrap_int_array_set(ptr %array, i32 %dest, i64 %item)
-  %prev.current = sub i32 %current, 1
-  br label %loop.cond
-store:
-  call void @tb_bootstrap_int_array_set(ptr %array, i32 %index.clamped, i64 %value)
+  %data.ptr = getelementptr inbounds %tb_bootstrap_int_array, ptr %array, i32 0, i32 2
+  %data = load ptr, ptr %data.ptr
+  %slot = getelementptr inbounds i64, ptr %data, i64 %index.clamped64
+  %next = getelementptr inbounds i64, ptr %slot, i64 1
+  %tail = sub i64 %len64, %index.clamped64
+  %bytes = mul i64 %tail, 8
+  call void @llvm.memmove.p0.p0.i64(ptr %next, ptr %slot, i64 %bytes, i1 false)
+  store i64 %value, ptr %slot
   ret i32 %new.len
 }
 define private i64 @tb_bootstrap_int_array_pop(ptr %array) {
@@ -568,22 +565,16 @@ entry:
 empty:
   ret i64 0
 remove:
-  %index32 = trunc i64 %index to i32
-  %value = call i64 @tb_bootstrap_int_array_get(ptr %array, i32 %index32)
+  %data.ptr = getelementptr inbounds %tb_bootstrap_int_array, ptr %array, i32 0, i32 2
+  %data = load ptr, ptr %data.ptr
+  %slot = getelementptr inbounds i64, ptr %data, i64 %index
+  %value = load i64, ptr %slot
+  %next.index = add i64 %index, 1
+  %next = getelementptr inbounds i64, ptr %data, i64 %next.index
+  %tail = sub i64 %len64, %next.index
+  %bytes = mul i64 %tail, 8
+  call void @llvm.memmove.p0.p0.i64(ptr %slot, ptr %next, i64 %bytes, i1 false)
   %last.index = sub i32 %len, 1
-  %has.tail = icmp slt i32 %index32, %last.index
-  br i1 %has.tail, label %loop.cond, label %shrink
-loop.cond:
-  %current = phi i32 [%index32, %remove], [%next.current, %loop.body]
-  %keep.loop = icmp slt i32 %current, %last.index
-  br i1 %keep.loop, label %loop.body, label %shrink
-loop.body:
-  %src = add i32 %current, 1
-  %item = call i64 @tb_bootstrap_int_array_get(ptr %array, i32 %src)
-  call void @tb_bootstrap_int_array_set(ptr %array, i32 %current, i64 %item)
-  %next.current = add i32 %current, 1
-  br label %loop.cond
-shrink:
   store i32 %last.index, ptr %len.ptr
   ret i64 %value
 }
@@ -611,6 +602,25 @@ loop.step:
   br label %loop.cond
 done:
   ret i64 %sum
+}
+define private i64 @tb_bootstrap_int_array_product(ptr %array) {
+entry:
+  %len = call i32 @tb_bootstrap_int_array_length(ptr %array)
+  br label %loop.cond
+loop.cond:
+  %index = phi i32 [0, %entry], [%next.index, %loop.step]
+  %product = phi i64 [1, %entry], [%next.product, %loop.step]
+  %keep.loop = icmp slt i32 %index, %len
+  br i1 %keep.loop, label %loop.body, label %done
+loop.body:
+  %value = call i64 @tb_bootstrap_int_array_get(ptr %array, i32 %index)
+  %next.product = mul i64 %product, %value
+  br label %loop.step
+loop.step:
+  %next.index = add i32 %index, 1
+  br label %loop.cond
+done:
+  ret i64 %product
 }
 define private i32 @tb_bootstrap_print_int_array(ptr %array) {
 entry:

@@ -29,14 +29,13 @@ define private void @tb_bootstrap_map_int_int_grow(ptr %map) {
 entry:
   %cap.ptr = getelementptr inbounds __MAP_STRUCT__, ptr %map, i32 0, i32 1
   %old.cap = load i32, ptr %cap.ptr
-  %grown = mul i32 %old.cap, 2
-  %new.cap = add i32 %grown, 1
+  %new.cap = call i32 @tb_map_capacity(i32 %old.cap)
   %new.cap64 = zext i32 %new.cap to i64
   %key.bytes = mul i64 %new.cap64, 8
-  %keys.new = call ptr @malloc(i64 %key.bytes)
+  %keys.new = call ptr @tb_checked_alloc(i64 %key.bytes)
   %value.bytes = mul i64 %new.cap64, 8
-  %values.new = call ptr @malloc(i64 %value.bytes)
-  %states.new = call ptr @malloc(i64 %new.cap64)
+  %values.new = call ptr @tb_checked_alloc(i64 %value.bytes)
+  %states.new = call ptr @tb_checked_alloc(i64 %new.cap64)
   call void @llvm.memset.p0.i64(ptr %keys.new, i8 0, i64 %key.bytes, i1 false)
   call void @llvm.memset.p0.i64(ptr %values.new, i8 0, i64 %value.bytes, i1 false)
   call void @llvm.memset.p0.i64(ptr %states.new, i8 0, i64 %new.cap64, i1 false)
@@ -81,17 +80,14 @@ define private ptr __MAP_NEW_NAME__(i32 %len) {
 entry:
   %size.ptr = getelementptr __MAP_STRUCT__, ptr null, i32 1
   %size = ptrtoint ptr %size.ptr to i64
-  %map = call ptr @malloc(i64 %size)
-  %double.len = mul i32 %len, 2
-  %requested.cap = add i32 %double.len, 1
-  %small = icmp slt i32 %requested.cap, 8
-  %cap = select i1 %small, i32 8, i32 %requested.cap
+  %map = call ptr @tb_checked_alloc(i64 %size)
+  %cap = call i32 @tb_map_capacity(i32 %len)
   %cap64 = zext i32 %cap to i64
   %key.bytes = mul i64 %cap64, 8
-  %keys = call ptr @malloc(i64 %key.bytes)
+  %keys = call ptr @tb_checked_alloc(i64 %key.bytes)
   %value.bytes = mul i64 %cap64, 8
-  %values = call ptr @malloc(i64 %value.bytes)
-  %states = call ptr @malloc(i64 %cap64)
+  %values = call ptr @tb_checked_alloc(i64 %value.bytes)
+  %states = call ptr @tb_checked_alloc(i64 %cap64)
   call void @llvm.memset.p0.i64(ptr %keys, i8 0, i64 %key.bytes, i1 false)
   call void @llvm.memset.p0.i64(ptr %values, i8 0, i64 %value.bytes, i1 false)
   call void @llvm.memset.p0.i64(ptr %states, i8 0, i64 %cap64, i1 false)
@@ -200,26 +196,17 @@ entry:
   %len.ptr = getelementptr inbounds __MAP_STRUCT__, ptr %map, i32 0, i32 0
   %len = load i32, ptr %len.ptr
   %cap.ptr = getelementptr inbounds __MAP_STRUCT__, ptr %map, i32 0, i32 1
-  %cap = load i32, ptr %cap.ptr
-  %next.len = add i32 %len, 1
-  %load.left = mul i32 %next.len, 10
-  %load.right = mul i32 %cap, 7
-  %needs.grow = icmp sgt i32 %load.left, %load.right
-  br i1 %needs.grow, label %grow, label %probe.setup
-grow:
-  call void @tb_bootstrap_map_int_int_grow(ptr %map)
+  %hash = call i64 @tb_bootstrap_hash_int(i64 %key)
   br label %probe.setup
 probe.setup:
-  %cap.ptr.reload = getelementptr inbounds __MAP_STRUCT__, ptr %map, i32 0, i32 1
-  %cap.reload = load i32, ptr %cap.ptr.reload
+  %cap = load i32, ptr %cap.ptr
   %keys.ptr = getelementptr inbounds __MAP_STRUCT__, ptr %map, i32 0, i32 2
   %keys = load ptr, ptr %keys.ptr
   %values.ptr = getelementptr inbounds __MAP_STRUCT__, ptr %map, i32 0, i32 3
   %values = load ptr, ptr %values.ptr
   %states.ptr = getelementptr inbounds __MAP_STRUCT__, ptr %map, i32 0, i32 4
   %states = load ptr, ptr %states.ptr
-  %hash = call i64 @tb_bootstrap_hash_int(i64 %key)
-  %cap64 = zext i32 %cap.reload to i64
+  %cap64 = zext i32 %cap to i64
   %slot64 = urem i64 %hash, %cap64
   %slot = trunc i64 %slot64 to i32
   br label %probe
@@ -228,7 +215,7 @@ probe:
   %state.slot = getelementptr inbounds i8, ptr %states, i32 %index
   %state = load i8, ptr %state.slot
   %is.empty = icmp eq i8 %state, 0
-  br i1 %is.empty, label %insert, label %check
+  br i1 %is.empty, label %check.capacity, label %check
 check:
   %key.slot = getelementptr inbounds i64, ptr %keys, i32 %index
   %key.value = load i64, ptr %key.slot
@@ -238,19 +225,24 @@ update:
   %value.slot = getelementptr inbounds i64, ptr %values, i32 %index
   store i64 %value, ptr %value.slot
   ret void
+check.capacity:
+  %needs.grow = call i1 @tb_map_needs_growth(i32 %len, i32 %cap)
+  br i1 %needs.grow, label %grow, label %insert
+grow:
+  call void @tb_bootstrap_map_int_int_grow(ptr %map)
+  br label %probe.setup
 insert:
   %key.slot.insert = getelementptr inbounds i64, ptr %keys, i32 %index
   store i64 %key, ptr %key.slot.insert
   %value.slot.insert = getelementptr inbounds i64, ptr %values, i32 %index
   store i64 %value, ptr %value.slot.insert
   store i8 1, ptr %state.slot
-  %len.old = load i32, ptr %len.ptr
-  %len.new = add i32 %len.old, 1
+  %len.new = add i32 %len, 1
   store i32 %len.new, ptr %len.ptr
   ret void
 step:
   %next.raw = add i32 %index, 1
-  %wrap = icmp eq i32 %next.raw, %cap.reload
+  %wrap = icmp eq i32 %next.raw, %cap
   %next.index = select i1 %wrap, i32 0, i32 %next.raw
   br label %probe
 }
@@ -260,26 +252,17 @@ entry:
   %len.ptr = getelementptr inbounds __MAP_STRUCT__, ptr %map, i32 0, i32 0
   %len = load i32, ptr %len.ptr
   %cap.ptr = getelementptr inbounds __MAP_STRUCT__, ptr %map, i32 0, i32 1
-  %cap = load i32, ptr %cap.ptr
-  %next.len = add i32 %len, 1
-  %load.left = mul i32 %next.len, 10
-  %load.right = mul i32 %cap, 7
-  %needs.grow = icmp sgt i32 %load.left, %load.right
-  br i1 %needs.grow, label %grow, label %probe.setup
-grow:
-  call void @tb_bootstrap_map_int_int_grow(ptr %map)
+  %hash = call i64 @tb_bootstrap_hash_int(i64 %key)
   br label %probe.setup
 probe.setup:
-  %cap.ptr.reload = getelementptr inbounds __MAP_STRUCT__, ptr %map, i32 0, i32 1
-  %cap.reload = load i32, ptr %cap.ptr.reload
+  %cap = load i32, ptr %cap.ptr
   %keys.ptr = getelementptr inbounds __MAP_STRUCT__, ptr %map, i32 0, i32 2
   %keys = load ptr, ptr %keys.ptr
   %values.ptr = getelementptr inbounds __MAP_STRUCT__, ptr %map, i32 0, i32 3
   %values = load ptr, ptr %values.ptr
   %states.ptr = getelementptr inbounds __MAP_STRUCT__, ptr %map, i32 0, i32 4
   %states = load ptr, ptr %states.ptr
-  %hash = call i64 @tb_bootstrap_hash_int(i64 %key)
-  %cap64 = zext i32 %cap.reload to i64
+  %cap64 = zext i32 %cap to i64
   %slot64 = urem i64 %hash, %cap64
   %slot = trunc i64 %slot64 to i32
   br label %probe
@@ -288,7 +271,7 @@ probe:
   %state.slot = getelementptr inbounds i8, ptr %states, i32 %index
   %state = load i8, ptr %state.slot
   %is.empty = icmp eq i8 %state, 0
-  br i1 %is.empty, label %insert, label %check
+  br i1 %is.empty, label %check.capacity, label %check
 check:
   %key.slot = getelementptr inbounds i64, ptr %keys, i32 %index
   %key.value = load i64, ptr %key.slot
@@ -300,19 +283,24 @@ update:
   %value.new = add i64 %value.old, %delta
   store i64 %value.new, ptr %value.slot
   ret void
+check.capacity:
+  %needs.grow = call i1 @tb_map_needs_growth(i32 %len, i32 %cap)
+  br i1 %needs.grow, label %grow, label %insert
+grow:
+  call void @tb_bootstrap_map_int_int_grow(ptr %map)
+  br label %probe.setup
 insert:
   %key.slot.insert = getelementptr inbounds i64, ptr %keys, i32 %index
   store i64 %key, ptr %key.slot.insert
   %value.slot.insert = getelementptr inbounds i64, ptr %values, i32 %index
   store i64 %delta, ptr %value.slot.insert
   store i8 1, ptr %state.slot
-  %len.old = load i32, ptr %len.ptr
-  %len.new = add i32 %len.old, 1
+  %len.new = add i32 %len, 1
   store i32 %len.new, ptr %len.ptr
   ret void
 step:
   %next.raw = add i32 %index, 1
-  %wrap = icmp eq i32 %next.raw, %cap.reload
+  %wrap = icmp eq i32 %next.raw, %cap
   %next.index = select i1 %wrap, i32 0, i32 %next.raw
   br label %probe
 }

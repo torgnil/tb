@@ -2,6 +2,34 @@
 
 All notable changes to tb will be documented in this file.
 
+## [0.6.0] - 2026-12-03
+
+### Added
+- Generic records and built-in `map<K, V>.entries()` snapshots. Entries expose
+  typed `key` and `value` fields and can be sorted as records.
+- Receiver-based parameter type inference for inline array callbacks.
+  String arrays can map to integers, and record arrays can map fields to
+  integer, string, or boolean arrays.
+- Integer-array `reduce()` and `product()`, record-array printing and
+  in-place reversal, and `string.to_array()` from the `strings` module.
+- Boolean grid `push()`, `pop()`, `last()`, and `clear()`, plus typed
+  character input through `raylib.GetCharPressed()`.
+
+### Changed
+- Renamed the array transformation method from `map_to()` to `map()`.
+  Update calls such as `values.map_to(f)` to `values.map(f)`.
+- Source and release builds use the released native tb 0.5.1 compiler seed.
+- Reduced allocations and copying in native collections and string
+  operations. Empty arrays and grids defer backing storage, and hash maps
+  only grow when inserting a new key.
+
+### Fixed
+- Record sorting and priority queues honor the supplied comparator,
+  including descending inline field comparisons.
+- Invalid conversions from records to integers report a tb diagnostic.
+- Added checks around native allocation and capacity arithmetic in maps,
+  sets, records, and string operations.
+
 ## [0.5.1] - 2026-11-19
 
 ### Added
