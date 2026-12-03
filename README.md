@@ -11,6 +11,7 @@ Current highlights:
 - native code generation through LLVM IR
 - working self-hosted compiler build path
 - core language support for strings, arrays, records, enums, maps, sets, slices, and exceptions
+- generic records, typed map entry snapshots, and array callbacks with inferred parameter types
 - explicit thread pools and futures for the task types described in the
   [language reference](docs/tb.md)
 - built-in foreign module support for `raylib`
