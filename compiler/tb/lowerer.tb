@@ -278,6 +278,8 @@ string[] collect_submit_unavailable_names(Node node, string[] names):
 bool program_needs_callback_rewrite(Node node, bool include_submit):
     if (node.kind == 'Lambda' || node.kind == 'Lambda0' || node.kind == 'Lambda2'):
         return true
+    if ((node.kind == 'Assign' && node.value == '+') || (node.kind == 'MethodCall' && node.value == 'extend')):
+        return true
     if (node.kind == 'MethodCall'):
         if (node.value == 'map' || node.value == 'filter' || (include_submit && node.value == 'submit')):
             return true
@@ -2283,11 +2285,51 @@ private Node infer_receiver_callback(Node node, BindingIR[] bindings, Node[] dec
         binding += ' | ' + element + ' ' + ir_parse_binding_decl(lambda2_right_binding(cb.value)).name
     return Node(node.kind, node.value, [node.children[0], Node(cb.kind, binding, cb.children)])
 
+private SubmitScopedRewrite rewrite_array_extend(Node node, string[] used_names, int next_index, Node[] functions, BindingIR[] bindings):
+    Node target = node.children[0]
+    Node value = node.children[1]
+    Node source = value
+    if (node.kind == 'Assign'):
+        source = value.children[1]
+    string array_type = callback_expression_type(target, bindings, functions)
+    if (!array_type.ends_with('[]')):
+        return SubmitScopedRewrite(node, [], used_names, next_index, bindings)
+    const_reject_mutation(bindings, const_target_root(target), node.kind == 'Assign')
+    if (const_type_of_expression(target, bindings, functions).starts_with('const ')):
+        throw 'extend requires a mutable array receiver'
+    string helper = 'array.extend.' + next_index.to_string()
+    Node destination = Node('Identifier', 'destination', [])
+    Node input = Node('Identifier', 'input', [])
+    Node index = Node('Identifier', 'index', [])
+    Node count = Node('Identifier', 'count', [])
+    Node one = Node('Int', '1', [])
+    Node item = Node('Index', '', [input, index])
+    Node push = Node('ExprStmt', '', [Node('MethodCall', 'push', [destination, item])])
+    Node advance = Node('Assign', '', [index, Node('Binary', '+', [index, one])])
+    Node loop = Node('While', '', [Node('Binary', '<', [index, count]), push, advance])
+    Node[] body = [Node('Param', array_type + ' destination', []),
+        Node('Param', 'const ' + array_type + ' input', []),
+        Node('VarDecl', 'int count', [Node('MethodCall', 'length', [input])]),
+        Node('VarDecl', 'int index', [Node('Int', '0', [])]), loop]
+    Node call = Node('Call', helper, [target, source])
+    Node[] generated = [Node('Function', 'void ' + helper, body)]
+    if (node.kind == 'Assign'):
+        return SubmitScopedRewrite(Node('ExprStmt', '', [call]), generated, used_names, next_index + 1, bindings)
+    return SubmitScopedRewrite(call, generated, used_names, next_index + 1, bindings)
+
 SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, int next_index, Node[] functions, BindingIR[] bindings, bool include_submit, bool top_level_global_initializer):
     if (node.kind == 'MethodCall' && node.children.length() == 2):
         Node callback = node.children[1]
         if ((callback.kind == 'Lambda' || callback.kind == 'Lambda2') && callback.value.starts_with('? ')):
             node = infer_receiver_callback(node, bindings, functions)
+    if ((node.kind == 'MethodCall' && node.value == 'extend') || (node.kind == 'Assign' && node.value == '+')):
+        if (node.kind == 'MethodCall' && node.children.length() != 2):
+            if (callback_expression_type(node.children[0], bindings, functions).ends_with('[]')):
+                throw 'extend requires one array argument'
+        else:
+            SubmitScopedRewrite extended = rewrite_array_extend(node, used_names, next_index, functions, bindings)
+            if (!extended.generated.is_empty()):
+                return extended
     BindingIR[] captured = []
     string worker_return_type = ''
     bool rewrite_worker = false
@@ -6501,6 +6543,7 @@ ProgramIR lower_tokens_ir(Token[] tokens):
 
 ProgramIR lower_specialized_tokens_ir(Token[] tokens):
     LOWER_DIRECT_RANGE_FOREACH = false
+    bool has_extension = false
     bool has_binary_callback_identifier = false
     bool has_submit_identifier = false
     bool has_map_method = false
@@ -6511,6 +6554,8 @@ ProgramIR lower_specialized_tokens_ir(Token[] tokens):
     bool has_local_function = tokens_have_local_function_declaration(tokens)
     bool follows_dot = false
     for (Token token : tokens):
+        if (token_is(token, 'SYMBOL', '+=') || (follows_dot && token_is(token, 'IDENTIFIER', 'extend'))):
+            has_extension = true
         if (token_is(token, 'IDENTIFIER', 'reduce') || token_is(token, 'IDENTIFIER', 'sort') || token_is(token, 'IDENTIFIER', 'create_prio_q')):
             has_binary_callback_identifier = true
         if (token_is(token, 'IDENTIFIER', 'submit')):
@@ -6530,7 +6575,7 @@ ProgramIR lower_specialized_tokens_ir(Token[] tokens):
             has_const = true
     if (!has_arrow_symbol && (has_map_method || has_filter_identifier) && tokens_may_have_bare_array_callback(tokens)):
         has_named_array_callback = program_has_visible_named_array_callback(parse_specialized_program(tokens))
-    bool needs_program = has_named_array_callback || ((has_binary_callback_identifier || has_submit_identifier || has_map_method || has_filter_identifier || has_flat_map_identifier) && has_arrow_symbol)
+    bool needs_program = has_extension || has_named_array_callback || ((has_binary_callback_identifier || has_submit_identifier || has_map_method || has_filter_identifier || has_flat_map_identifier) && has_arrow_symbol)
     bool has_range_foreach = tokens_have_direct_range_foreach(tokens)
     bool has_private_global = false
     bool has_private_record = false
