@@ -50,6 +50,25 @@ read:
   ret i32 %len
 }
 
+define private ptr @tb_bootstrap_int_set_to_array(ptr %set) {
+entry:
+  %len = call i32 @tb_bootstrap_int_set_length(ptr %set)
+  %array = call ptr @tb_bootstrap_int_array_new(i32 %len)
+  %empty = icmp eq i32 %len, 0
+  br i1 %empty, label %done, label %copy
+copy:
+  %src.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 2
+  %src = load ptr, ptr %src.ptr
+  %dst.ptr = getelementptr inbounds %tb_bootstrap_int_array, ptr %array, i32 0, i32 2
+  %dst = load ptr, ptr %dst.ptr
+  %count = zext i32 %len to i64
+  %bytes = mul i64 %count, 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 %bytes, i1 false)
+  br label %done
+done:
+  ret ptr %array
+}
+
 define private i64 @tb_bootstrap_int_set_get(ptr %set, i32 %index) {
 entry:
   %data.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 2

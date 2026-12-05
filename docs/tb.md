@@ -348,9 +348,16 @@ captures resolve to the nearest binding visible when submission occurs.
 
   `cached int fib(int n): ...`
 
-  `cached` memoizes `int`-returning helper functions. The current implementation supports a single cacheable parameter such as `int`, `string`, `bool`, enums, and cacheable record values. Cached record parameters may contain scalar fields, nested cacheable records, and nested cacheable arrays such as `int[]`, `int[][]`, `string[]`, or `bool[][]`.
+  The native compiler memoizes functions returning `int` or `set<int>` with
+  one `int` parameter or one record parameter with one to three `int` fields.
+  Record keys compare all 64 bits of every field. Unsupported signatures are
+  rejected at compile time. Cached sets are private snapshots retained for
+  the lifetime of the program. Each call returns an independent mutable set.
 
-  Native memoization currently covers one `int` parameter or a simple record with one or two `int` fields. These tables are synchronized across workers. The function body runs outside the cache lock, so recursive calls and exceptions remain supported. Simultaneous misses may evaluate the body more than once. A full native cache evaluates missing keys without storing them.
+  Cache tables are synchronized across workers. The function body runs outside
+  the cache lock, so recursive calls and exceptions remain supported.
+  Simultaneous misses may evaluate the body more than once. A full table
+  evaluates missing keys without storing them.
 
 6. Expressions and operators
 
@@ -377,6 +384,8 @@ captures resolve to the nearest binding visible when submission occurs.
 - Native `set<int>` supports up to 2147483647 distinct values. Adding another distinct value at that limit aborts. Adding an existing value preserves the length. Construction and growth also abort if a required allocation fails.
 - `set<int>.remove(item)`, `set<string>.remove(item)`, and `set<Record>.remove(item)` remove one matching value and return `true` when it was present, or `false` when it was absent. String sets compare string contents. Record values use the same structural field equality as `contains`; set record fields may be `int`, `bool`, or `string`. The remaining values keep their insertion order. For example, `pending.remove(node_id)` reports whether the node was still pending. A matching user-defined `remove` method takes precedence. Const sets cannot be mutated.
 - Native `set<string>` values support `add(item) -> int`, `contains(item) -> bool`, `remove(item) -> bool`, `length() -> int`, `is_empty() -> bool`, `union(other)`, `intersection(other)`, and `difference(other)`. Membership, duplicate detection, removal, and set algebra compare string contents. Results keep insertion order and own independent string storage; `add` returns the set length, and adding a duplicate leaves its order unchanged. Borrowed strings are copied into the set, while owned strings transfer to it. Direct `contains(values, item)` and UFCS `values.contains(item)` both use the native set operation when no matching declared function takes precedence.
+- `values.to_array()` and `to_array(values)` copy a `set<int>` to an independent mutable `int[]` in insertion order. For example, `values.to_array().sum()` sums the unique elements.
+- `print(values)` displays integer, string, and record sets in insertion order, enclosed in braces. Record elements print their field names and values.
 - `set<Record>.union(other)` returns a new set containing the receiver's values followed by values from `other` that are not structurally equal to an earlier value. Both operands must have the same declared record type; record fields supported by set equality are `int`, `bool`, and `string`. The result owns cloned records, so adding or removing result values does not change either input. A const receiver is allowed, and a matching user-defined `union` method takes precedence.
 - `set<int>`, `set<string>`, and `set<Record>` support `intersection(other)` and
   `difference(other)`. Intersection keeps receiver values also present in
@@ -816,6 +825,7 @@ Conversion and numeric helpers
   - Parse an ASCII decimal at runtime into a signed 64-bit coefficient and decimal scale, preserving fractional trailing zeroes. The input allows an optional `+` or `-`, digits, and at most one decimal point; at least one digit is required. Whitespace and exponents are not accepted. Invalid input, an out-of-range coefficient, or a scale above 2,147,483,647 raises `to_num: invalid number`. A declared function or record named `to_num` keeps precedence over the builtin.
   - The same conversion is available as `s.to_num()` with no explicit arguments.
 
+- `to_hex(value)` and `to_oct(value)` convert an `int` to a string in base 16 or base 8. They also work as `value.to_hex()` and `value.to_oct()`. Results use lowercase digits, omit base prefixes, and put a minus sign before negative magnitudes. Zero returns `'0'`.
 - to_string(value) -> string
   - Convert supported values to strings. Current overloads cover `string`, `int`, `num`, `bool`, `int[]`, `string[]`, `bool[]`, and `set<int>`.
   - `to_string(n)` and `n.to_string()` accept `num` values and preserve their decimal scale, including trailing zeroes. Numeric UFCS forms `int_value.to_string()` and `num_value.to_string()` take no explicit arguments.

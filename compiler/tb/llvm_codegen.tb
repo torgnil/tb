@@ -200,7 +200,7 @@ int LLVM_SCAN_NEEDS_RUNTIME_STRING_COPY = 0;
 int LLVM_SCAN_NEEDS_BACKEND_FREE = 0;
 int LLVM_SCAN_NEEDS_MAIN_ARGS = 0;
 int LLVM_SCAN_NEEDS_NUM = 0;
-string[] LLVM_PRINT_RECORD_ARRAYS = [];
+string[] LLVM_PRINT_COLLECTIONS = [];
 int LLVM_SCAN_NEEDS_PRINT_INT = 0;
 int LLVM_SCAN_NEEDS_PRINT_STRING_ARRAY = 0;
 int LLVM_SCAN_NEEDS_PRINT_INT_ARRAY = 0;
@@ -741,7 +741,7 @@ void reset_llvm_backend_helper_stats():
     LLVM_SCAN_NEEDS_BACKEND_FREE = 0
     LLVM_SCAN_NEEDS_MAIN_ARGS = 0
     LLVM_SCAN_NEEDS_NUM = 0
-    LLVM_PRINT_RECORD_ARRAYS = []
+    LLVM_PRINT_COLLECTIONS = []
     LLVM_SCAN_NEEDS_PRINT_INT = 0
     LLVM_SCAN_NEEDS_PRINT_STRING_ARRAY = 0
     LLVM_SCAN_NEEDS_PRINT_INT_ARRAY = 0
@@ -2251,9 +2251,10 @@ string emit_checked_to_int_call(ParsedFunction function_ir, string receiver_name
     consumer_line += '\n  ' + result_ref + ' = add i64 ' + temp_ref(value_name) + ', 0'
     return consumer_line
 
-string emit_owned_print_container_release(ParsedFunction function_ir, string value_name, string consumer_temp_name, string consumer_line):
+string emit_owned_container_query_release(ParsedFunction function_ir, string value_name, string consumer_temp_name, string consumer_line):
     string value_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, value_name))
-    if (value_type != 'int[]' && value_type != 'string[]' && value_type != 'set<int>' && !(value_type.ends_with('[]') && record_name_from_type(array_item_type(value_type)) != '')):
+    bool record_set = value_type.starts_with('set<') && record_name_from_type(set_item_type(value_type)) != ''
+    if (value_type != 'int[]' && value_type != 'string[]' && value_type != 'set<int>' && value_type != 'set<string>' && !record_set && !(value_type.ends_with('[]') && record_name_from_type(array_item_type(value_type)) != '')):
         return consumer_line
     if (!temp_needs_backend_free(function_ir, value_name) || temp_is_moved(function_ir, value_name)):
         return consumer_line
@@ -3800,7 +3801,7 @@ void analyze_program_features(ProgramIR program, string[] map_types):
     LLVM_SCAN_NEEDS_BACKEND_FREE = 0
     LLVM_SCAN_NEEDS_MAIN_ARGS = 0
     LLVM_SCAN_NEEDS_NUM = 0
-    LLVM_PRINT_RECORD_ARRAYS = []
+    LLVM_PRINT_COLLECTIONS = []
     LLVM_SCAN_NEEDS_PRINT_INT = 0
     LLVM_SCAN_NEEDS_PRINT_STRING_ARRAY = 0
     LLVM_SCAN_NEEDS_PRINT_INT_ARRAY = 0
@@ -4257,9 +4258,11 @@ void analyze_program_features(ProgramIR program, string[] map_types):
                         if (print_type == 'int'):
                             needs_print_int = true
                         if (print_type.ends_with('[]') && record_name_from_type(array_item_type(print_type)) != ''):
-                            string record_name = array_item_type(print_type)
-                            if (!LLVM_PRINT_RECORD_ARRAYS.contains(record_name)):
-                                LLVM_PRINT_RECORD_ARRAYS.push(record_name)
+                            if (!LLVM_PRINT_COLLECTIONS.contains(print_type)):
+                                LLVM_PRINT_COLLECTIONS.push(print_type)
+                        if (print_type == 'set<string>' || (print_type.starts_with('set<') && record_name_from_type(set_item_type(print_type)) != '')):
+                            if (!LLVM_PRINT_COLLECTIONS.contains(print_type)):
+                                LLVM_PRINT_COLLECTIONS.push(print_type)
                         if (print_type == 'string[]'):
                             needs_print_string_array = true
                         if (print_type == 'int[]'):
@@ -6834,11 +6837,14 @@ string emit_call_value_instruction_core(ProgramIR program, ParsedFunction functi
                 container_print_line = '  ' + lhs + ' = call i32 @tb_bootstrap_print_int_array(ptr ' + temp_ref(op.args[1]) + ')'
             else:
                 container_print_line = '  ' + lhs + ' = call i32 @tb_bootstrap_print_int_set(ptr ' + temp_ref(op.args[1]) + ')'
-            container_print_line = emit_owned_print_container_release(function_ir, op.args[1], op.lhs, container_print_line)
+            container_print_line = emit_owned_container_query_release(function_ir, op.args[1], op.lhs, container_print_line)
             return emit_tracked_builtin_call_line(container_print_line)
         if (call_arg1_type.ends_with('[]') && record_name_from_type(array_item_type(call_arg1_type)) != ''):
             string line = '  ' + lhs + ' = call i32 @tb_print_array_' + array_item_type(call_arg1_type) + '(ptr ' + temp_ref(op.args[1]) + ')'
-            return emit_tracked_builtin_call_line(emit_owned_print_container_release(function_ir, op.args[1], op.lhs, line))
+            return emit_tracked_builtin_call_line(emit_owned_container_query_release(function_ir, op.args[1], op.lhs, line))
+        if (call_arg1_type == 'set<string>' || (call_arg1_type.starts_with('set<') && record_name_from_type(set_item_type(call_arg1_type)) != '')):
+            string line = '  ' + lhs + ' = call i32 @tb_print_set_' + set_item_type(call_arg1_type) + '(ptr ' + temp_ref(op.args[1]) + ')'
+            return emit_tracked_builtin_call_line(emit_owned_container_query_release(function_ir, op.args[1], op.lhs, line))
         throw 'unsupported llvm print arg type: ' + call_arg1_type
     if (call_name == 'read_lines'):
         if (op.args.length() != 2):
@@ -7164,6 +7170,14 @@ string emit_call_value_instruction_core(ProgramIR program, ParsedFunction functi
             throw 'unsupported llvm to_int arity'
         string to_int_line = emit_checked_to_int_call(function_ir, op.args[1], op.lhs)
         return emit_tracked_builtin_call_line(to_int_line)
+    if (call_name == 'int_set.to_array'):
+        string line = '  ' + lhs + ' = call ptr @tb_bootstrap_int_set_to_array(ptr ' + temp_ref(op.args[1]) + ')'
+        return emit_owned_container_query_release(function_ir, op.args[1], op.lhs, line)
+    if (call_name == 'int.to_hex' || call_name == 'int.to_oct'):
+        string shift = '4'
+        if (call_name == 'int.to_oct'):
+            shift = '3'
+        return '  ' + lhs + ' = call ptr @tb_bootstrap_int_to_base(i64 ' + temp_ref(op.args[1]) + ', i64 ' + shift + ')'
     if (call_name == 'to_string'):
         if (op.args.length() != 2):
             throw 'unsupported llvm to_string arity'
@@ -11008,7 +11022,7 @@ bool supports_cached_record_param_backend(ProgramIR program, string type_name):
     if (record_decl.header == ''):
         return false
     BindingIR[] fields = record_field_bindings(record_decl)
-    if (fields.is_empty() || fields.length() > 2):
+    if (fields.is_empty() || fields.length() > 3):
         return false
     for (BindingIR field in fields):
         if (normalize_llvm_type_name(field.type_name) != 'int'):
@@ -11017,7 +11031,7 @@ bool supports_cached_record_param_backend(ProgramIR program, string type_name):
 
 bool supports_cached_function_backend(ProgramIR program, ParsedFunction function_ir):
     string result_type = normalize_llvm_type_name(function_ir.return_type)
-    if (result_type != 'int'):
+    if (result_type != 'int' && result_type != 'set<int>'):
         return false
     if (function_ir.params.length() != 1):
         return false
@@ -11026,13 +11040,19 @@ bool supports_cached_function_backend(ProgramIR program, ParsedFunction function
         return true
     return supports_cached_record_param_backend(program, param_type)
 
+private int cached_key_field_count(ProgramIR program, ParsedFunction function_ir):
+    string param_type = normalize_llvm_type_name(function_ir.params[0].type_name)
+    if (param_type == 'int'):
+        return 1
+    return record_field_bindings(lookup_record_decl(program, record_name_from_type(param_type))).length()
+
 string[] emit_cached_function_globals(ProgramIR program, ParsedFunction function_ir):
     string function_name = function_ir.name
     return [
         cached_lock_symbol(function_name) + ' = internal global i8 0, align 1',
         cached_used_symbol(function_name) + ' = internal global [' + cached_capacity() + ' x i8] zeroinitializer',
-        cached_keys_symbol(function_name) + ' = internal global [' + cached_capacity() + ' x i64] zeroinitializer',
-        cached_values_symbol(function_name) + ' = internal global [' + cached_capacity() + ' x i64] zeroinitializer'
+        cached_keys_symbol(function_name) + ' = internal global [' + cached_capacity() + ' x i' + (64 * cached_key_field_count(program, function_ir)) + '] zeroinitializer',
+        cached_values_symbol(function_name) + ' = internal global [' + cached_capacity() + ' x ' + llvm_type(function_ir.return_type) + '] zeroinitializer'
     ]
 
 string[] emit_cached_record_key_lines(ProgramIR program, ParsedFunction function_ir, string base_ptr, string key_name):
@@ -11040,44 +11060,55 @@ string[] emit_cached_record_key_lines(ProgramIR program, ParsedFunction function
     string record_name = record_name_from_type(param_type)
     RecordDeclIR record_decl = lookup_record_decl(program, record_name)
     string record_type = llvm_record_type_name(record_name)
-    BindingIR[] fields = record_field_bindings(record_decl)
+    int count = cached_key_field_count(program, function_ir)
+    string key_type = 'i' + (64 * count)
     string[] lines = []
-    lines.push('  %' + key_name + '.field0.ptr = getelementptr inbounds ' + record_type + ', ptr ' + base_ptr + ', i32 0, i32 0')
-    lines.push('  %' + key_name + '.field0 = load i64, ptr %' + key_name + '.field0.ptr')
-    if (fields.length() == 1):
-        lines.push('  %' + key_name + ' = add i64 %' + key_name + '.field0, 0')
-        return lines
-    lines.push('  %' + key_name + '.field1.ptr = getelementptr inbounds ' + record_type + ', ptr ' + base_ptr + ', i32 0, i32 1')
-    lines.push('  %' + key_name + '.field1 = load i64, ptr %' + key_name + '.field1.ptr')
-    lines.push('  %' + key_name + '.field0.i32 = trunc i64 %' + key_name + '.field0 to i32')
-    lines.push('  %' + key_name + '.field1.i32 = trunc i64 %' + key_name + '.field1 to i32')
-    lines.push('  %' + key_name + '.field0.u64 = zext i32 %' + key_name + '.field0.i32 to i64')
-    lines.push('  %' + key_name + '.field1.u64 = zext i32 %' + key_name + '.field1.i32 to i64')
-    lines.push('  %' + key_name + '.field0.shift = shl i64 %' + key_name + '.field0.u64, 32')
-    lines.push('  %' + key_name + ' = or i64 %' + key_name + '.field0.shift, %' + key_name + '.field1.u64')
+    string packed = '0'
+    string hash = '0'
+    for (int index : range(count)):
+        string field = '%' + key_name + '.field' + index
+        lines.push('  ' + field + '.ptr = getelementptr inbounds ' + record_type + ', ptr ' + base_ptr + ', i32 0, i32 ' + index)
+        lines.push('  ' + field + ' = load i64, ptr ' + field + '.ptr')
+        if (count > 1):
+            lines.push('  ' + field + '.wide = zext i64 ' + field + ' to ' + key_type)
+            lines.push('  ' + field + '.shift = shl ' + key_type + ' ' + field + '.wide, ' + (64 * index))
+            lines.push('  ' + field + '.packed = or ' + key_type + ' ' + packed + ', ' + field + '.shift')
+            packed = field + '.packed'
+        else:
+            packed = field
+        lines.push('  ' + field + '.seed = mul i64 ' + hash + ', 1099511628211')
+        lines.push('  ' + field + '.hash = xor i64 ' + field + '.seed, ' + field)
+        hash = field + '.hash'
+    lines.push('  %' + key_name + ' = or ' + key_type + ' ' + packed + ', 0')
+    lines.push('  %cache.hash.high = lshr i64 ' + hash + ', 32')
+    lines.push('  %cache.hash = xor i64 ' + hash + ', %cache.hash.high')
     return lines
 
 void append_cached_function_lines(string[] lines, ProgramIR program, ParsedFunction function_ir, bool needs_runtime_global_init):
     string function_name = function_ir.name
     string result_type = normalize_llvm_type_name(function_ir.return_type)
-    if (result_type != 'int'):
-        throw 'cached llvm bootstrap backend only supports int return'
     if (!supports_cached_function_backend(program, function_ir)):
-        throw 'cached llvm bootstrap backend only supports one int or simple record parameter'
+        throw 'cached function ' + source_function_display_name(function_ir) + ' requires an int or set<int> result and one int or one record with one to three int fields as parameter'
+    string value_type = llvm_type(result_type)
+    string value_table_type = '[' + cached_capacity() + ' x ' + value_type + ']'
+    bool set_result = result_type == 'set<int>'
 
     append_plain_function_lines(lines, program, function_ir, strip_prefix(cached_impl_symbol_local(function_name), '@'), needs_runtime_global_init)
     lines.push('')
     string arg_name = function_ir.params[0].name
     string param_type = normalize_llvm_type_name(function_ir.params[0].type_name)
+    string key_type = 'i' + (64 * cached_key_field_count(program, function_ir))
+    string key_table_type = '[' + cached_capacity() + ' x ' + key_type + ']'
     string param_llvm_type = llvm_type(param_type)
-    lines.push('define i64 @' + function_name + '(' + param_llvm_type + ' ' + param_ref(arg_name) + ') {')
+    lines.push('define ' + value_type + ' @' + function_name + '(' + param_llvm_type + ' ' + param_ref(arg_name) + ') {')
     lines.push('entry:')
     if (param_type != 'int'):
         for (string line in emit_cached_record_key_lines(program, function_ir, param_ref(arg_name), 'cache.arg.key')):
             lines.push(line)
     else:
         lines.push('  %cache.arg.key = add i64 ' + param_ref(arg_name) + ', 0')
-    lines.push('  %cache.start = urem i64 %cache.arg.key, ' + cached_capacity())
+        lines.push('  %cache.hash = add i64 %cache.arg.key, 0')
+    lines.push('  %cache.start = urem i64 %cache.hash, ' + cached_capacity())
     lines.push('  br label %cache.acquire')
     lines.push('cache.acquire:')
     lines.push('  %cache.lock = cmpxchg ptr ' + cached_lock_symbol(function_name) + ', i8 0, i8 1 acquire monotonic, align 1')
@@ -11091,9 +11122,9 @@ void append_cached_function_lines(string[] lines, ProgramIR program, ParsedFunct
     lines.push('  %cache.used = icmp ne i8 %cache.used.byte, 0')
     lines.push('  br i1 %cache.used, label %cache.body, label %cache.miss')
     lines.push('cache.body:')
-    lines.push('  %cache.key.ptr = getelementptr inbounds [' + cached_capacity() + ' x i64], ptr ' + cached_keys_symbol(function_name) + ', i32 0, i64 %cache.index')
-    lines.push('  %cache.key = load i64, ptr %cache.key.ptr')
-    lines.push('  %cache.hit = icmp eq i64 %cache.key, %cache.arg.key')
+    lines.push('  %cache.key.ptr = getelementptr inbounds ' + key_table_type + ', ptr ' + cached_keys_symbol(function_name) + ', i32 0, i64 %cache.index')
+    lines.push('  %cache.key = load ' + key_type + ', ptr %cache.key.ptr')
+    lines.push('  %cache.hit = icmp eq ' + key_type + ' %cache.key, %cache.arg.key')
     lines.push('  br i1 %cache.hit, label %cache.found, label %cache.step')
     lines.push('cache.step:')
     lines.push('  %cache.probes.next = add i64 %cache.probes, 1')
@@ -11105,32 +11136,46 @@ void append_cached_function_lines(string[] lines, ProgramIR program, ParsedFunct
     lines.push('  %cache.next = select i1 %cache.wrap, i64 0, i64 %cache.next.raw')
     lines.push('  br label %cache.loop')
     lines.push('cache.found:')
-    lines.push('  %cache.value.ptr = getelementptr inbounds [' + cached_capacity() + ' x i64], ptr ' + cached_values_symbol(function_name) + ', i32 0, i64 %cache.index')
-    lines.push('  %cache.value = load i64, ptr %cache.value.ptr')
+    lines.push('  %cache.value.ptr = getelementptr inbounds ' + value_table_type + ', ptr ' + cached_values_symbol(function_name) + ', i32 0, i64 %cache.index')
+    lines.push('  %cache.value = load ' + value_type + ', ptr %cache.value.ptr')
     lines.push('  store atomic i8 0, ptr ' + cached_lock_symbol(function_name) + ' release, align 1')
-    lines.push('  ret i64 %cache.value')
+    if (set_result):
+        lines.push('  %cache.copy = call ptr @tb_bootstrap_int_set_clone(ptr %cache.value)')
+        lines.push('  ret ptr %cache.copy')
+    else:
+        lines.push('  ret i64 %cache.value')
     lines.push('cache.uncached:')
     lines.push('  store atomic i8 0, ptr ' + cached_lock_symbol(function_name) + ' release, align 1')
-    lines.push('  %cache.uncached.result = call i64 ' + cached_impl_symbol_local(function_name) + '(' + param_llvm_type + ' ' + param_ref(arg_name) + ')')
-    lines.push('  ret i64 %cache.uncached.result')
+    lines.push('  %cache.uncached.result = call ' + value_type + ' ' + cached_impl_symbol_local(function_name) + '(' + param_llvm_type + ' ' + param_ref(arg_name) + ')')
+    lines.push('  ret ' + value_type + ' %cache.uncached.result')
     lines.push('cache.miss:')
     lines.push('  store atomic i8 0, ptr ' + cached_lock_symbol(function_name) + ' release, align 1')
-    lines.push('  %cache.result = call i64 ' + cached_impl_symbol_local(function_name) + '(' + param_llvm_type + ' ' + param_ref(arg_name) + ')')
+    lines.push('  %cache.result = call ' + value_type + ' ' + cached_impl_symbol_local(function_name) + '(' + param_llvm_type + ' ' + param_ref(arg_name) + ')')
     lines.push('  br label %cache.store')
     lines.push('cache.store:')
     lines.push('  %cache.store.lock = cmpxchg ptr ' + cached_lock_symbol(function_name) + ', i8 0, i8 1 acquire monotonic, align 1')
     lines.push('  %cache.store.locked = extractvalue { i8, i1 } %cache.store.lock, 1')
     lines.push('  br i1 %cache.store.locked, label %cache.publish, label %cache.store')
     lines.push('cache.publish:')
+    lines.push('  %cache.store.used = load i8, ptr %cache.used.ptr')
+    lines.push('  %cache.slot.claimed = icmp ne i8 %cache.store.used, 0')
+    lines.push('  br i1 %cache.slot.claimed, label %cache.release, label %cache.write')
+    lines.push('cache.write:')
     lines.push('  store i8 1, ptr %cache.used.ptr')
-    lines.push('  %cache.store.key.ptr = getelementptr inbounds [' + cached_capacity() + ' x i64], ptr ' + cached_keys_symbol(function_name) + ', i32 0, i64 %cache.index')
-    lines.push('  store i64 %cache.arg.key, ptr %cache.store.key.ptr')
-    lines.push('  %cache.store.value.ptr = getelementptr inbounds [' + cached_capacity() + ' x i64], ptr ' + cached_values_symbol(function_name) + ', i32 0, i64 %cache.index')
-    lines.push('  store i64 %cache.result, ptr %cache.store.value.ptr')
+    lines.push('  %cache.store.key.ptr = getelementptr inbounds ' + key_table_type + ', ptr ' + cached_keys_symbol(function_name) + ', i32 0, i64 %cache.index')
+    lines.push('  store ' + key_type + ' %cache.arg.key, ptr %cache.store.key.ptr')
+    lines.push('  %cache.store.value.ptr = getelementptr inbounds ' + value_table_type + ', ptr ' + cached_values_symbol(function_name) + ', i32 0, i64 %cache.index')
+    if (set_result):
+        lines.push('  %cache.snapshot = call ptr @tb_bootstrap_int_set_clone(ptr %cache.result)')
+        lines.push('  store ptr %cache.snapshot, ptr %cache.store.value.ptr')
+    else:
+        lines.push('  store i64 %cache.result, ptr %cache.store.value.ptr')
+    lines.push('  br label %cache.release')
+    lines.push('cache.release:')
     lines.push('  store atomic i8 0, ptr ' + cached_lock_symbol(function_name) + ' release, align 1')
     lines.push('  br label %cache.return')
     lines.push('cache.return:')
-    lines.push('  ret i64 %cache.result')
+    lines.push('  ret ' + value_type + ' %cache.result')
     lines.push('}')
 
 void append_function_lines(string[] lines, ProgramIR program, ParsedFunction function_ir, bool needs_runtime_global_init):
@@ -11141,7 +11186,7 @@ void append_function_lines(string[] lines, ProgramIR program, ParsedFunction fun
             string actual_return_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, terminator.args[0]))
             if (actual_return_type != 'unknown' && actual_return_type != expected_return_type):
                 throw 'return from function ' + source_function_display_name(function_ir) + ' expected ' + expected_return_type + ', actual ' + actual_return_type
-    if (is_cached_function_header(function_ir.header) && supports_cached_function_backend(program, function_ir)):
+    if (is_cached_function_header(function_ir.header)):
         append_cached_function_lines(lines, program, function_ir, needs_runtime_global_init)
         return
     append_plain_function_lines(lines, program, function_ir, function_ir.name, needs_runtime_global_init)
@@ -11940,9 +11985,9 @@ string[] replace_llvm_template_block_lines(string[] template_lines, string marke
     return lines
 
 
-string[] emit_print_record_arrays(ProgramIR program):
+string[] emit_print_collections(ProgramIR program):
     string[] lines = []
-    if (LLVM_PRINT_RECORD_ARRAYS.is_empty()):
+    if (LLVM_PRINT_COLLECTIONS.is_empty()):
         return lines
     lines.push('@.record.array.open = private constant [2 x i8] c"[\\00"')
     lines.push('@.record.array.close = private constant [3 x i8] c"]\\0A\\00"')
@@ -11950,7 +11995,28 @@ string[] emit_print_record_arrays(ProgramIR program):
     lines.push('@.record.array.null = private constant [5 x i8] c"null\\00"')
     lines.push('@.record.array.true = private constant [5 x i8] c"true\\00"')
     lines.push('@.record.array.false = private constant [6 x i8] c"false\\00"')
-    for (string name : LLVM_PRINT_RECORD_ARRAYS):
+    lines.push('@.record.set.open = private constant [2 x i8] c"{\\00"')
+    lines.push('@.record.set.close = private constant [3 x i8] c"}\\0A\\00"')
+    for (string collection_type : LLVM_PRINT_COLLECTIONS):
+        bool is_set = collection_type.starts_with('set<')
+        string name = array_item_type(collection_type)
+        string kind = 'array'
+        if (is_set):
+            kind = 'set'
+            name = set_item_type(collection_type)
+        string[] helper = llvm_embedded_helper_text('print_record_array.ll').split_lines()
+        if (is_set):
+            helper = replace_llvm_template_lines(helper, 'tb_print_array_', 'tb_print_set_')
+            helper = replace_llvm_template_lines(helper, 'tb_bootstrap_record_array_', 'tb_bootstrap_record_set_')
+            helper = replace_llvm_template_lines(helper, '.record.array.open', '.record.set.open')
+            helper = replace_llvm_template_lines(helper, '.record.array.close', '.record.set.close')
+        if (collection_type == 'set<string>'):
+            helper = replace_llvm_template_lines(helper, 'tb_bootstrap_record_set_length___RECORD__', 'tb_bootstrap_string_set_length')
+            helper = replace_llvm_template_lines(helper, 'tb_bootstrap_record_set_get___RECORD__', 'tb_bootstrap_string_set_get')
+            helper = replace_llvm_template_lines(helper, '__RECORD__', 'string')
+            lines.push('@.record.set.string.format = private constant [5 x i8] c"\'%s\'\\00"')
+            lines = append_lines(lines, replace_llvm_template_block_lines(helper, '__PRINT_FIELDS__', ['  call i32 (ptr, ...) @printf(ptr @.record.set.string.format, ptr %record)']))
+            continue
         string display_name = name
         if (GENERIC_RECORD_DISPLAY_NAMES.contains(name)):
             display_name = GENERIC_RECORD_DISPLAY_NAMES[name]
@@ -11982,10 +12048,10 @@ string[] emit_print_record_arrays(ProgramIR program):
                 throw 'unsupported print field type: ' + name + '.' + field.name + ' (' + t + ')'
             index += 1
         format += ')'
-        string symbol = '.record.array.format.' + name
+        string symbol = '.record.' + kind + '.format.' + name
         lines.push(emit_string_constant(encode_tb_string_literal(symbol, '\'' + format + '\'')))
         fields.push('  call i32 (ptr, ...) @printf(ptr @' + symbol + args + ')')
-        string[] helper = replace_llvm_template_lines(llvm_embedded_helper_text('print_record_array.ll').split_lines(), '__RECORD__', name)
+        helper = replace_llvm_template_lines(helper, '__RECORD__', name)
         for (string line : replace_llvm_template_block_lines(helper, '__PRINT_FIELDS__', fields)):
             lines.push(line)
     return lines
@@ -12991,7 +13057,7 @@ string[] llvm_codegen_ir_borrowed(ProgramIR program):
         lines.push('declare void @longjmp(ptr, i32) noreturn')
     if (needs_string_array_helpers || needs_string_array_array || needs_bool_array || needs_int_array || needs_int_array_array || needs_record_array || needs_backend_free || needs_records || needs_maps || needs_read_lines || needs_read_file):
         lines.push('declare void @free(ptr)')
-    if (!LLVM_PRINT_RECORD_ARRAYS.is_empty() || needs_print_int || needs_print_string_array || needs_print_int_array || needs_print_num || needs_num || needs_int_array || needs_int_set || needs_string_array_helpers || needs_read_lines || needs_read_file || needs_file_output || needs_path_write):
+    if (!LLVM_PRINT_COLLECTIONS.is_empty() || needs_print_int || needs_print_string_array || needs_print_int_array || needs_print_num || needs_num || needs_int_array || needs_int_set || needs_string_array_helpers || needs_read_lines || needs_read_file || needs_file_output || needs_path_write):
         lines.push('declare i32 @printf(ptr, ...)')
     if (needs_int_set):
         lines.push('declare i32 @putchar(i32)')
@@ -13247,7 +13313,7 @@ string[] llvm_codegen_ir_borrowed(ProgramIR program):
         lines.push(line)
     for (string line in emit_int_array_flat_map_capture_thunks(program)):
         lines.push(line)
-    for (string helper in emit_print_record_arrays(program)):
+    for (string helper in emit_print_collections(program)):
         lines.push(helper)
     for (string comparator_name in LLVM_NAMED_INT_SORT_COMPARATOR_NAMES):
         for (string helper in emit_named_int_sort_helper(comparator_name)):
@@ -13423,7 +13489,7 @@ void llvm_print_ir(ProgramIR program):
     if (needs_bool_array_array):
         print('declare ptr @calloc(i64, i64)')
         emitted_any_header = true
-    if (!LLVM_PRINT_RECORD_ARRAYS.is_empty() || needs_print_int || needs_print_string_array || needs_print_int_array || needs_print_num || needs_num || needs_int_array || needs_int_set || needs_string_array_helpers || needs_read_lines || needs_read_file || needs_file_output || needs_path_write):
+    if (!LLVM_PRINT_COLLECTIONS.is_empty() || needs_print_int || needs_print_string_array || needs_print_int_array || needs_print_num || needs_num || needs_int_array || needs_int_set || needs_string_array_helpers || needs_read_lines || needs_read_file || needs_file_output || needs_path_write):
         print('declare i32 @printf(ptr, ...)')
         emitted_any_header = true
     if (needs_int_set):
@@ -13710,7 +13776,7 @@ void llvm_print_ir(ProgramIR program):
         print('')
     print_llvm_lines(emit_string_array_capture_thunks(program))
     print_llvm_lines(emit_int_array_flat_map_capture_thunks(program))
-    print_llvm_lines(emit_print_record_arrays(program))
+    print_llvm_lines(emit_print_collections(program))
     for (string comparator_name in LLVM_NAMED_INT_SORT_COMPARATOR_NAMES):
         print_llvm_lines(emit_named_int_sort_helper(comparator_name))
         print('')

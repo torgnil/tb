@@ -2026,6 +2026,22 @@ private string validate_native_abs_method_call(LinearInstruction op, string[] te
 private LinearInstruction refine_value_instruction(LinearInstruction op, BindingIR[] bindings, FunctionSigIR[] functions, RecordFieldIR[] record_fields, map<string, string> field_types, string[] record_names, EnumTypeIR[] enum_types, string[] temp_types):
     if (op.kind != 'value'):
         return op
+    if ((op.detail == 'call' || op.detail == 'method-call') && op.args.length() >= 2 && op.args[0] == 'to_array'):
+        string receiver_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
+        if (receiver_type == 'set<int>' && !has_matching_ufcs_signature(op, 'to_array', functions, enum_types, temp_types) && !has_matching_record_constructor_signature(op, 'to_array', record_fields, enum_types, temp_types)):
+            if (op.args.length() != 2):
+                throw 'set<int> to_array requires no arguments besides the set'
+            return LinearInstruction('value', op.lhs, 'int[]', 'owned', 'call', ['int_set.to_array', op.args[1]])
+    if ((op.detail == 'call' || op.detail == 'method-call') && !op.args.is_empty()):
+        string name = op.args[0]
+        if ((name == 'to_hex' || name == 'to_oct') && lookup_function_return_type(functions, name) == 'unknown' && !record_type_exists(record_names, name)):
+            if (op.args.length() != 2):
+                throw name + ' requires exactly one int'
+            string argument_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
+            if (argument_type != 'unknown'):
+                if (argument_type != 'int'):
+                    throw name + ' requires int; got ' + argument_type
+                return LinearInstruction('value', op.lhs, 'string', 'owned', 'call', ['int.' + name, op.args[1]])
     if ((op.detail == 'call' || op.detail == 'method-call') && op.args.length() == 2 && op.args[0] == 'entries'):
         string receiver = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
         if (receiver.starts_with('map<') && !has_matching_ufcs_signature(op, 'entries', functions, enum_types, temp_types)):
