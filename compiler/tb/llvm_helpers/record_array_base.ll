@@ -114,6 +114,26 @@ entry:
   store i32 %last.index, ptr %len.ptr
   ret void
 }
+define private ptr @tb_bootstrap_record_array_take_at___RECORD__(ptr %array, i32 %index) {
+entry:
+  %value = call ptr @tb_bootstrap_record_array_get___RECORD__(ptr %array, i32 %index)
+  %owned.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 3
+  %owned = load ptr, ptr %owned.ptr
+  %slot = getelementptr inbounds i8, ptr %owned, i32 %index
+  %flag = load i8, ptr %slot
+  %is.owned = icmp ne i8 %flag, 0
+  br i1 %is.owned, label %transfer, label %clone
+transfer:
+  store i8 0, ptr %slot
+  br label %remove
+clone:
+  %copy = call ptr @tb_bootstrap_record_clone___RECORD__(ptr %value)
+  br label %remove
+remove:
+  %result = phi ptr [%value, %transfer], [%copy, %clone]
+  call void @tb_bootstrap_record_array_remove_at___RECORD__(ptr %array, i32 %index)
+  ret ptr %result
+}
 define private i32 @tb_bootstrap_record_array_length___RECORD__(ptr %array) {
 entry:
   %is.null = icmp eq ptr %array, null
