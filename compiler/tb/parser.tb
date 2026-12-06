@@ -21,6 +21,18 @@ record TypeParseResult(string value, int next_index, int pending_closers);
 record BindingParseResult(string binding, int next_index);
 record FunctionDeclParseResult(string return_type, string name, string[] params, Node[] body_nodes, int next_index, bool is_cached, bool is_private);
 
+string token_diagnostic_location(Token token):
+    if (DIAGNOSTIC_FILES.is_empty()):
+        return ''
+    return token.line.to_string() + ':' + token.column.to_string()
+
+string node_diagnostic_location(Node node):
+    if (node.kind == 'Identifier' && !node.children.is_empty()):
+        return node.children[0].value
+    if ((node.kind == 'Field' || node.kind == 'Index') && !node.children.is_empty()):
+        return node_diagnostic_location(node.children[0])
+    return ''
+
 string parser_error(Token token, string message):
     return 'Parser error at ' + token.line.to_string() + ':' + token.column.to_string() + ': ' + message + ' [' + token.kind + ' ' + token.value + ']'
 
@@ -190,6 +202,9 @@ ParseResult parse_primary(Token[] tokens, int index):
     if (token_is(token, 'KEYWORD', 'true') || token_is(token, 'KEYWORD', 'false')):
         return ParseResult(Node('Bool', token.value, []), index + 1)
     if (token.kind == 'IDENTIFIER'):
+        string location = token_diagnostic_location(token)
+        if (location != ''):
+            return ParseResult(Node('Identifier', token.value, [Node('SourceLocation', location, [])]), index + 1)
         return ParseResult(Node('Identifier', token.value, []), index + 1)
     if (token_is(token, 'SYMBOL', '[')):
         int current = index + 1
@@ -770,7 +785,7 @@ ParseResult parse_while_statement(Token[] tokens, int index):
     Node[] children = [condition.node]
     for (Node statement in body.nodes):
         children.push(statement)
-    return ParseResult(Node('While', '', children), body.next_index)
+    return ParseResult(Node('While', token_diagnostic_location(token_at(tokens, index)), children), body.next_index)
 
 ParseResult parse_for_clause_statement(Token[] tokens, int index):
     Token token = token_at(tokens, index)
@@ -848,7 +863,7 @@ ParseResult parse_for_c_statement(Token[] tokens, int index):
     Node[] children = [init, condition, update]
     for (Node statement in body.nodes):
         children.push(statement)
-    return ParseResult(Node('For', '', children), body.next_index)
+    return ParseResult(Node('For', token_diagnostic_location(token_at(tokens, index)), children), body.next_index)
 
 ParseResult parse_for_each_statement(Token[] tokens, int index):
     int current = index + 1
@@ -971,7 +986,7 @@ ParseResult parse_if_statement(Token[] tokens, int index):
                 if (token_is(token_at(tokens, current + 1), 'KEYWORD', 'if')):
                     ParseResult else_if = parse_if_statement(tokens, current + 1)
                     children.push(wrap_else([else_if.node]))
-                    return ParseResult(Node('If', '', children), else_if.next_index)
+                    return ParseResult(Node('If', token_diagnostic_location(token_at(tokens, index)), children), else_if.next_index)
             current += 1
             ParseNodesResult else_body = ParseNodesResult([], current)
             if (token_is(token_at(tokens, current), 'SYMBOL', ':')):
@@ -985,7 +1000,7 @@ ParseResult parse_if_statement(Token[] tokens, int index):
             children.push(wrap_else(else_body.nodes))
             current = else_body.next_index
 
-    return ParseResult(Node('If', '', children), current)
+    return ParseResult(Node('If', token_diagnostic_location(token_at(tokens, index)), children), current)
 
 ParseResult parse_switch_statement(Token[] tokens, int index):
     int current = index + 1

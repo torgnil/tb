@@ -1756,17 +1756,19 @@ bool query_crosses_only_logical_blocks(ParsedFunction function_ir, int producer,
                 return false
         TerminatorIR terminator = function_ir.blocks[index].terminator
         int first_target = 0
+        int target_limit = terminator.args.length()
         if (terminator.kind == 'branch_if'):
-            if (terminator.args.length() != 3):
+            if (target_limit < 3):
                 return false
             first_target = 1
+            target_limit = 3
         else if (terminator.kind == 'jump'):
             if (terminator.args.length() != 1):
                 return false
         else:
             return false
         int target_index = first_target
-        while (target_index < terminator.args.length()):
+        while (target_index < target_limit):
             int target = block_index_by_label(function_ir, terminator.args[target_index])
             if (target <= index || target > query):
                 return false
@@ -1777,11 +1779,13 @@ bool query_crosses_only_logical_blocks(ParsedFunction function_ir, int producer,
         if (index < producer || index >= query):
             TerminatorIR terminator = function_ir.blocks[index].terminator
             int first_target = 0
+            int target_limit = terminator.args.length()
             if (terminator.kind == 'branch_if'):
                 first_target = 1
+                target_limit = 3
             if (terminator.kind == 'jump' || terminator.kind == 'branch_if'):
                 int target_index = first_target
-                while (target_index < terminator.args.length()):
+                while (target_index < target_limit):
                     int target = block_index_by_label(function_ir, terminator.args[target_index])
                     if (target > producer && target <= query):
                         return false
@@ -1867,7 +1871,7 @@ string resolve_block_identifier_alias_name(LinearInstruction[] instructions, str
     if (temp_name == ''):
         return ''
     LinearInstruction op = lookup_block_instruction(instructions, temp_name)
-    if (op.kind == 'value' && op.detail == 'identifier' && op.args.length() == 1):
+    if (op.kind == 'value' && op.detail == 'identifier' && op.args.length() >= 1):
         return op.args[0]
     return temp_name
 
@@ -1896,7 +1900,7 @@ string validate_named_array_comparator(ProgramIR program, ParsedFunction functio
     LinearInstruction comparator = lookup_temp_instruction(function_ir, comparator_temp)
     if (comparator.kind != 'value' || comparator.detail != 'identifier'):
         throw operation_name + ' comparator must be a named function'
-    if (comparator.args.length() != 1):
+    if (comparator.args.is_empty()):
         throw operation_name + ' comparator must be a named function'
     string comparator_name = comparator.args[0]
     BindingIR local_binding = lookup_named_binding(function_ir, comparator_name)
@@ -1999,7 +2003,7 @@ bool temp_is_string_index_value(ParsedFunction function_ir, string temp_name):
 
 BindingIR string_identifier_local_binding(ParsedFunction function_ir, string temp_name):
     LinearInstruction op = lookup_temp_instruction(function_ir, temp_name)
-    if (op.kind == 'value' && op.detail == 'identifier' && op.args.length() == 1):
+    if (op.kind == 'value' && op.detail == 'identifier' && op.args.length() >= 1):
         BindingIR local_decl = lookup_named_local_binding(function_ir, op.args[0])
         if (local_decl.name != '' && normalize_llvm_type_name(local_decl.type_name) == 'string'):
             return local_decl
@@ -2361,7 +2365,7 @@ bool record_array_cleanup_scalar_type(string type_name):
 # In particular, a scalar result does not make forwarding, storage, or throwing safe.
 bool consumer_array_identifier_is_parameter(ParsedFunction function_ir, string temp_name, string record_array_type):
     LinearInstruction identifier = lookup_temp_instruction(function_ir, temp_name)
-    if (identifier.kind != 'value' || identifier.detail != 'identifier' || identifier.args.length() != 1):
+    if (identifier.kind != 'value' || identifier.detail != 'identifier' || identifier.args.is_empty()):
         return false
     return identifier.args[0] == function_ir.params[0].name && normalize_llvm_type_name(identifier.result_type) == record_array_type
 
@@ -2403,7 +2407,7 @@ bool record_array_consumer_proves_non_escape(ProgramIR program, ParsedFunction c
             return false
         string result_type = normalize_llvm_type_name(op.result_type)
         if (op.detail == 'identifier'):
-            if (op.args.length() != 1):
+            if (op.args.is_empty()):
                 return false
             if (op.args[0] != consumer.params[0].name || result_type != array_type):
                 return false
@@ -2493,7 +2497,7 @@ bool record_array_producer_literal_is_owned(ProgramIR program, ParsedFunction ca
     bool saw_array_instruction = false
     for (LinearInstruction op in block.instructions):
         if (op.kind == 'value' && op.detail == 'identifier'):
-            if (op.args.length() != 1):
+            if (op.args.is_empty()):
                 return false
             bool is_parameter = false
             for (BindingIR param in producer.params):
@@ -8817,7 +8821,7 @@ string emit_value_instruction(ProgramIR program, ParsedFunction function_ir, Lin
         if (global_decl.name == '' && function_name_exists(program, op.args[0])):
             return track_identifier_function_value('  ; function identifier ' + op.args[0])
         if (global_decl.name == ''):
-            throw 'undeclared identifier: ' + ir_source_binding_name(op.args[0])
+            throw diagnostic_argument(op.args, 1, 'undeclared identifier: ' + ir_source_binding_name(op.args[0]))
         require_backend_value_type(identifier_type, 'identifier')
         return track_identifier_global_value('  ' + lhs + ' = load ' + llvm_type(identifier_type) + ', ptr ' + global_ref(global_decl.name))
     if (op.detail == 'unary'):
@@ -9410,6 +9414,8 @@ string emit_assign_local_instruction(ProgramIR program, ParsedFunction function_
     BindingIR binding = lookup_named_binding(function_ir, op.detail)
     if (binding.name == ''):
         BindingIR global_binding = lookup_named_global(program, op.detail)
+        if (global_binding.name == ''):
+            throw diagnostic_argument(op.args, 1, 'undeclared identifier: ' + ir_source_binding_name(op.detail))
         require_backend_value_type(global_binding.type_name, 'assign_global')
         require_global_scalar_assignment_type(program, global_binding, lookup_temp_llvm_type(function_ir, op.args[0]))
         string global_type = normalize_llvm_type_name(normalize_enum_type_name(global_binding.type_name, collect_enum_types(program.enums)))
@@ -9426,7 +9432,7 @@ string emit_assign_local_instruction(ProgramIR program, ParsedFunction function_
                 global_record = temp_is_record(function_ir, op.args[0])
         if (source_type == global_type && (native_global_array || global_record_array || global_string || global_map || global_int_set || global_string_set || global_record)):
             LinearInstruction source = lookup_temp_instruction(function_ir, op.args[0])
-            if (source.kind == 'value' && source.detail == 'identifier' && source.args.length() == 1):
+            if (source.kind == 'value' && source.detail == 'identifier' && source.args.length() >= 1):
                 if (source.args[0] == global_binding.name):
                     return '  store ptr ' + temp_ref(op.args[0]) + ', ptr ' + global_ref(global_binding.name)
             string store_suffix = global_binding.name + '.' + temp_suffix
@@ -9642,7 +9648,7 @@ string emit_assign_local_add_instruction(ProgramIR program, ParsedFunction funct
     if (binding.name == ''):
         binding = lookup_named_global(program, op.detail)
         if (binding.name == ''):
-            throw 'missing binding for assign_local_add: ' + op.detail
+            throw diagnostic_argument(op.args, 1, 'undeclared identifier: ' + ir_source_binding_name(op.detail))
         is_global = true
     require_backend_value_type(binding.type_name, 'assign_local_add')
     string binding_type = normalize_llvm_type_name(binding.type_name)
@@ -11457,7 +11463,7 @@ string[] emit_global_record_storage(ProgramIR program, GlobalDeclIR global_decl,
                 field_values.push('ptr getelementptr inbounds ([' + constant.length + ' x i8], ptr ' + string_symbol_ref(constant.symbol) + ', i32 0, i32 0)')
             else if (arg_op.kind == 'value' && arg_op.detail == 'field' && arg_op.args.length() == 2):
                 LinearInstruction enum_op = lookup_global_instruction(global_decl, arg_op.args[1])
-                if (!(enum_op.kind == 'value' && enum_op.detail == 'identifier' && enum_op.args.length() == 1 && global_enum_has_string_member(program, enum_op.args[0], arg_op.args[0]))):
+                if (!(enum_op.kind == 'value' && enum_op.detail == 'identifier' && enum_op.args.length() >= 1 && global_enum_has_string_member(program, enum_op.args[0], arg_op.args[0]))):
                     throw 'unsupported llvm record global string field'
                 string enum_symbol = enum_string_symbol(enum_op.args[0], arg_op.args[0])
                 int enum_length = tb_string_literal_data_length('\'' + arg_op.args[0] + '\'')

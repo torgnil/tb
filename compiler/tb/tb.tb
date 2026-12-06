@@ -20,8 +20,8 @@ import ownership_ir_lib;
 import llvm_codegen;
 import foreign_modules;
 
-record LoadedSourceBundle(string text, string[] module_ids, string[] foreign_modules, bool regex_imported);
-record ExpandedSourceLines(string[] lines, string[] module_ids);
+record LoadedSourceBundle(string text, string[] module_ids, int[] line_numbers, string[] foreign_modules, bool regex_imported);
+record ExpandedSourceLines(string[] lines, string[] module_ids, int[] line_numbers);
 record CompileOptions(string source_path, string output_path, bool profile_phases);
 
 string path_dirname(string path):
@@ -125,6 +125,7 @@ ExpandedSourceLines expand_source_lines_with_imports(string path, string[] lines
     string normalized_path = normalize_lexical_path(path)
     string[] merged = []
     string[] module_ids = []
+    int[] line_numbers = []
     int line_index = 0
     while (line_index < lines.length()):
         if (is_import_line(lines[line_index])):
@@ -141,6 +142,7 @@ ExpandedSourceLines expand_source_lines_with_imports(string path, string[] lines
                     for (int imported_index = 0; imported_index < imported.lines.length(); imported_index += 1):
                         merged.push(imported.lines[imported_index])
                         module_ids.push(imported.module_ids[imported_index])
+                        line_numbers.push(imported.line_numbers[imported_index])
             else if (is_foreign_module(module_name)):
                 if (!string_in_array(foreign_modules, module_name)):
                     foreign_modules.push(module_name)
@@ -155,11 +157,13 @@ ExpandedSourceLines expand_source_lines_with_imports(string path, string[] lines
                     for (int imported_index = 0; imported_index < imported.lines.length(); imported_index += 1):
                         merged.push(imported.lines[imported_index])
                         module_ids.push(imported.module_ids[imported_index])
+                        line_numbers.push(imported.line_numbers[imported_index])
         else:
             merged.push(lines[line_index])
             module_ids.push(normalized_path)
+            line_numbers.push(line_index + 1)
         line_index += 1
-    return ExpandedSourceLines(merged, module_ids)
+    return ExpandedSourceLines(merged, module_ids, line_numbers)
 
 LoadedSourceBundle load_source_bundle_with_imports(string path, string source, string[] seen):
     string normalized_path = normalize_lexical_path(path)
@@ -168,7 +172,7 @@ LoadedSourceBundle load_source_bundle_with_imports(string path, string source, s
     if (!string_in_array(seen, normalized_path)):
         seen.push(normalized_path)
     ExpandedSourceLines expanded = expand_source_lines_with_imports(normalized_path, source.split_lines(), seen, active, foreign_modules)
-    return LoadedSourceBundle(join_lines(expanded.lines), expanded.module_ids, foreign_modules, string_in_array(seen, '<builtin:regex>'))
+    return LoadedSourceBundle(join_lines(expanded.lines), expanded.module_ids, expanded.line_numbers, foreign_modules, string_in_array(seen, '<builtin:regex>'))
 
 void write_lines_file(string path, string[] lines):
     file out = open(path)
@@ -237,6 +241,9 @@ int run_compiler(CompileOptions options):
     string[] module_ids = loaded.module_ids
     active_foreign_modules = loaded.foreign_modules
     regex_imported = loaded.regex_imported
+    DIAGNOSTIC_FILES = []
+    DIAGNOSTIC_LINES = []
+    DIAGNOSTIC_TEXT = []
     string injected = injected_foreign_module_declarations(active_foreign_modules)
     if (injected != ''):
         source = injected + '\n' + source
@@ -244,9 +251,25 @@ int run_compiler(CompileOptions options):
         int injected_line_count = injected.split_lines().length()
         for (int line_index = 0; line_index < injected_line_count; line_index += 1):
             with_foreign_modules.push('')
+            DIAGNOSTIC_LINES.push(0)
+            DIAGNOSTIC_TEXT.push('')
         for (string module_id : module_ids):
             with_foreign_modules.push(module_id)
         module_ids = with_foreign_modules
+    string normalized_source = normalize_lexical_path(options.source_path)
+    int separator = normalized_source.length() - 1
+    while (separator >= 0 && normalized_source[separator] != '/'):
+        separator -= 1
+    string root = normalized_source[:separator + 1]
+    for (string module_id : module_ids):
+        string display_path = module_id
+        if (root != '' && module_id.starts_with(root)):
+            display_path = module_id[root.length():]
+        DIAGNOSTIC_FILES.push(display_path)
+    for (int line_number : loaded.line_numbers):
+        DIAGNOSTIC_LINES.push(line_number)
+    for (string line : loaded.text.split_lines()):
+        DIAGNOSTIC_TEXT.push(line)
     if (!active_foreign_modules.is_empty()):
         source = rewrite_foreign_module_uses(source, active_foreign_modules)
     if (!options.profile_phases):
