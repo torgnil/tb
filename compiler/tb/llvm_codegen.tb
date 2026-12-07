@@ -7732,13 +7732,22 @@ string emit_map_contains_value(ParsedFunction function_ir, string result_name, s
     string actual_key_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, key_name))
     if (actual_key_type != key_type):
         throw 'unsupported llvm map contains key type: ' + actual_key_type + '; expected ' + key_type
-    string line = '  ' + temp_ref(result_name) + ' = call i1 ' + llvm_map_contains_name(map_type) + '(ptr ' + temp_ref(map_name) + ', ' + llvm_type(key_type) + ' ' + temp_ref(key_name) + ')'
+    string key_value = temp_ref(key_name)
+    string[] lines = []
+    bool materialize_key = key_type == 'string' && !temp_is_managed_string(function_ir, key_name) && temp_needs_map_key_string_materialize(function_ir, key_name)
+    if (materialize_key):
+        string suffix = 'contains.' + result_name
+        lines = emit_map_key_string_materialize_if_needed(function_ir, key_name, suffix)
+        key_value = emit_map_key_string_value(function_ir, key_name, suffix)
+    lines.push('  ' + temp_ref(result_name) + ' = call i1 ' + llvm_map_contains_name(map_type) + '(ptr ' + temp_ref(map_name) + ', ' + llvm_type(key_type) + ' ' + key_value + ')')
+    if (materialize_key):
+        lines.push('  call void @tb_release(ptr ' + key_value + ')')
     if ((key_type == 'int[]' || key_type == 'int[][]') && temp_needs_backend_free(function_ir, key_name) && !temp_is_moved(function_ir, key_name) && temp_is_query_only_use_in_producing_block(function_ir, key_name, query_temp_name)):
-        line += '\n' + emit_backend_release_ptr(key_type, temp_ref(key_name))
+        lines.push(emit_backend_release_ptr(key_type, temp_ref(key_name)))
     string receiver_release = emit_owned_array_key_map_receiver_release(function_ir, map_type, map_name, query_temp_name)
     if (receiver_release != ''):
-        line += '\n' + receiver_release
-    return line
+        lines.push(receiver_release)
+    return join_llvm_strings(lines, '\n')
 
 string emit_array_contains_value(ParsedFunction function_ir, string result_name, string array_type, string array_name, string item_name):
     string expected_item_type = array_item_type(array_type)
