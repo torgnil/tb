@@ -839,6 +839,11 @@ Conversion and numeric helpers
 - popcount(value: int) -> int
   - Count the set bits in the 64-bit two's-complement representation of `value`.
 
+- `n.floor()` and `n.ceil()` return an `int` from a `num`. Floor rounds
+  toward negative infinity and ceil rounds toward positive infinity. For
+  example, `(-3.8).floor()` is `-4` and `(-3.8).ceil()` is `-3`.
+  The methods take no arguments and leave whole numbers unchanged.
+
 - round(n: num, target_scale: int) -> num
   - Round `num` to `target_scale` using half-away-from-zero tie handling. The
     native backend performs the operation at runtime, including for literal

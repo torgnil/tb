@@ -19,6 +19,29 @@ loop.body:
 done:
   ret i64 %value
 }
+define private i64 @tb_bootstrap_num_round_integer(%tb_bootstrap_num %num, i1 %toward.positive) {
+entry:
+  %value = extractvalue %tb_bootstrap_num %num, 0
+  %scale = extractvalue %tb_bootstrap_num %num, 1
+  ; A signed i64 coefficient has magnitude below 10^19.
+  %less.than.one = icmp uge i64 %scale, 19
+  br i1 %less.than.one, label %adjust, label %divide
+divide:
+  %factor = call i64 @tb_bootstrap_num_pow10(i64 %scale)
+  %quotient = sdiv i64 %value, %factor
+  %remainder = srem i64 %value, %factor
+  br label %adjust
+adjust:
+  %whole = phi i64 [0, %entry], [%quotient, %divide]
+  %fraction = phi i64 [%value, %entry], [%remainder, %divide]
+  %negative = icmp slt i64 %fraction, 0
+  %positive = icmp sgt i64 %fraction, 0
+  %lower = sext i1 %negative to i64
+  %upper = zext i1 %positive to i64
+  %delta = select i1 %toward.positive, i64 %upper, i64 %lower
+  %result = add i64 %whole, %delta
+  ret i64 %result
+}
 define private i128 @tb_bootstrap_num_pow10_i128(i128 %scale) {
 entry:
   br label %loop.cond
