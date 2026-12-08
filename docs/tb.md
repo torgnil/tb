@@ -359,11 +359,12 @@ captures resolve to the nearest binding visible when submission occurs.
   Simultaneous misses may evaluate the body more than once. A full table
   evaluates missing keys without storing them.
 
-The compiler reports the source file, line, and column for undeclared names
-in reads and assignments, indexed writes to strings, and non-boolean loop
-and branch conditions. When source text is available, the diagnostic shows
-the line and a caret. File paths within the entry file's directory are
-displayed relative to that directory.
+The compiler reports the source file, line, and column for undeclared names,
+type mismatches in declarations and assignments, indexed writes to strings,
+and non-boolean loop and branch conditions. It also locates common index type
+errors and invalid receivers for `to_int()` and `to_num()`. When source text
+is available, the diagnostic shows the line and a caret. File paths within
+the entry file's directory are displayed relative to that directory.
 
 6. Expressions and operators
 
