@@ -7836,6 +7836,38 @@ string emit_array_scalar_query_with_release(ParsedFunction function_ir, string r
         return query_line + '\n' + emit_backend_release_ptr(receiver_type, temp_ref(receiver_name))
     return query_line
 
+private string llvm_map_get_or_insert_name(string type_name):
+    return '@' + llvm_map_suffix(type_name) + '_get_or_insert'
+
+private string emit_map_get_or_insert_value(ParsedFunction function_ir, LinearInstruction op, string map_type):
+    string receiver = op.args[1]
+    if (temp_needs_backend_free(function_ir, receiver)):
+        throw 'map.get_or_insert requires a map that outlives the result'
+    string key_type = normalize_llvm_type_name(map_key_type(map_type))
+    string value_type = normalize_llvm_type_name(map_value_type(map_type))
+    string key = temp_ref(op.args[2])
+    string default_value = temp_ref(op.args[3])
+    string[] lines = []
+    bool key_materialized = key_type == 'string' && temp_needs_map_key_string_materialize(function_ir, op.args[2])
+    if (key_materialized):
+        lines = emit_map_key_string_materialize_if_needed(function_ir, op.args[2], 'insert.key.' + op.lhs)
+        key = emit_map_key_string_value(function_ir, op.args[2], 'insert.key.' + op.lhs)
+    bool default_materialized = value_type == 'string' && temp_needs_map_key_string_materialize(function_ir, op.args[3])
+    if (default_materialized):
+        for (string line : emit_map_key_string_materialize_if_needed(function_ir, op.args[3], 'insert.default.' + op.lhs)):
+            lines.push(line)
+        default_value = emit_map_key_string_value(function_ir, op.args[3], 'insert.default.' + op.lhs)
+    lines.push('  ' + temp_ref(op.lhs) + ' = call ' + llvm_type(value_type) + ' ' + llvm_map_get_or_insert_name(map_type) + '(ptr ' + temp_ref(receiver) + ', ' + llvm_type(key_type) + ' ' + key + ', ' + llvm_type(value_type) + ' ' + default_value + ')')
+    if (key_materialized):
+        lines.push('  call void @tb_release(ptr ' + key + ')')
+    else if (temp_needs_backend_free(function_ir, op.args[2]) && !temp_is_moved(function_ir, op.args[2]) && temp_is_query_only_use_in_producing_block(function_ir, op.args[2], op.lhs)):
+        lines.push(emit_backend_release_ptr(key_type, key))
+    if (default_materialized):
+        lines.push('  call void @tb_release(ptr ' + default_value + ')')
+    else if (op.args[3] != op.args[2] && temp_needs_backend_free(function_ir, op.args[3]) && !temp_is_moved(function_ir, op.args[3]) && temp_is_query_only_use_in_producing_block(function_ir, op.args[3], op.lhs)):
+        lines.push(emit_backend_release_ptr(value_type, default_value))
+    return join_llvm_strings(lines, '\n')
+
 string emit_map_method_call_value_instruction(ParsedFunction function_ir, LinearInstruction op, string method_name, string method_base_type):
     if (!method_base_type.starts_with('map<')):
         return ''
@@ -8224,6 +8256,8 @@ string emit_method_call_value_instruction_core(ProgramIR program, ParsedFunction
         if (op.args.length() != 2):
             throw 'map int_keys takes no arguments'
         return '  ' + lhs + ' = call ptr ' + llvm_map_int_keys_name(method_base_type) + '(ptr ' + temp_ref(op.args[1]) + ')'
+    if (method_name == 'get_or_insert' && method_base_type.starts_with('map<') && !direct_call_matches_named_function(program, function_ir, op, method_name)):
+        return emit_map_get_or_insert_value(function_ir, op, method_base_type)
     string map_result = emit_map_method_call_value_instruction(function_ir, op, method_name, method_base_type)
     if (map_result != ''):
         return map_result
@@ -10211,6 +10245,8 @@ string emit_instruction(ProgramIR program, ParsedFunction function_ir, string bl
         if (bool_grid_binding_transfers(function_ir, op.args[0])):
             return '  ; return owned bool[][] directly'
         return '  %return.bool_array_array.copy.' + block_label + ' = call ptr @tb_bootstrap_bool_array_array_clone(ptr ' + temp_ref(op.args[0]) + ')'
+    if (op.kind == 'prepare_return_borrowed_value'):
+        return '  %borrowed.return.' + block_label + ' = call ptr ' + llvm_value_clone_name(op.detail) + '(ptr ' + temp_ref(op.args[0]) + ')'
     if (op.kind == 'prepare_return_record_array'):
         string return_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.args[0]))
         string record_name = record_name_from_type(array_item_type(return_type))
@@ -10516,6 +10552,10 @@ string[] emit_terminator(ParsedFunction function_ir, BlockIR block, TerminatorIR
             lines.push('  ret void')
             return lines
         for (LinearInstruction op in block.instructions):
+            if (op.kind == 'prepare_return_borrowed_value'):
+                string[] lines = emit_try_restore_lines(try_suffix, temp_suffix)
+                lines.push('  ret ptr %borrowed.return.' + block.label)
+                return lines
             if (op.kind == 'prepare_return_choice'):
                 string[] lines = emit_try_restore_lines(try_suffix, temp_suffix)
                 lines.push('  ret ptr %choice.return.' + block.label)
@@ -12627,6 +12667,48 @@ private string[] emit_map_values_helper_lines(string type_name):
         ]
     return values_block_lines
 
+private string llvm_value_clone_name(string value_type):
+    if (value_type == 'string'):
+        return '@tb_retain'
+    if (value_type == 'int[]' || value_type == 'int[][]'):
+        return llvm_array_key_clone_name(value_type)
+    if (value_type == 'bool[]'):
+        return '@tb_bootstrap_bool_array_clone'
+    if (value_type == 'string[]'):
+        return '@tb_bootstrap_string_array_clone'
+    if (value_type == 'string[][]'):
+        return '@tb_bootstrap_string_array_array_clone'
+    if (value_type.starts_with('map<')):
+        return llvm_map_clone_name(value_type)
+    if (value_type.ends_with('[]') && record_name_from_type(array_item_type(value_type)) != ''):
+        return '@tb_bootstrap_record_array_clone_' + record_name_from_type(array_item_type(value_type))
+    if (record_name_from_type(value_type) != ''):
+        return '@tb_bootstrap_record_clone_' + record_name_from_type(value_type)
+    return ''
+
+private string[] append_map_get_or_insert_helper(string[] lines, string map_type, string key_llvm_type, string value_type):
+    string value_llvm_type = llvm_type(value_type)
+    string key_args = 'ptr %map, ' + key_llvm_type + ' %key'
+    lines.push('define private ' + value_llvm_type + ' ' + llvm_map_get_or_insert_name(map_type) + '(' + key_args + ', ' + value_llvm_type + ' %default) {')
+    lines.push('entry:')
+    lines.push('  %exists = call i1 ' + llvm_map_contains_name(map_type) + '(' + key_args + ')')
+    lines.push('  br i1 %exists, label %read, label %insert')
+    lines.push('insert:')
+    string stored = '%default'
+    string owned = 'false'
+    string clone_function = llvm_value_clone_name(value_type)
+    if (clone_function != ''):
+        lines.push('  %copy = call ptr ' + clone_function + '(ptr %default)')
+        stored = '%copy'
+        owned = 'true'
+    lines.push('  call void ' + llvm_map_set_by_key_name(map_type) + '(' + key_args + ', ' + value_llvm_type + ' ' + stored + ', i1 ' + owned + ')')
+    lines.push('  ret ' + value_llvm_type + ' ' + stored)
+    lines.push('read:')
+    lines.push('  %stored = call ' + value_llvm_type + ' ' + llvm_map_get_name(map_type) + '(' + key_args + ')')
+    lines.push('  ret ' + value_llvm_type + ' %stored')
+    lines.push('}')
+    return lines
+
 private string[] emit_map_helpers(string type_name):
     string key_type = normalize_llvm_type_name(map_key_type(type_name))
     string value_type = normalize_llvm_type_name(map_value_type(type_name))
@@ -12653,7 +12735,7 @@ private string[] emit_map_helpers(string type_name):
         lines = replace_llvm_template_lines(lines, '__MAP_CLONE_NAME__', llvm_map_clone_name(type_name))
         lines = replace_llvm_template_lines(lines, '__MAP_FREE_NAME__', llvm_map_free_name(type_name))
         lines = replace_llvm_template_lines(lines, '__MAP_STRUCT__', map_struct)
-        return lines
+        return append_map_get_or_insert_helper(lines, type_name, key_llvm_type, value_type)
     string[] lines = []
     string key_hash_name = '@tb_bootstrap_hash_int_array'
     string key_equals_name = '@tb_bootstrap_int_array_equals'
@@ -12929,7 +13011,7 @@ private string[] emit_map_helpers(string type_name):
         helper_lines = replace_llvm_template_lines(helper_lines, '__MAP_KEY_EQUALS_NAME__', key_equals_name)
         for (string helper_line : helper_lines):
             lines.push(helper_line)
-    return lines
+    return append_map_get_or_insert_helper(lines, type_name, key_llvm_type, value_type)
 
 # Detach output so callers may discard program IR before consuming the lines.
 string[] llvm_codegen_ir(ProgramIR program):

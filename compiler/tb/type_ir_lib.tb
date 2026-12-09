@@ -2776,6 +2776,20 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             if (op.args.length() != 3 || normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2])) != 'int'):
                 throw 'grid map key index must be an int'
             return refined_value_op(op, 'int[][]', 'owned')
+        if (method_name == 'get_or_insert' && normalized_base_type.starts_with('map<')):
+            if (has_matching_ufcs_signature(op, method_name, functions, enum_types, temp_types)):
+                FunctionSigIR insert_sig = lookup_function_sig(functions, method_name)
+                return refined_value_op(op, insert_sig.return_type, refine_ownership_mode(op, insert_sig.return_type))
+            if (op.args.length() != 4):
+                throw diagnostic_at(value_diagnostic_location(current, prior, op.args[1]), 'map.get_or_insert expects a key and a default value')
+            string key_error = index_type_error(normalized_base_type, lookup_temp_type_slot(temp_types, op.args[2]))
+            if (key_error != ''):
+                throw diagnostic_at(value_diagnostic_location(current, prior, op.args[1]), key_error)
+            string expected = normalize_llvm_type_name(map_value_type(normalized_base_type))
+            string actual = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[3]))
+            if (expected != actual):
+                throw diagnostic_at(value_diagnostic_location(current, prior, op.args[1]), 'map.get_or_insert default requires ' + expected + '; got ' + actual)
+            return refined_value_op(op, expected, 'borrowed')
         if (method_name == 'int_keys' && is_native_int_key_map_type(normalized_base_type)):
             if (has_matching_ufcs_signature(op, method_name, functions, enum_types, temp_types)):
                 FunctionSigIR keys_sig = lookup_function_sig(functions, method_name)
@@ -3444,6 +3458,19 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                     RefineInstructionsResult contextual_key = contextualize_array_map_key(block_refined, temp_types, op.args[1], op.args[2])
                     block_refined = contextual_key.instructions
                     temp_types = contextual_key.temp_types
+        if (op.kind == 'value' && op.detail == 'method-call' && op.args.length() == 4 && op.args[0] == 'get_or_insert'):
+            string map_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
+            if (map_type.starts_with('map<') && !has_matching_ufcs_signature(op, 'get_or_insert', functions, enum_types, temp_types)):
+                RefineInstructionsResult key = contextualize_array_map_key(block_refined, temp_types, op.args[1], op.args[2])
+                string default_type = normalize_llvm_type_name(map_value_type(map_type))
+                RefineInstructionsResult default_value = contextualize_call_array_literal(key.instructions, key.temp_types, op.args[3], default_type)
+                block_refined = default_value.instructions
+                temp_types = default_value.temp_types
+                if (default_type.starts_with('map<') && lookup_temp_type_slot(temp_types, op.args[3]) == 'unknown'):
+                    LinearInstruction candidate = lookup_instruction(block_refined, op.args[3])
+                    if (candidate.kind == 'value' && candidate.detail == 'map' && candidate.args.is_empty()):
+                        block_refined = set_temp_type(block_refined, op.args[3], default_type)
+                        temp_types = set_temp_type_slot(temp_types, op.args[3], default_type)
         LinearInstruction value_op = op
         if (op.kind == 'value' && op.detail == 'call' && !op.args.is_empty() && op.args[0] == 'join'):
             FunctionSigIR join_sig = lookup_function_sig(functions, 'join')
