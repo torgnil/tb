@@ -3442,6 +3442,31 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
             if (op.args.length() >= 3):
                 if (!is_map_string_compound_add_value(op, instructions, block_refined, prior_instructions, temp_types)):
                     validate_binary_arithmetic_operands(op, enum_types, temp_types)
+                string operator = op.args[0]
+                if (operator == '==' || operator == '!=' || operator == '<' || operator == '>' || operator == '<=' || operator == '>='):
+                    string left_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
+                    string right_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
+                    if (left_type.ends_with('[]') || right_type.ends_with('[]')):
+                        bool equality = operator == '==' || operator == '!='
+                        if (equality && left_type != 'unknown' && right_type != 'unknown'):
+                            string array_type = left_type
+                            if (is_untyped_array_shape(left_type)):
+                                array_type = right_type
+                                if (is_untyped_array_shape(right_type)):
+                                    array_type = left_type.length() >= right_type.length() ? 'int' + left_type : 'int' + right_type
+                            if (array_type == 'int[]' || array_type == 'int[][]'):
+                                RefineInstructionsResult left = contextualize_call_array_literal(block_refined, temp_types, op.args[1], array_type)
+                                RefineInstructionsResult right = contextualize_call_array_literal(left.instructions, left.temp_types, op.args[2], array_type)
+                                block_refined = right.instructions
+                                temp_types = right.temp_types
+                                left_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
+                                right_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
+                        if (left_type != 'unknown' && right_type != 'unknown'):
+                            if (!equality || left_type != right_type || (left_type != 'int[]' && left_type != 'int[][]')):
+                                string location = value_diagnostic_location(block_refined, prior_instructions, op.args[1])
+                                if (location == ''):
+                                    location = value_diagnostic_location(block_refined, prior_instructions, op.args[2])
+                                throw diagnostic_at(location, 'array comparison ' + operator + ' requires matching int[] or int[][] operands; got ' + left_type + ' and ' + right_type)
                 if (op.args[0] == 'in' || op.args[0] == 'not in'):
                     RefineInstructionsResult contextual_key = contextualize_array_map_key(block_refined, temp_types, op.args[2], op.args[1])
                     block_refined = contextual_key.instructions

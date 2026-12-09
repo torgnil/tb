@@ -449,3 +449,33 @@ clone:
 done:
   ret void
 }
+
+define private i1 @tb_bootstrap_int_array_array_equals(ptr %left, ptr %right, i1 %distinguish.missing.rows) {
+entry:
+  %left.len = call i32 @tb_bootstrap_int_array_array_length(ptr %left)
+  %right.len = call i32 @tb_bootstrap_int_array_array_length(ptr %right)
+  %outer.match = icmp eq i32 %left.len, %right.len
+  br i1 %outer.match, label %outer.cond, label %false
+outer.cond:
+  %outer.index = phi i32 [0, %entry], [%next.outer.index, %outer.step]
+  %outer.done = icmp sge i32 %outer.index, %left.len
+  br i1 %outer.done, label %true, label %outer.body
+outer.body:
+  %left.row = call ptr @tb_bootstrap_int_array_array_get(ptr %left, i32 %outer.index)
+  %right.row = call ptr @tb_bootstrap_int_array_array_get(ptr %right, i32 %outer.index)
+  %left.null = icmp eq ptr %left.row, null
+  %right.null = icmp eq ptr %right.row, null
+  %one.null = xor i1 %left.null, %right.null
+  %different = and i1 %distinguish.missing.rows, %one.null
+  br i1 %different, label %false, label %compare.row
+compare.row:
+  %row.match = call i1 @tb_bootstrap_int_array_equals(ptr %left.row, ptr %right.row)
+  br i1 %row.match, label %outer.step, label %false
+outer.step:
+  %next.outer.index = add i32 %outer.index, 1
+  br label %outer.cond
+true:
+  ret i1 true
+false:
+  ret i1 false
+}

@@ -376,6 +376,10 @@ the entry file's directory are displayed relative to that directory.
 - Bitwise integers: `&`, `|`, `^`, `<<`, `>>`.
 - Integer shifts require a non-negative shift count; a negative runtime count aborts. Counts `>= 64` shift all bits out: `x << 64` becomes `0`, and `x >> 64` becomes `0` for non-negative `x` or `-1` for negative `x`.
 - Comparison: `==`, `!=`, `<`, `<=`, `>`, `>=`.
+- `==` compares matching `int[]` or `int[][]` operands by length and element
+  order, stopping at the first difference. Nested arrays compare row by row.
+  `!=` returns the inverse. An empty array literal can take its type from
+  the other operand, and skipped rows in a grown grid compare as empty rows.
 - Relational comparisons support matching `string` operands as well as the existing numeric operands. Strings compare lexically and case-sensitively by the sign of the bytewise `strcmp` result; this is not locale-aware or Unicode collation. A string may only be ordered against another string. This also applies to submitted string-task expressions and blocks.
 - Boolean: `&&`, `||`, unary `!` (and aliases `and`, `or`, `not`). Logical operators and boolean negation require `bool` operands and return `bool`. `const` qualifiers are ignored. Known incompatible operands are rejected during type checking, including inside an expression arm that is not selected at runtime. Logical operators evaluate the left operand once, then evaluate the right operand only when needed: `&&` / `and` skip it when the left is false, and `||` / `or` skip it when the left is true. This also applies in global initializers and workers. Both operands are type checked even when the right operand is skipped at runtime. For example, `values.length() > 0 && values[0] > 0` safely guards an empty array.
 - Assignment: `=`, with compound operators `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, and `>>=`, plus postfix `++` / `--` shorthand for identifier assignments.

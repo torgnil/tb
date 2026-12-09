@@ -662,3 +662,27 @@ free:
 done:
   ret void
 }
+
+define private i1 @tb_bootstrap_int_array_equals(ptr %left, ptr %right) {
+entry:
+  %left.len = call i32 @tb_bootstrap_int_array_length(ptr %left)
+  %right.len = call i32 @tb_bootstrap_int_array_length(ptr %right)
+  %len.match = icmp eq i32 %left.len, %right.len
+  br i1 %len.match, label %loop.cond, label %false
+loop.cond:
+  %index = phi i32 [0, %entry], [%next.index, %loop.step]
+  %keep.loop = icmp slt i32 %index, %left.len
+  br i1 %keep.loop, label %loop.body, label %true
+loop.body:
+  %left.item = call i64 @tb_bootstrap_int_array_get(ptr %left, i32 %index)
+  %right.item = call i64 @tb_bootstrap_int_array_get(ptr %right, i32 %index)
+  %item.match = icmp eq i64 %left.item, %right.item
+  br i1 %item.match, label %loop.step, label %false
+loop.step:
+  %next.index = add i32 %index, 1
+  br label %loop.cond
+true:
+  ret i1 true
+false:
+  ret i1 false
+}
