@@ -2049,8 +2049,14 @@ bool temp_is_record_array(ParsedFunction function_ir, string temp_name):
 bool temp_is_record(ParsedFunction function_ir, string temp_name):
     return record_name_from_type(normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, temp_name))) != ''
 
+string llvm_collection_storage_type(string type_name):
+    string normalized = normalize_llvm_type_name(type_name)
+    if (normalized == 'set<int[]>'):
+        return 'map<int[], bool>'
+    return normalized
+
 bool temp_is_map(ParsedFunction function_ir, string temp_name):
-    return normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, temp_name)).starts_with('map<')
+    return llvm_collection_storage_type(lookup_temp_llvm_type(function_ir, temp_name)).starts_with('map<')
 
 bool temp_is_moved(ParsedFunction function_ir, string temp_name):
     for (BlockIR block in function_ir.blocks):
@@ -2179,7 +2185,7 @@ bool temp_needs_backend_free(ParsedFunction function_ir, string temp_name):
                 return true
         return op.detail == 'array' || op.detail == 'call' || op.detail == 'slice' || temp_is_owned_int_grid_index_result(function_ir, temp_name)
     if (result_type.starts_with('set<')):
-        return op.detail == 'set' || op.detail == 'call' || op.detail == 'method-call'
+        return op.detail == 'set' || (result_type == 'set<int[]>' && op.detail == 'map') || op.detail == 'call' || op.detail == 'method-call'
     if (result_type == 'int[][]'):
         return op.detail == 'array' || op.detail == 'call' || op.detail == 'slice'
     if (result_type.ends_with('[]') && record_name_from_type(array_item_type(result_type)) != ''):
@@ -2275,7 +2281,7 @@ bool temp_can_transfer_to_local(ParsedFunction function_ir, string temp_name):
     return temp_needs_backend_free(function_ir, temp_name) || temp_is_moved(function_ir, temp_name)
 
 string emit_backend_release_ptr(string type_name, string ptr_name):
-    type_name = normalize_llvm_type_name(type_name)
+    type_name = llvm_collection_storage_type(type_name)
     if (is_thread_pool_type_name(type_name)):
         return '  call void @tb_thread_pool_release(ptr ' + ptr_name + ')'
     if (type_name == 'future<int>'):
@@ -3230,7 +3236,7 @@ string[] emit_map_materialize_if_needed(ParsedFunction function_ir, string temp_
         return []
     if (!temp_is_map(function_ir, temp_name)):
         return []
-    string map_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, temp_name))
+    string map_type = llvm_collection_storage_type(lookup_temp_llvm_type(function_ir, temp_name))
     return ['  ' + emit_map_owned_value(function_ir, temp_name, temp_suffix) + ' = call ptr ' + llvm_map_clone_name(map_type) + '(ptr ' + temp_ref(temp_name) + ')']
 
 string emit_record_owned_value(ParsedFunction function_ir, string temp_name, string temp_suffix):
@@ -3757,24 +3763,24 @@ string[] collect_used_map_types(ProgramIR program):
     string[] result = []
     for (GlobalDeclIR global_decl in program.globals):
         BindingIR binding = ir_parse_binding_decl(strip_prefix(global_decl.header, 'global '))
-        string type_name = normalize_llvm_type_name(binding.type_name)
+        string type_name = llvm_collection_storage_type(binding.type_name)
         if (type_name.starts_with('map<') && !(type_name in result)):
             result.push(type_name)
     for (ParsedFunction function_ir in program.functions):
-        string return_type = normalize_llvm_type_name(function_ir.return_type)
+        string return_type = llvm_collection_storage_type(function_ir.return_type)
         if (return_type.starts_with('map<') && !(return_type in result)):
             result.push(return_type)
         for (BindingIR param_decl in function_ir.params):
-            string type_name = normalize_llvm_type_name(param_decl.type_name)
+            string type_name = llvm_collection_storage_type(param_decl.type_name)
             if (type_name.starts_with('map<') && !(type_name in result)):
                 result.push(type_name)
         for (BindingIR local_decl in function_ir.locals):
-            string type_name = normalize_llvm_type_name(local_decl.type_name)
+            string type_name = llvm_collection_storage_type(local_decl.type_name)
             if (type_name.starts_with('map<') && !(type_name in result)):
                 result.push(type_name)
         for (BlockIR block in function_ir.blocks):
             for (LinearInstruction op in block.instructions):
-                string result_type = normalize_llvm_type_name(op.result_type)
+                string result_type = llvm_collection_storage_type(op.result_type)
                 if (result_type.starts_with('map<') && !(result_type in result)):
                     result.push(result_type)
     return result
@@ -8015,8 +8021,27 @@ private string emit_string_set_method_call_value_instruction(ProgramIR program, 
         return '  ' + lhs + ' = call ptr @tb_bootstrap_string_set_' + method_name + '(ptr ' + temp_ref(op.args[1]) + ', ptr ' + temp_ref(op.args[2]) + ')'
     return ''
 
+string emit_int_array_set_insert(ParsedFunction function_ir, string set_name, string item_name, string consumer_name):
+    string line = '  call void ' + llvm_map_set_by_key_name('map<int[], bool>') + '(ptr ' + temp_ref(set_name) + ', ptr ' + temp_ref(item_name) + ', i1 true, i1 false)'
+    return emit_array_scalar_query_with_release(function_ir, item_name, consumer_name, line)
+
+string emit_int_array_set_literal(ParsedFunction function_ir, LinearInstruction op):
+    string[] lines = ['  ' + temp_ref(op.lhs) + ' = call ptr ' + llvm_map_new_name('map<int[], bool>') + '(i32 ' + op.args.length().to_string() + ')']
+    for (string item_name in op.args):
+        lines.push(emit_int_array_set_insert(function_ir, op.lhs, item_name, op.lhs))
+    return join_llvm_strings(lines, '\n')
+
 string emit_set_method_call_value_instruction(ProgramIR program, ParsedFunction function_ir, LinearInstruction op, string method_name, string method_base_type):
     string lhs = temp_ref(op.lhs)
+    if (method_base_type == 'set<int[]>'):
+        if (set_method_has_matching_user_call(program, function_ir, op, method_name)):
+            return ''
+        if (method_name == 'add'):
+            string insert_line = emit_int_array_set_insert(function_ir, op.args[1], op.args[2], op.lhs)
+            return insert_line + '\n' + emit_map_method_call_value_instruction(function_ir, op, 'length', 'map<int[], bool>')
+        if (method_name == 'contains' || method_name == 'length' || method_name == 'is_empty'):
+            return emit_map_method_call_value_instruction(function_ir, op, method_name, 'map<int[], bool>')
+        return ''
     if (method_base_type == 'set<string>'):
         return emit_string_set_method_call_value_instruction(program, function_ir, op, method_name)
     if (method_base_type == 'set<int>'):
@@ -8839,6 +8864,8 @@ string emit_value_instruction(ProgramIR program, ParsedFunction function_ir, Lin
         if (array_result_type.ends_with('[]') && record_name_from_type(array_item_type(array_result_type)) != ''):
             return emit_record_array_value_instruction(program, function_ir, op)
         throw 'unsupported llvm array result type: ' + op.result_type + ' inferred=' + array_result_type + ' lhs=' + op.lhs + ' fn=' + function_ir.header
+    if ((op.detail == 'set' || op.detail == 'map') && normalize_llvm_type_name(op.result_type) == 'set<int[]>'):
+        return emit_int_array_set_literal(function_ir, op)
     if (op.detail == 'set'):
         if (normalize_llvm_type_name(op.result_type) == 'set<int>'):
             return emit_int_set_value_instruction(op)
@@ -9084,8 +9111,8 @@ string emit_value_instruction(ProgramIR program, ParsedFunction function_ir, Lin
         if (op_name == '||' || op_name == 'or'):
             return track_scalar_binary('  ' + lhs + ' = or i1 ' + temp_ref(op.args[1]) + ', ' + temp_ref(op.args[2]))
         if (op_name == 'in'):
-            if (right_type_normalized.starts_with('map<')):
-                return emit_map_contains_value(function_ir, op.lhs, right_type_normalized, op.args[2], op.args[1], op.lhs)
+            if (llvm_collection_storage_type(right_type_normalized).starts_with('map<')):
+                return emit_map_contains_value(function_ir, op.lhs, llvm_collection_storage_type(right_type_normalized), op.args[2], op.args[1], op.lhs)
             if (left_type_normalized == 'string' && right_type_normalized == 'string[]'):
                 string query_line = '  ' + lhs + ' = call i1 @tb_bootstrap_string_array_contains(ptr ' + temp_ref(op.args[2]) + ', ptr ' + temp_ref(op.args[1]) + ')'
                 return emit_array_scalar_query_with_release(function_ir, op.args[2], op.lhs, query_line)
@@ -9099,6 +9126,8 @@ string emit_value_instruction(ProgramIR program, ParsedFunction function_ir, Lin
                 return emit_array_scalar_query_with_release(function_ir, op.args[2], op.lhs, query_line)
             throw 'unsupported llvm in operand types: ' + left_type + ' in ' + right_type
         if (op_name == 'not in'):
+            if (right_type_normalized == 'set<int[]>'):
+                return emit_map_contains_value(function_ir, op.lhs + '.in', 'map<int[], bool>', op.args[2], op.args[1], op.lhs) + '\n  ' + lhs + ' = xor i1 ' + temp_ref(op.lhs + '.in') + ', true'
             if (right_type_normalized.starts_with('map<')):
                 return emit_map_contains_value(function_ir, op.lhs + '.in', right_type_normalized, op.args[2], op.args[1], op.lhs) + '\n  ' + lhs + ' = xor i1 ' + temp_ref(op.lhs + '.in') + ', true'
             if (left_type_normalized == 'string' && right_type_normalized == 'string[]'):
@@ -9422,7 +9451,7 @@ string emit_set_instruction(ProgramIR program, ParsedFunction function_ir, Linea
         lines.push('  store ptr ' + stored_value + ', ptr ' + slot_ref(binding.name))
         lines.push('  store i1 ' + owned_flag + ', ptr ' + owned_slot_ref(binding.name))
         return join_llvm_strings(lines, '\n')
-    if (normalize_llvm_type_name(binding.type_name).starts_with('map<')):
+    if (llvm_collection_storage_type(binding.type_name).starts_with('map<')):
         string[] lines = []
         string stored_value = temp_ref(op.args[0]).substring(0)
         string owned_flag = 'false'.substring(0)
@@ -9484,7 +9513,7 @@ string emit_assign_local_instruction(ProgramIR program, ParsedFunction function_
         bool native_global_array = global_type == 'int[]' || global_type == 'bool[]' || global_type == 'string[]' || global_type == 'int[][]' || global_type == 'bool[][]' || global_type == 'string[][]'
         bool global_record_array = temp_is_record_array(function_ir, op.args[0])
         bool global_string = global_type == 'string' && temp_is_string(function_ir, op.args[0])
-        bool global_map = global_type.starts_with('map<') && temp_is_map(function_ir, op.args[0])
+        bool global_map = llvm_collection_storage_type(global_type).starts_with('map<') && temp_is_map(function_ir, op.args[0])
         bool global_int_set = global_type == 'set<int>' && temp_is_int_set(function_ir, op.args[0])
         bool global_string_set = global_type == 'set<string>' && temp_is_string_set(function_ir, op.args[0])
         bool global_record = false
@@ -9656,7 +9685,7 @@ string emit_assign_local_instruction(ProgramIR program, ParsedFunction function_
         return emit_string_set_local_binding(function_ir, binding, op.args[0], temp_suffix)
     if (is_thread_pool_or_future_type(binding.type_name)):
         return emit_thread_pool_or_future_local_binding(function_ir, binding, op.args[0], temp_suffix)
-    if (normalize_llvm_type_name(binding.type_name).starts_with('map<')):
+    if (llvm_collection_storage_type(binding.type_name).starts_with('map<')):
         string[] lines = []
         string stored_value = temp_ref(op.args[0]).substring(0)
         string owned_flag = 'false'.substring(0)
@@ -10715,7 +10744,11 @@ string[] emit_terminator(ParsedFunction function_ir, BlockIR block, TerminatorIR
             string[] lines = emit_try_restore_lines(try_suffix, temp_suffix)
             lines.push('  ret ptr ' + returned_value)
             return lines
-        if (normalize_llvm_type_name(result_type).starts_with('map<')):
+        if (normalize_llvm_type_name(result_type) == 'set<int[]>' && transferable_local_binding_name(function_ir, terminator.args[0]) != ''):
+            string[] lines = emit_try_restore_lines(try_suffix, temp_suffix)
+            lines.push('  ret ptr ' + temp_ref(terminator.args[0]))
+            return lines
+        if (llvm_collection_storage_type(result_type).starts_with('map<')):
             string[] lines = emit_map_materialize_if_needed(function_ir, terminator.args[0], 'return.' + temp_suffix)
             string returned_value = temp_ref(terminator.args[0])
             if (temp_is_map(function_ir, terminator.args[0]) && !temp_needs_backend_free(function_ir, terminator.args[0])):
@@ -11080,7 +11113,7 @@ bool global_has_static_initializer(ProgramIR program, GlobalDeclIR global_decl):
         return false
     if (type_name == 'map<string, string[]>'):
         return false
-    if (llvm_is_supported_array_key_map_type(type_name)):
+    if (llvm_is_supported_array_key_map_type(llvm_collection_storage_type(type_name))):
         return false
     if (record_name_from_type(type_name) != ''):
         if (record_global_needs_runtime_init(program, record_name_from_type(type_name))):
@@ -12681,6 +12714,8 @@ private string[] emit_map_values_helper_lines(string type_name):
     return values_block_lines
 
 private string llvm_value_clone_name(string value_type):
+    if (value_type == 'set<int[]>'):
+        return llvm_map_clone_name(llvm_collection_storage_type(value_type))
     if (value_type == 'string'):
         return '@tb_retain'
     if (value_type == 'int[]' || value_type == 'int[][]'):

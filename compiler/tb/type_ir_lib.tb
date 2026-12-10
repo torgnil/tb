@@ -356,6 +356,8 @@ private bool is_array_key_string_array_map_type(string type_name):
 
 RefineInstructionsResult contextualize_array_map_key(LinearInstruction[] instructions, string[] temp_types, string map_name, string key_name):
     string map_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, map_name))
+    if (map_type == 'set<int[]>'):
+        return contextualize_call_array_literal(instructions, temp_types, key_name, 'int[]')
     if (!is_supported_array_key_map_type(map_type)):
         return RefineInstructionsResult(instructions, temp_types)
     string key_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, key_name))
@@ -1548,7 +1550,7 @@ bool is_native_record_array_query_type(string base_type):
     return record_name_from_type(array_item_type(base_type)) != ''
 
 bool is_native_set_query_type(string base_type):
-    if (base_type == 'set<int>' || base_type == 'set<string>'):
+    if (base_type == 'set<int>' || base_type == 'set<string>' || base_type == 'set<int[]>'):
         return true
     if (!base_type.starts_with('set<')):
         return false
@@ -1601,7 +1603,7 @@ private bool is_native_direct_query_receiver_type(string query_name, string rece
             return true
         if (is_native_set_query_type(normalized_type)):
             string set_item = set_item_type(normalized_type)
-            return set_item == 'int' || record_type_exists(record_names, record_name_from_type(set_item))
+            return set_item == 'int' || set_item == 'int[]' || record_type_exists(record_names, record_name_from_type(set_item))
         if (is_native_prio_q_query_type(normalized_type)):
             string queue_item = prio_q_item_type(normalized_type)
             return queue_item == 'int' || record_type_exists(record_names, record_name_from_type(queue_item))
@@ -2978,7 +2980,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                 return refined_value_op(op, 'bool', 'plain')
             string result_type = infer_method_call_type_cached(method_name, base_type, functions, TYPE_IR_FUNCTION_TYPE_CACHE_NAMES, TYPE_IR_FUNCTION_TYPE_CACHE_VALUES)
             return refined_value_op(op, result_type, refine_ownership_mode(op, result_type))
-        if (method_name == 'add' && normalize_llvm_type_name(base_type) == 'set<string>'):
+        if (method_name == 'add' && (normalize_llvm_type_name(base_type) == 'set<string>' || normalize_llvm_type_name(base_type) == 'set<int[]>')):
             if (has_matching_ufcs_signature(op, method_name, functions, enum_types, temp_types)):
                 FunctionSigIR add_method_sig = lookup_function_sig(functions, method_name)
                 return refined_value_op(op, add_method_sig.return_type, refine_ownership_mode(op, add_method_sig.return_type))
@@ -3342,13 +3344,15 @@ void validate_future_binding_type(string binding_name, string expected_type, str
             if (normalized_actual_type != normalized_expected_type):
                 throw diagnostic_at(location, 'future binding ' + ir_source_binding_name(binding_name) + ' requires ' + normalized_expected_type + '; got ' + normalized_actual_type)
 
-void validate_map_binding_type(string binding_name, string expected_type, string actual_type, string location):
+void validate_map_or_array_set_binding_type(string binding_name, string expected_type, string actual_type, string location):
     string normalized_expected_type = normalize_llvm_type_name(expected_type)
     string normalized_actual_type = normalize_llvm_type_name(actual_type)
     if (normalized_expected_type != 'unknown' && normalized_actual_type != 'unknown'):
         if (normalized_expected_type.starts_with('map<') || normalized_actual_type.starts_with('map<')):
             if (normalized_actual_type != normalized_expected_type):
                 throw diagnostic_at(location, 'map binding ' + ir_source_binding_name(binding_name) + ' requires ' + normalized_expected_type + '; got ' + normalized_actual_type)
+        if ((normalized_expected_type == 'set<int[]>' || normalized_actual_type == 'set<int[]>') && normalized_actual_type != normalized_expected_type):
+            throw diagnostic_at(location, 'set binding ' + ir_source_binding_name(binding_name) + ' requires ' + normalized_expected_type + '; got ' + normalized_actual_type)
 
 # Native arrays have different element layouts; never reinterpret known values.
 private void validate_native_array_binding_type(string binding_name, string expected_type, string actual_type, EnumTypeIR[] enum_types, string location):
@@ -3471,6 +3475,10 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                     RefineInstructionsResult contextual_key = contextualize_array_map_key(block_refined, temp_types, op.args[2], op.args[1])
                     block_refined = contextual_key.instructions
                     temp_types = contextual_key.temp_types
+                    if (normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2])) == 'set<int[]>'):
+                        string item_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
+                        if (item_type != 'int[]' && item_type != 'unknown'):
+                            throw diagnostic_at(value_diagnostic_location(block_refined, prior_instructions, op.args[1]), 'set membership requires item type int[]; got ' + item_type)
         if (op.kind == 'value' && op.detail == 'call'):
             if (op.args.length() == 3):
                 if (op.args[0] == 'contains'):
@@ -3479,7 +3487,7 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                     temp_types = contextual_key.temp_types
         if (op.kind == 'value' && op.detail == 'method-call'):
             if (op.args.length() == 3):
-                if (op.args[0] == 'contains'):
+                if (op.args[0] == 'contains' || (op.args[0] == 'add' && normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1])) == 'set<int[]>')):
                     RefineInstructionsResult contextual_key = contextualize_array_map_key(block_refined, temp_types, op.args[1], op.args[2])
                     block_refined = contextual_key.instructions
                     temp_types = contextual_key.temp_types
@@ -3626,7 +3634,7 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                     RefineInstructionsResult contextual_map = contextualize_map_literal_rows(block_refined, temp_types, current.args[0], declared_map_type, record_names)
                     block_refined = contextual_map.instructions
                     temp_types = contextual_map.temp_types
-                validate_map_binding_type(binding.name, binding.type_name, lookup_temp_type_slot(temp_types, current.args[0]), binding_location)
+                validate_map_or_array_set_binding_type(binding.name, binding.type_name, lookup_temp_type_slot(temp_types, current.args[0]), binding_location)
                 if (normalize_llvm_type_name(binding.type_name) == 'bool[][]'):
                     RefineInstructionsResult contextual_grid = contextualize_bool_grid_literal(block_refined, temp_types, current.args[0])
                     block_refined = contextual_grid.instructions
@@ -3755,7 +3763,7 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                     RefineInstructionsResult contextual_map = contextualize_map_literal_rows(block_refined, temp_types, current.args[0], normalized_binding_type, record_names)
                     block_refined = contextual_map.instructions
                     temp_types = contextual_map.temp_types
-                validate_map_binding_type(current.detail, binding_type, lookup_temp_type_slot(temp_types, current.args[0]), binding_location)
+                validate_map_or_array_set_binding_type(current.detail, binding_type, lookup_temp_type_slot(temp_types, current.args[0]), binding_location)
                 if (normalized_binding_type == 'bool[][]'):
                     RefineInstructionsResult contextual_grid = contextualize_bool_grid_literal(block_refined, temp_types, current.args[0])
                     block_refined = contextual_grid.instructions
@@ -3820,7 +3828,7 @@ GlobalDeclIR refine_global(GlobalDeclIR global_decl, BindingIR[] globals, Functi
     if (declared_map_type.starts_with('map<')):
         RefineInstructionsResult contextual_map = contextualize_map_literal_rows(refined, refined_result.temp_types, global_decl.value_name, declared_map_type, record_names)
         refined = contextual_map.instructions
-    validate_map_binding_type(binding.name, binding.type_name, lookup_temp_type(refined, global_decl.value_name), global_decl.diagnostic_location)
+    validate_map_or_array_set_binding_type(binding.name, binding.type_name, lookup_temp_type(refined, global_decl.value_name), global_decl.diagnostic_location)
     if (value_type == '[]' && binding.type_name.ends_with('[]')):
         refined = set_temp_type(refined, global_decl.value_name, binding.type_name)
     else if (is_untyped_array_shape(value_type) && binding.type_name.ends_with('[]')):
@@ -4329,7 +4337,7 @@ ProgramIR refine_program_ir_with_regex(ProgramIR program, bool regex_imported):
             RefineInstructionsResult contextual_map = contextualize_map_literal_rows(refined_global.instructions, refined_global_result.temp_types, global_decl.value_name, declared_map_type, record_names)
             refined_global = GlobalDeclIR(refined_global.header, contextual_map.instructions, refined_global.value_name, refined_global.module_id, refined_global.diagnostic_location)
             refined_global_result.temp_types = contextual_map.temp_types
-        validate_map_binding_type(binding.name, binding.type_name, lookup_temp_type(refined_global.instructions, global_decl.value_name), global_decl.diagnostic_location)
+        validate_map_or_array_set_binding_type(binding.name, binding.type_name, lookup_temp_type(refined_global.instructions, global_decl.value_name), global_decl.diagnostic_location)
         prior_global_temp_types = refined_global_result.temp_types
         if (value_type == '[]' && normalized_global_type.ends_with('[]')):
             refined_global = GlobalDeclIR(refined_global.header, set_temp_type(refined_global.instructions, global_decl.value_name, normalized_global_type), refined_global.value_name, refined_global.module_id, refined_global.diagnostic_location)
