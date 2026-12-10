@@ -1196,7 +1196,7 @@ string llvm_type(string type_name):
         return 'ptr'
     if (type_name.starts_with('set<')):
         return 'ptr'
-    if (type_name.starts_with('prio_q<')):
+    if (type_name.starts_with('prio_q<') || type_name.starts_with('queue<')):
         return 'ptr'
     if (type_name.ends_with('[]') && record_name_from_type(array_item_type(type_name)) != ''):
         return 'ptr'
@@ -1212,7 +1212,7 @@ bool is_scalar_type(string type_name):
 
 bool is_backend_value_type(string type_name):
     type_name = normalize_llvm_type_name(type_name)
-    return type_name == 'void' || type_name == 'int' || type_name == 'bool' || type_name == 'num' || type_name == 'string' || type_name == 'file' || is_thread_pool_type_name(type_name) || is_future_type_name(type_name) || type_name == 'string[]' || type_name == 'string[][]' || type_name == 'bool[]' || type_name == 'bool[][]' || type_name == 'int[]' || type_name == 'int[][]' || type_name.starts_with('set<') || type_name.starts_with('prio_q<') || (type_name.ends_with('[]') && record_name_from_type(array_item_type(type_name)) != '') || type_name.starts_with('map<') || record_name_from_type(type_name) != ''
+    return type_name == 'void' || type_name == 'int' || type_name == 'bool' || type_name == 'num' || type_name == 'string' || type_name == 'file' || is_thread_pool_type_name(type_name) || is_future_type_name(type_name) || type_name == 'string[]' || type_name == 'string[][]' || type_name == 'bool[]' || type_name == 'bool[][]' || type_name == 'int[]' || type_name == 'int[][]' || type_name.starts_with('set<') || type_name.starts_with('prio_q<') || type_name.starts_with('queue<') || (type_name.ends_with('[]') && record_name_from_type(array_item_type(type_name)) != '') || type_name.starts_with('map<') || record_name_from_type(type_name) != ''
 
 string function_name_from_header_local(string header):
     string signature = strip_prefix(strip_cached_prefix_local(header), 'func ')
@@ -1953,7 +1953,7 @@ void require_backend_value_type(string type_name, string context):
 
 bool is_backend_managed_type(string type_name):
     type_name = normalize_llvm_type_name(type_name)
-    return type_name == 'string' || is_thread_pool_type_name(type_name) || is_future_type_name(type_name) || type_name == 'string[]' || type_name == 'string[][]' || type_name == 'bool[]' || type_name == 'bool[][]' || type_name == 'int[]' || type_name == 'int[][]' || type_name.starts_with('set<') || (type_name.ends_with('[]') && record_name_from_type(array_item_type(type_name)) != '') || type_name.starts_with('map<') || record_name_from_type(type_name) != ''
+    return type_name == 'string' || is_thread_pool_type_name(type_name) || is_future_type_name(type_name) || type_name == 'string[]' || type_name == 'string[][]' || type_name == 'bool[]' || type_name == 'bool[][]' || type_name == 'int[]' || type_name == 'int[][]' || type_name.starts_with('set<') || type_name.starts_with('queue<') || (type_name.ends_with('[]') && record_name_from_type(array_item_type(type_name)) != '') || type_name.starts_with('map<') || record_name_from_type(type_name) != ''
 
 bool temp_has_owned_semantics(ParsedFunction function_ir, string temp_name):
     LinearInstruction op = lookup_temp_instruction(function_ir, temp_name)
@@ -2099,6 +2099,8 @@ bool temp_is_owned_managed_method_result(ParsedFunction function_ir, LinearInstr
         return true
     if (method_name == 'sort' && (receiver_type == 'int[]' || receiver_type == 'string[]' || (receiver_type.ends_with('[]') && record_name_from_type(array_item_type(receiver_type)) != ''))):
         return false
+    if ((method_name == 'pop' || method_name == 'peek') && is_native_prio_q_query_type(receiver_type) && record_name_from_type(result_type) != ''):
+        return true
     if (method_name == 'await' && receiver_type.starts_with('future<')):
         return false
     int function_index = lookup_call_meta_index(method_name)
@@ -2139,6 +2141,10 @@ bool temp_needs_backend_free(ParsedFunction function_ir, string temp_name):
         return false
     if (op.kind != 'value'):
         return false
+    if (result_type.starts_with('queue<')):
+        return op.detail == 'array' || op.detail == 'call' || op.detail == 'method-call'
+    if (op.detail == 'method-call' && op.args.length() == 2 && op.args[0] == 'pop_left' && normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.args[1])).starts_with('queue<')):
+        return true
     if (result_type == 'thread_pool'):
         return op.detail == 'call'
     if (result_type == 'future<int>' || result_type == 'future<num>' || result_type == 'future<bool>' || result_type == 'future<string>' || result_type == 'future<int[]>' || result_type == 'future<int[][]>' || result_type == 'future<string[]>'):
@@ -2282,6 +2288,8 @@ bool temp_can_transfer_to_local(ParsedFunction function_ir, string temp_name):
 
 string emit_backend_release_ptr(string type_name, string ptr_name):
     type_name = llvm_collection_storage_type(type_name)
+    if (type_name.starts_with('queue<')):
+        return '  call void @tb_fifo_release(ptr ' + ptr_name + ')'
     if (is_thread_pool_type_name(type_name)):
         return '  call void @tb_thread_pool_release(ptr ' + ptr_name + ')'
     if (type_name == 'future<int>'):
@@ -2339,6 +2347,8 @@ bool llvm_named_call_arg_types_compatible(string expected_type, string actual_ty
     bool actual_future = is_future_type_name(actual_type)
     if (expected_future || actual_future):
         return expected_future && actual_future && expected_type == actual_type
+    if (expected_type.starts_with('queue<') || actual_type.starts_with('queue<')):
+        return expected_type == actual_type
     bool expected_prio_q = expected_type.starts_with('prio_q<')
     bool actual_prio_q = actual_type.starts_with('prio_q<')
     if (expected_prio_q || actual_prio_q):
@@ -7640,6 +7650,8 @@ string emit_builtin_query_call_value_instruction(ProgramIR program, ParsedFuncti
             return emit_array_scalar_query_with_release(function_ir, op.args[1], op.lhs, '  ' + lhs + '.len32 = call i32 @tb_bootstrap_int_array_length(ptr ' + temp_ref(op.args[1]) + ')\n  ' + lhs + ' = icmp eq i32 ' + temp_ref(op.lhs + '.len32') + ', 0')
         if (is_native_set_query_type(call_arg1_type)):
             return emit_set_method_call_value_instruction(program, function_ir, op, 'is_empty', call_arg1_type)
+        if (call_arg1_type.starts_with('queue<')):
+            return emit_fifo_method(function_ir, op, call_arg1_type)
         if (is_native_prio_q_query_type(call_arg1_type)):
             return emit_prio_q_method_call_value_instruction(program, function_ir, op, 'is_empty', call_arg1_type)
         if (call_arg1_type.ends_with('[]') && record_name_from_type(array_item_type(call_arg1_type)) != ''):
@@ -8128,6 +8140,59 @@ string emit_set_method_call_value_instruction(ProgramIR program, ParsedFunction 
         return '  ' + lhs + ' = call ptr @tb_bootstrap_record_set_' + method_name + '_' + record_name + '(ptr ' + temp_ref(op.args[1]) + ', ptr ' + temp_ref(op.args[2]) + ')'
     return ''
 
+private string emit_fifo_push(ParsedFunction function_ir, string queue_name, string item_name, string item_type, string result_name):
+    string item = temp_ref(item_name)
+    string result = temp_ref(result_name)
+    string[] lines = []
+    if (item_type != 'int'):
+        if (!temp_needs_backend_free(function_ir, item_name)):
+            lines.push('  ' + result + '.clone = call ptr @tb_bootstrap_record_clone_' + item_type + '(ptr ' + item + ')')
+            item = result + '.clone'
+        lines.push('  ' + result + '.bits = ptrtoint ptr ' + item + ' to i64')
+        item = result + '.bits'
+    lines.push('  ' + result + ' = call i64 @tb_fifo_push(ptr ' + temp_ref(queue_name) + ', i64 ' + item + ')')
+    return join_llvm_strings(lines, '\n')
+
+private string emit_fifo_literal(ParsedFunction function_ir, LinearInstruction op, string queue_type):
+    string item_type = fifo_item_type(queue_type)
+    string destroy = item_type == 'int' ? 'null' : '@tb_bootstrap_record_free_' + item_type
+    string[] lines = ['  ' + temp_ref(op.lhs) + ' = call ptr @tb_fifo_new(ptr ' + destroy + ')']
+    for (int i = 0; i < op.args.length(); i++):
+        lines.push(emit_fifo_push(function_ir, op.lhs, op.args[i], item_type, op.lhs + '.push.' + i))
+    return join_llvm_strings(lines, '\n')
+
+private string emit_fifo_method(ParsedFunction function_ir, LinearInstruction op, string queue_type):
+    string method = op.args[0]
+    string receiver = temp_ref(op.args[1])
+    string lhs = temp_ref(op.lhs)
+    string item_type = fifo_item_type(queue_type)
+    string line = ''
+    if (method == 'push'):
+        line = emit_fifo_push(function_ir, op.args[1], op.args[2], item_type, op.lhs)
+    else if (method == 'pop_left'):
+        if (item_type == 'int'):
+            line = '  ' + lhs + ' = call i64 @tb_fifo_pop_left(ptr ' + receiver + ')'
+        else:
+            line = '  ' + lhs + '.bits = call i64 @tb_fifo_pop_left(ptr ' + receiver + ')\n  ' + lhs + ' = inttoptr i64 ' + lhs + '.bits to ptr'
+    else if (method == 'length'):
+        line = '  ' + lhs + ' = call i64 @tb_fifo_length(ptr ' + receiver + ')'
+    else if (method == 'is_empty'):
+        line = '  ' + lhs + '.len = call i64 @tb_fifo_length(ptr ' + receiver + ')\n  ' + lhs + ' = icmp eq i64 ' + lhs + '.len, 0'
+    if (line != '' && temp_needs_backend_free(function_ir, op.args[1]) && !temp_is_moved(function_ir, op.args[1]) && temp_is_query_only_use_in_producing_block(function_ir, op.args[1], op.lhs)):
+        line += '\n' + emit_backend_release_ptr(queue_type, receiver)
+    return line
+
+private string emit_fifo_local_binding(ParsedFunction function_ir, BindingIR binding, string temp_name, string suffix):
+    string value = temp_ref(temp_name)
+    string[] lines = []
+    if (!temp_needs_backend_free(function_ir, temp_name)):
+        string retained = '%queue.retain.' + suffix
+        lines.push('  ' + retained + ' = call ptr @tb_fifo_retain(ptr ' + value + ')')
+        value = retained
+    lines.push('  store ptr ' + value + ', ptr ' + slot_ref(binding.name))
+    lines.push('  store i1 true, ptr ' + owned_slot_ref(binding.name))
+    return join_llvm_strings(lines, '\n')
+
 string emit_method_call_value_instruction_core(ProgramIR program, ParsedFunction function_ir, LinearInstruction op):
     string lhs = temp_ref(op.lhs)
     string method_name = op.args[0]
@@ -8140,6 +8205,10 @@ string emit_method_call_value_instruction_core(ProgramIR program, ParsedFunction
     if (op.args.length() < 2):
         throw 'unsupported llvm method-call arity: ' + method_name
     string method_base_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.args[1]))
+    if (method_base_type.starts_with('queue<') && !direct_call_matches_named_function(program, function_ir, op, method_name)):
+        string queue_line = emit_fifo_method(function_ir, op, method_base_type)
+        if (queue_line != ''):
+            return queue_line
     if ((method_name == 'floor' || method_name == 'ceil') && method_base_type == 'num' && !direct_call_matches_named_function(program, function_ir, op, method_name) && !direct_call_matches_record_constructor(program, function_ir, op, method_name)):
         if (op.args.length() != 2):
             throw 'unsupported llvm ' + method_name + ' arity'
@@ -8849,6 +8918,8 @@ string emit_value_instruction(ProgramIR program, ParsedFunction function_ir, Lin
         return track_string_value('  ' + lhs + ' = getelementptr inbounds [' + tb_string_literal_data_length(op.args[0]) + ' x i8], ptr ' + string_symbol_ref(symbol) + ', i32 0, i32 0')
     if (op.detail == 'array'):
         string array_result_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.lhs))
+        if (array_result_type.starts_with('queue<')):
+            return emit_fifo_literal(function_ir, op, array_result_type)
         if (array_result_type == 'string[]'):
             return emit_string_array_value_instruction(function_ir, op)
         if (array_result_type == 'string[][]'):
@@ -9451,6 +9522,8 @@ string emit_set_instruction(ProgramIR program, ParsedFunction function_ir, Linea
         lines.push('  store ptr ' + stored_value + ', ptr ' + slot_ref(binding.name))
         lines.push('  store i1 ' + owned_flag + ', ptr ' + owned_slot_ref(binding.name))
         return join_llvm_strings(lines, '\n')
+    if (normalize_llvm_type_name(binding.type_name).starts_with('queue<')):
+        return emit_fifo_local_binding(function_ir, binding, op.args[0], temp_suffix)
     if (llvm_collection_storage_type(binding.type_name).starts_with('map<')):
         string[] lines = []
         string stored_value = temp_ref(op.args[0]).substring(0)
@@ -9685,6 +9758,8 @@ string emit_assign_local_instruction(ProgramIR program, ParsedFunction function_
         return emit_string_set_local_binding(function_ir, binding, op.args[0], temp_suffix)
     if (is_thread_pool_or_future_type(binding.type_name)):
         return emit_thread_pool_or_future_local_binding(function_ir, binding, op.args[0], temp_suffix)
+    if (normalize_llvm_type_name(binding.type_name).starts_with('queue<')):
+        return emit_fifo_local_binding(function_ir, binding, op.args[0], temp_suffix)
     if (llvm_collection_storage_type(binding.type_name).starts_with('map<')):
         string[] lines = []
         string stored_value = temp_ref(op.args[0]).substring(0)
@@ -10747,6 +10822,16 @@ string[] emit_terminator(ParsedFunction function_ir, BlockIR block, TerminatorIR
         if (normalize_llvm_type_name(result_type) == 'set<int[]>' && transferable_local_binding_name(function_ir, terminator.args[0]) != ''):
             string[] lines = emit_try_restore_lines(try_suffix, temp_suffix)
             lines.push('  ret ptr ' + temp_ref(terminator.args[0]))
+            return lines
+        if (normalize_llvm_type_name(result_type).starts_with('queue<')):
+            string value = temp_ref(terminator.args[0])
+            string[] lines = []
+            if (!temp_needs_backend_free(function_ir, terminator.args[0]) && transferable_local_binding_name(function_ir, terminator.args[0]) == ''):
+                lines.push('  %queue.return.' + temp_suffix + ' = call ptr @tb_fifo_retain(ptr ' + value + ')')
+                value = '%queue.return.' + temp_suffix
+            for (string line in emit_try_restore_lines(try_suffix, temp_suffix)):
+                lines.push(line)
+            lines.push('  ret ptr ' + value)
             return lines
         if (llvm_collection_storage_type(result_type).starts_with('map<')):
             string[] lines = emit_map_materialize_if_needed(function_ir, terminator.args[0], 'return.' + temp_suffix)
@@ -12185,7 +12270,6 @@ string[] emit_record_array_helpers(string record_name):
     lines.push('  %copy = call ptr @tb_bootstrap_record_array_clone_' + record_name + '(ptr %array)')
     lines.push('  ret ptr %copy')
     lines.push('}')
-    lines.push('%tb_bootstrap_prio_q_' + record_name + ' = type { ptr, ptr }')
     lines.push('define private ptr @tb_bootstrap_record_array_sort_by_' + record_name + '(ptr %array, ptr %cmp) {')
     lines.push('entry:')
     lines.push('  %len = call i32 @tb_bootstrap_record_array_length_' + record_name + '(ptr %array)')
@@ -12251,104 +12335,8 @@ string[] emit_record_array_helpers(string record_name):
     lines.push('done:')
     lines.push('  ret ptr %array')
     lines.push('}')
-    lines.push('define private ptr @tb_bootstrap_create_prio_q_generic_' + record_name + '_by(ptr %array, ptr %cmp) {')
-    lines.push('entry:')
-    lines.push('  %pq = call ptr @malloc(i64 16)')
-    lines.push('  %failed = icmp eq ptr %pq, null')
-    lines.push('  br i1 %failed, label %allocation.failed, label %prepare')
-    lines.push('allocation.failed:')
-    lines.push('  call void @abort()')
-    lines.push('  unreachable')
-    lines.push('prepare:')
-    lines.push('  %clone = call ptr @tb_bootstrap_record_array_clone_' + record_name + '(ptr %array)')
-    lines.push('  %sorted = call ptr @tb_bootstrap_record_array_sort_by_' + record_name + '(ptr %clone, ptr %cmp)')
-    lines.push('  %array.ptr = getelementptr inbounds %tb_bootstrap_prio_q_' + record_name + ', ptr %pq, i32 0, i32 0')
-    lines.push('  %cmp.ptr = getelementptr inbounds %tb_bootstrap_prio_q_' + record_name + ', ptr %pq, i32 0, i32 1')
-    lines.push('  store ptr %sorted, ptr %array.ptr')
-    lines.push('  store ptr %cmp, ptr %cmp.ptr')
-    lines.push('  ret ptr %pq')
-    lines.push('}')
-    lines.push('define private i32 @tb_bootstrap_prio_q_generic_' + record_name + '_length(ptr %pq) {')
-    lines.push('entry:')
-    lines.push('  %array.ptr = getelementptr inbounds %tb_bootstrap_prio_q_' + record_name + ', ptr %pq, i32 0, i32 0')
-    lines.push('  %array = load ptr, ptr %array.ptr')
-    lines.push('  %len = call i32 @tb_bootstrap_record_array_length_' + record_name + '(ptr %array)')
-    lines.push('  ret i32 %len')
-    lines.push('}')
-    lines.push('define private i1 @tb_bootstrap_prio_q_generic_' + record_name + '_is_empty(ptr %pq) {')
-    lines.push('entry:')
-    lines.push('  %len = call i32 @tb_bootstrap_prio_q_generic_' + record_name + '_length(ptr %pq)')
-    lines.push('  %empty = icmp eq i32 %len, 0')
-    lines.push('  ret i1 %empty')
-    lines.push('}')
-    lines.push('define private ptr @tb_bootstrap_prio_q_generic_' + record_name + '_peek(ptr %pq) {')
-    lines.push('entry:')
-    lines.push('  %array.ptr = getelementptr inbounds %tb_bootstrap_prio_q_' + record_name + ', ptr %pq, i32 0, i32 0')
-    lines.push('  %array = load ptr, ptr %array.ptr')
-    lines.push('  %len = call i32 @tb_bootstrap_record_array_length_' + record_name + '(ptr %array)')
-    lines.push('  %empty = icmp eq i32 %len, 0')
-    lines.push('  br i1 %empty, label %empty.result, label %first.item')
-    lines.push('empty.result:')
-    lines.push('  ret ptr null')
-    lines.push('first.item:')
-    lines.push('  %item = call ptr @tb_bootstrap_record_array_get_' + record_name + '(ptr %array, i32 0)')
-    lines.push('  %copy = call ptr @tb_bootstrap_record_clone_' + record_name + '(ptr %item)')
-    lines.push('  ret ptr %copy')
-    lines.push('}')
-    lines.push('define private i32 @tb_bootstrap_prio_q_generic_' + record_name + '_push(ptr %pq, ptr %value, i1 %is_owned) {')
-    lines.push('entry:')
-    lines.push('  %array.ptr = getelementptr inbounds %tb_bootstrap_prio_q_' + record_name + ', ptr %pq, i32 0, i32 0')
-    lines.push('  %array = load ptr, ptr %array.ptr')
-    lines.push('  %cmp.ptr = getelementptr inbounds %tb_bootstrap_prio_q_' + record_name + ', ptr %pq, i32 0, i32 1')
-    lines.push('  %cmp = load ptr, ptr %cmp.ptr')
-    lines.push('  %len = call i32 @tb_bootstrap_record_array_push_' + record_name + '(ptr %array, ptr %value, i1 %is_owned)')
-    lines.push('  %sorted = call ptr @tb_bootstrap_record_array_sort_by_' + record_name + '(ptr %array, ptr %cmp)')
-    lines.push('  ret i32 %len')
-    lines.push('}')
-    lines.push('define private ptr @tb_bootstrap_prio_q_generic_' + record_name + '_pop(ptr %pq) {')
-    lines.push('entry:')
-    lines.push('  %array.ptr = getelementptr inbounds %tb_bootstrap_prio_q_' + record_name + ', ptr %pq, i32 0, i32 0')
-    lines.push('  %array = load ptr, ptr %array.ptr')
-    lines.push('  %len.ptr = getelementptr inbounds ' + record_array_type + ', ptr %array, i32 0, i32 0')
-    lines.push('  %len = load i32, ptr %len.ptr')
-    lines.push('  %is.empty = icmp eq i32 %len, 0')
-    lines.push('  br i1 %is.empty, label %empty, label %pop')
-    lines.push('empty:')
-    lines.push('  ret ptr null')
-    lines.push('pop:')
-    lines.push('  %data.ptr = getelementptr inbounds ' + record_array_type + ', ptr %array, i32 0, i32 2')
-    lines.push('  %data = load ptr, ptr %data.ptr')
-    lines.push('  %owned.ptr = getelementptr inbounds ' + record_array_type + ', ptr %array, i32 0, i32 3')
-    lines.push('  %owned = load ptr, ptr %owned.ptr')
-    lines.push('  %first.slot = getelementptr inbounds ptr, ptr %data, i32 0')
-    lines.push('  %value = load ptr, ptr %first.slot')
-    lines.push('  %last.index = sub i32 %len, 1')
-    lines.push('  %has.tail = icmp sgt i32 %last.index, 0')
-    lines.push('  br i1 %has.tail, label %loop.cond, label %shrink')
-    lines.push('loop.cond:')
-    lines.push('  %current = phi i32 [0, %pop], [%next.current, %loop.body]')
-    lines.push('  %keep.loop = icmp slt i32 %current, %last.index')
-    lines.push('  br i1 %keep.loop, label %loop.body, label %shrink')
-    lines.push('loop.body:')
-    lines.push('  %src = add i32 %current, 1')
-    lines.push('  %src.slot = getelementptr inbounds ptr, ptr %data, i32 %src')
-    lines.push('  %src.value = load ptr, ptr %src.slot')
-    lines.push('  %dst.slot = getelementptr inbounds ptr, ptr %data, i32 %current')
-    lines.push('  store ptr %src.value, ptr %dst.slot')
-    lines.push('  %src.owned.slot = getelementptr inbounds i8, ptr %owned, i32 %src')
-    lines.push('  %src.owned = load i8, ptr %src.owned.slot')
-    lines.push('  %dst.owned.slot = getelementptr inbounds i8, ptr %owned, i32 %current')
-    lines.push('  store i8 %src.owned, ptr %dst.owned.slot')
-    lines.push('  %next.current = add i32 %current, 1')
-    lines.push('  br label %loop.cond')
-    lines.push('shrink:')
-    lines.push('  store i32 %last.index, ptr %len.ptr')
-    lines.push('  %last.slot = getelementptr inbounds ptr, ptr %data, i32 %last.index')
-    lines.push('  store ptr null, ptr %last.slot')
-    lines.push('  %last.owned.slot = getelementptr inbounds i8, ptr %owned, i32 %last.index')
-    lines.push('  store i8 0, ptr %last.owned.slot')
-    lines.push('  ret ptr %value')
-    lines.push('}')
+    for (string line in replace_llvm_template_lines(llvm_embedded_helper_text('record_prio_q.ll').split_lines(), '__RECORD__', record_name)):
+        lines.push(line)
     if (record_name == 'Node'):
         for (string line in llvm_embedded_helper_text('record_array_node.ll').split_lines()):
             lines.push(line)
@@ -12714,6 +12702,8 @@ private string[] emit_map_values_helper_lines(string type_name):
     return values_block_lines
 
 private string llvm_value_clone_name(string value_type):
+    if (value_type.starts_with('queue<')):
+        return '@tb_fifo_retain'
     if (value_type == 'set<int[]>'):
         return llvm_map_clone_name(llvm_collection_storage_type(value_type))
     if (value_type == 'string'):
@@ -13061,6 +13051,18 @@ private string[] emit_map_helpers(string type_name):
     return append_map_get_or_insert_helper(lines, type_name, key_llvm_type, value_type)
 
 # Detach output so callers may discard program IR before consuming the lines.
+private bool program_uses_fifo_queue(ProgramIR program):
+    for (ParsedFunction fn in program.functions):
+        if (normalize_llvm_type_name(fn.return_type).starts_with('queue<')):
+            return true
+        for (BindingIR param in fn.params):
+            if (normalize_llvm_type_name(param.type_name).starts_with('queue<')):
+                return true
+        for (BindingIR local in fn.locals):
+            if (normalize_llvm_type_name(local.type_name).starts_with('queue<')):
+                return true
+    return false
+
 string[] llvm_codegen_ir(ProgramIR program):
     string[] borrowed_lines = llvm_codegen_ir_borrowed(program)
     string[] detached = []
@@ -13160,6 +13162,7 @@ string[] llvm_codegen_ir_borrowed(ProgramIR program):
     load_program_lookup_cache(program, record_decls)
     LLVM_PHASE_PROGRAM_CACHE_MS += time_ms() - program_cache_start_ms
     bool needs_records = !record_decls.is_empty()
+    bool needs_fifo = program_uses_fifo_queue(program)
     int string_constants_start_ms = time_ms()
     StringConstIR[] string_constants = collect_string_constants(program)
     LLVM_PHASE_STRING_CONSTANTS_MS += time_ms() - string_constants_start_ms
@@ -13202,7 +13205,7 @@ string[] llvm_codegen_ir_borrowed(ProgramIR program):
     for (RecordDeclIR record_decl in record_decls):
         lines.push(emit_record_type(record_decl))
     bool needs_owned_slot_moves = needs_string_array_helpers || needs_record_array || !record_set_types.is_empty()
-    if (needs_string_array_helpers || needs_string_array_array || needs_bool_array || needs_int_array || needs_int_array_array || needs_record_array || needs_runtime_string_copy || needs_records || needs_maps || needs_read_lines || needs_read_file || needs_path_write):
+    if (needs_fifo || needs_string_array_helpers || needs_string_array_array || needs_bool_array || needs_int_array || needs_int_array_array || needs_record_array || needs_runtime_string_copy || needs_records || needs_maps || needs_read_lines || needs_read_file || needs_path_write):
         lines.push('declare ptr @malloc(i64)')
         lines.push('declare ptr @realloc(ptr, i64)')
         lines.push('declare void @qsort(ptr, i64, i64, ptr)')
@@ -13215,7 +13218,7 @@ string[] llvm_codegen_ir_borrowed(ProgramIR program):
         lines.push('declare i32 @setjmp(ptr) returns_twice')
     if (needs_string_helpers || needs_thread_pool || needs_throw || needs_try_catch || needs_function_exception_frames || needs_read_lines || needs_read_file || needs_path_write || needs_int_array || needs_string_array_map_expression || needs_string_array_filter_expression):
         lines.push('declare void @longjmp(ptr, i32) noreturn')
-    if (needs_string_array_helpers || needs_string_array_array || needs_bool_array || needs_int_array || needs_int_array_array || needs_record_array || needs_backend_free || needs_records || needs_maps || needs_read_lines || needs_read_file):
+    if (needs_fifo || needs_string_array_helpers || needs_string_array_array || needs_bool_array || needs_int_array || needs_int_array_array || needs_record_array || needs_backend_free || needs_records || needs_maps || needs_read_lines || needs_read_file):
         lines.push('declare void @free(ptr)')
     if (!LLVM_PRINT_COLLECTIONS.is_empty() || needs_print_int || needs_print_string_array || needs_print_int_array || needs_print_num || needs_num || needs_int_array || needs_int_set || needs_string_array_helpers || needs_read_lines || needs_read_file || needs_file_output || needs_path_write):
         lines.push('declare i32 @printf(ptr, ...)')
@@ -13239,7 +13242,7 @@ string[] llvm_codegen_ir_borrowed(ProgramIR program):
         lines.push('declare i32 @snprintf(ptr, i64, ptr, ...)')
     if (needs_popcount):
         lines.push('declare i64 @llvm.ctpop.i64(i64)')
-    if (needs_records || needs_maps || needs_integer_shifts || needs_integer_division || needs_int_array || needs_bool_array || needs_string_array_helpers || needs_int_array_array || needs_string_array_array || needs_checked_array_index || needs_num || !record_set_types.is_empty()):
+    if (needs_fifo || needs_records || needs_maps || needs_integer_shifts || needs_integer_division || needs_int_array || needs_bool_array || needs_string_array_helpers || needs_int_array_array || needs_string_array_array || needs_checked_array_index || needs_num || !record_set_types.is_empty()):
         lines.push('declare void @abort() noreturn')
     if (needs_num):
         lines.push('declare double @llvm.sqrt.f64(double)')
@@ -13305,6 +13308,9 @@ string[] llvm_codegen_ir_borrowed(ProgramIR program):
     if (needs_maps):
         for (string helper in llvm_embedded_helper_text('map_capacity.ll').split_lines()):
             lines.push(helper)
+    if (needs_fifo):
+        for (string helper in llvm_embedded_helper_text('fifo_queue.ll').split_lines()):
+            lines.push(helper)
     if (needs_records || needs_maps || needs_int_set):
         for (string helper in llvm_embedded_helper_text('checked_alloc.ll').split_lines()):
             lines.push(helper)
@@ -13328,6 +13334,9 @@ string[] llvm_codegen_ir_borrowed(ProgramIR program):
             lines.push(helper)
     if (needs_bool_array):
         for (string helper in emit_bool_array_helpers()):
+            lines.push(helper)
+    if (needs_int_array || needs_record_array || !record_set_types.is_empty()):
+        for (string helper in llvm_embedded_helper_text('prio_q_heap.ll').split_lines()):
             lines.push(helper)
     if (needs_int_array):
         for (string helper in emit_int_array_helpers()):
@@ -13538,6 +13547,7 @@ void llvm_print_ir(ProgramIR program):
     bool needs_flat_map_edges_for_point = LLVM_SCAN_NEEDS_FLAT_MAP_EDGES_FOR_POINT != 0
     RecordDeclIR[] record_decls = effective_record_decls_for_scan(program, needs_map_to_parse_point, needs_map_to_edge_distance, needs_flat_map_edges_for_point)
     bool needs_records = !record_decls.is_empty()
+    bool needs_fifo = program_uses_fifo_queue(program)
     StringConstIR[] string_constants = collect_string_constants(program)
     bool needs_runtime_string_copy = LLVM_SCAN_NEEDS_RUNTIME_STRING_COPY != 0
     bool needs_backend_free = LLVM_SCAN_NEEDS_BACKEND_FREE != 0
@@ -13628,7 +13638,7 @@ void llvm_print_ir(ProgramIR program):
         print(emit_record_type(record_decl))
         emitted_any_header = true
     bool needs_owned_slot_moves = needs_string_array_helpers || needs_record_array || !record_set_types.is_empty()
-    if (needs_string_array_helpers || needs_string_array_array || needs_bool_array || needs_int_array || needs_int_array_array || needs_record_array || needs_runtime_string_copy || needs_records || needs_maps || needs_read_lines || needs_read_file || needs_path_write):
+    if (needs_fifo || needs_string_array_helpers || needs_string_array_array || needs_bool_array || needs_int_array || needs_int_array_array || needs_record_array || needs_runtime_string_copy || needs_records || needs_maps || needs_read_lines || needs_read_file || needs_path_write):
         print('declare ptr @malloc(i64)')
         print('declare ptr @realloc(ptr, i64)')
         print('declare void @qsort(ptr, i64, i64, ptr)')
@@ -13643,7 +13653,7 @@ void llvm_print_ir(ProgramIR program):
     if (needs_string_helpers || needs_thread_pool || needs_throw || needs_try_catch || needs_function_exception_frames || needs_read_lines || needs_read_file || needs_path_write || needs_int_array || needs_string_array_map_expression || needs_string_array_filter_expression):
         print('declare void @longjmp(ptr, i32) noreturn')
         emitted_any_header = true
-    if (needs_string_array_helpers || needs_string_array_array || needs_bool_array || needs_int_array || needs_int_array_array || needs_record_array || needs_backend_free || needs_records || needs_maps || needs_read_lines || needs_read_file):
+    if (needs_fifo || needs_string_array_helpers || needs_string_array_array || needs_bool_array || needs_int_array || needs_int_array_array || needs_record_array || needs_backend_free || needs_records || needs_maps || needs_read_lines || needs_read_file):
         print('declare void @free(ptr)')
         emitted_any_header = true
     if (needs_bool_array_array):
@@ -13678,7 +13688,7 @@ void llvm_print_ir(ProgramIR program):
     if (needs_popcount):
         print('declare i64 @llvm.ctpop.i64(i64)')
         emitted_any_header = true
-    if (needs_records || needs_maps || needs_integer_shifts || needs_integer_division || needs_int_array || needs_bool_array || needs_string_array_helpers || needs_int_array_array || needs_string_array_array || needs_checked_array_index || needs_num || !record_set_types.is_empty()):
+    if (needs_fifo || needs_records || needs_maps || needs_integer_shifts || needs_integer_division || needs_int_array || needs_bool_array || needs_string_array_helpers || needs_int_array_array || needs_string_array_array || needs_checked_array_index || needs_num || !record_set_types.is_empty()):
         print('declare void @abort() noreturn')
         emitted_any_header = true
     if (needs_num):
@@ -13763,6 +13773,9 @@ void llvm_print_ir(ProgramIR program):
     if (needs_maps):
         for (string line in llvm_embedded_helper_text('map_capacity.ll').split_lines()):
             print(line)
+    if (needs_fifo):
+        for (string line in llvm_embedded_helper_text('fifo_queue.ll').split_lines()):
+            print(line)
     if (needs_records || needs_maps || needs_int_set):
         for (string line in llvm_embedded_helper_text('checked_alloc.ll').split_lines()):
             print(line)
@@ -13790,6 +13803,9 @@ void llvm_print_ir(ProgramIR program):
     if (needs_bool_array):
         string[] bool_array_helper_lines = emit_bool_array_helpers()
         for (string line in bool_array_helper_lines):
+            print(line)
+    if (needs_int_array || needs_record_array || !record_set_types.is_empty()):
+        for (string line in llvm_embedded_helper_text('prio_q_heap.ll').split_lines()):
             print(line)
     if (needs_int_array):
         string[] int_array_helper_lines = emit_int_array_helpers()

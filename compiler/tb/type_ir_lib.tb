@@ -150,7 +150,7 @@ string record_name_from_type(string type_name):
         return ''
     if (type_name.ends_with('[]')):
         return ''
-    if (type_name.starts_with('set<') || type_name.starts_with('map<') || type_name.starts_with('prio_q<')):
+    if (type_name.starts_with('set<') || type_name.starts_with('map<') || type_name.starts_with('prio_q<') || type_name.starts_with('queue<')):
         return ''
     return type_name
 
@@ -216,6 +216,49 @@ string map_value_type(string type_name):
             return inner.substring(index + 1).trim()
         index += 1
     return 'unknown'
+
+string fifo_item_type(string type_name):
+    return type_name.substring(6, type_name.length() - 1)
+
+private void validate_fifo_type(string type_name, string[] record_names, bool standalone):
+    string normalized = normalize_llvm_type_name(type_name)
+    if (!normalized.contains('queue<')):
+        return
+    if (!standalone || !normalized.starts_with('queue<') || !normalized.ends_with('>')):
+        throw 'queue types are supported for locals, parameters, and function results'
+    string item_type = fifo_item_type(normalized)
+    if (item_type != 'int' && !record_type_exists(record_names, item_type)):
+        throw 'queue requires int or a declared record element type; got ' + item_type
+
+private void validate_fifo_types(ProgramIR program, string[] record_names):
+    for (GlobalDeclIR global_decl in program.globals):
+        BindingIR binding = ir_parse_binding_decl(strip_prefix(global_decl.header, 'global '))
+        validate_fifo_type(binding.type_name, record_names, false)
+    for (RecordDeclIR record_decl in program.records):
+        for (string field in record_decl.fields):
+            BindingIR binding = ir_parse_binding_decl(strip_prefix(field, 'field '))
+            validate_fifo_type(binding.type_name, record_names, false)
+    for (ParsedFunction fn in program.functions):
+        validate_fifo_type(fn.return_type, record_names, true)
+        for (BindingIR param in fn.params):
+            validate_fifo_type(param.type_name, record_names, true)
+        for (BindingIR local in fn.locals):
+            validate_fifo_type(local.type_name, record_names, true)
+
+private RefineInstructionsResult contextualize_fifo_literal(LinearInstruction[] instructions, string[] temp_types, string value_name, string expected, string location):
+    string item_type = fifo_item_type(expected)
+    LinearInstruction candidate = lookup_instruction(instructions, value_name)
+    if (candidate.kind == 'value' && candidate.detail == 'array'):
+        for (string arg in candidate.args):
+            string actual = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, arg))
+            if (actual != item_type):
+                throw diagnostic_at(location, 'queue requires item type ' + item_type + '; got ' + actual)
+        instructions = set_temp_type(instructions, value_name, expected)
+        temp_types = set_temp_type_slot(temp_types, value_name, expected)
+    string actual_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, value_name))
+    if (actual_type != expected):
+        throw diagnostic_at(location, 'queue binding requires ' + expected + '; got ' + actual_type)
+    return RefineInstructionsResult(instructions, temp_types)
 
 string prio_q_item_type(string type_name):
     if (type_name.starts_with('prio_q<') && type_name.ends_with('>')):
@@ -1568,13 +1611,13 @@ bool is_native_query_receiver_type(string method_name, string base_type):
     if (method_name == 'length'):
         if (normalized_type == 'string' || normalized_type == 'int[]' || normalized_type == 'bool[]' || normalized_type == 'string[]' || normalized_type == 'int[][]' || normalized_type == 'string[][]' || normalized_type == 'bool[][]'):
             return true
-        if (normalized_type.starts_with('map<') || is_native_set_query_type(normalized_type) || is_native_record_array_query_type(normalized_type) || is_native_prio_q_query_type(normalized_type)):
+        if (normalized_type.starts_with('map<') || is_native_set_query_type(normalized_type) || is_native_record_array_query_type(normalized_type) || is_native_prio_q_query_type(normalized_type) || normalized_type.starts_with('queue<')):
             return true
         return false
     if (method_name == 'is_empty'):
         if (normalized_type == 'string' || normalized_type == 'int[]' || normalized_type == 'bool[]' || normalized_type == 'string[]' || normalized_type == 'int[][]' || normalized_type == 'string[][]' || normalized_type == 'bool[][]'):
             return true
-        if (normalized_type.starts_with('map<') || is_native_set_query_type(normalized_type) || is_native_record_array_query_type(normalized_type) || is_native_prio_q_query_type(normalized_type)):
+        if (normalized_type.starts_with('map<') || is_native_set_query_type(normalized_type) || is_native_record_array_query_type(normalized_type) || is_native_prio_q_query_type(normalized_type) || normalized_type.starts_with('queue<')):
             return true
         return false
     if (method_name == 'index_of'):
@@ -1599,6 +1642,8 @@ private bool is_native_direct_query_receiver_type(string query_name, string rece
             return record_type_exists(record_names, record_name_from_type(array_item_type(normalized_type)))
         return is_native_query_receiver_type(query_name, normalized_type)
     if (query_name == 'is_empty'):
+        if (normalized_type.starts_with('queue<')):
+            return true
         if (normalized_type == 'string' || normalized_type == 'int[]' || normalized_type == 'bool[]' || normalized_type == 'string[]' || normalized_type == 'int[][]' || normalized_type == 'string[][]' || normalized_type.starts_with('map<')):
             return true
         if (is_native_set_query_type(normalized_type)):
@@ -1740,7 +1785,7 @@ bool is_managed_ir_type(string type_name):
         return true
     if (type_name.ends_with('[]')):
         return true
-    if (type_name.starts_with('set<') || type_name.starts_with('map<')):
+    if (type_name.starts_with('set<') || type_name.starts_with('map<') || type_name.starts_with('queue<')):
         return true
     if (record_name_from_type(type_name) != ''):
         return true
@@ -2254,10 +2299,10 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
         string query_method_name = op.args[0]
         if (query_method_name == 'length' || query_method_name == 'is_empty' || query_method_name == 'index_of' || query_method_name == 'hash'):
             string query_base_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
-            if (query_method_name == 'length' && is_native_prio_q_query_type(query_base_type)):
+            if ((query_method_name == 'length' && is_native_prio_q_query_type(query_base_type)) || query_base_type.starts_with('queue<')):
                 if (has_matching_ufcs_signature(op, query_method_name, functions, enum_types, temp_types)):
-                    FunctionSigIR length_sig = lookup_function_sig(functions, query_method_name)
-                    return refined_value_op(op, length_sig.return_type, refine_ownership_mode(op, length_sig.return_type))
+                    FunctionSigIR query_sig = lookup_function_sig(functions, query_method_name)
+                    return refined_value_op(op, query_sig.return_type, refine_ownership_mode(op, query_sig.return_type))
             validate_native_zero_argument_query_arity(op, query_method_name, query_base_type)
             string query_result_type = infer_method_call_type_cached(query_method_name, query_base_type, functions, TYPE_IR_FUNCTION_TYPE_CACHE_NAMES, TYPE_IR_FUNCTION_TYPE_CACHE_VALUES)
             return refined_value_op(op, query_result_type, refine_ownership_mode(op, query_result_type))
@@ -2774,6 +2819,19 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                 throw 'bool[] clear requires no arguments'
             return refined_value_op(op, 'void', 'plain')
         string normalized_base_type = normalize_llvm_type_name(base_type)
+        if (normalized_base_type.starts_with('queue<') && !has_matching_ufcs_signature(op, method_name, functions, enum_types, temp_types)):
+            string item_type = fifo_item_type(normalized_base_type)
+            if (method_name == 'push'):
+                if (op.args.length() != 3):
+                    throw 'queue push requires exactly one item'
+                string actual = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
+                if (actual != item_type):
+                    throw diagnostic_at(value_diagnostic_location(current, prior, op.args[2]), 'queue push requires ' + item_type + '; got ' + actual)
+                return refined_value_op(op, 'int', 'plain')
+            if (method_name == 'pop_left'):
+                if (op.args.length() != 2):
+                    throw 'queue pop_left takes no arguments'
+                return refined_value_op(op, item_type, item_type == 'int' ? 'plain' : 'owned')
         if (method_name == '__tb_grid_key_at' && map_key_type(normalized_base_type) == 'int[][]'):
             if (op.args.length() != 3 || normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2])) != 'int'):
                 throw 'grid map key index must be an int'
@@ -3623,6 +3681,10 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                     block_refined = set_temp_type(block_refined, current.args[0], binding.type_name)
                     temp_types = set_temp_type_slot(temp_types, current.args[0], binding.type_name)
                 string declared_map_type = normalize_llvm_type_name(binding.type_name)
+                if (declared_map_type.starts_with('queue<')):
+                    RefineInstructionsResult queue_literal = contextualize_fifo_literal(block_refined, temp_types, current.args[0], declared_map_type, binding_location)
+                    block_refined = queue_literal.instructions
+                    temp_types = queue_literal.temp_types
                 if (value_type == 'unknown' && declared_map_type.starts_with('map<')):
                     LinearInstruction candidate = lookup_instruction_pair(block_refined, prior_instructions, current.args[0])
                     if (candidate.kind == 'value'):
@@ -3759,6 +3821,10 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                                 block_refined = set_temp_type(block_refined, current.args[0], binding_type)
                                 temp_types = set_temp_type_slot(temp_types, current.args[0], binding_type)
                 string normalized_binding_type = normalize_llvm_type_name(binding_type)
+                if (normalized_binding_type.starts_with('queue<')):
+                    RefineInstructionsResult queue_literal = contextualize_fifo_literal(block_refined, temp_types, current.args[0], normalized_binding_type, binding_location)
+                    block_refined = queue_literal.instructions
+                    temp_types = queue_literal.temp_types
                 if (normalized_binding_type.starts_with('map<')):
                     RefineInstructionsResult contextual_map = contextualize_map_literal_rows(block_refined, temp_types, current.args[0], normalized_binding_type, record_names)
                     block_refined = contextual_map.instructions
@@ -3878,6 +3944,10 @@ ParsedFunction refine_function(ParsedFunction function_ir, BindingIR[] globals, 
             string condition_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, refined_block.terminator.args[0]))
             if (condition_type != 'bool' && condition_type != 'unknown'):
                 throw diagnostic_argument(refined_block.terminator.args, 3, 'branch condition requires bool; got ' + condition_type)
+        if ((refined_block.terminator.kind == 'return' || refined_block.terminator.kind == 'return_owned') && refined_block.terminator.args.length() == 1 && normalized_return_type.starts_with('queue<')):
+            RefineInstructionsResult queue_literal = contextualize_fifo_literal(refined_block.instructions, temp_types, refined_block.terminator.args[0], normalized_return_type, '')
+            refined_block = BlockIR(refined_block.label, queue_literal.instructions, refined_block.terminator)
+            temp_types = queue_literal.temp_types
         if ((refined_block.terminator.kind == 'return' || refined_block.terminator.kind == 'return_owned') && refined_block.terminator.args.length() == 1 && normalized_return_type == 'bool[][]'):
             RefineInstructionsResult contextual_grid = contextualize_bool_grid_literal(refined_block.instructions, temp_types, refined_block.terminator.args[0])
             refined_block = BlockIR(refined_block.label, contextual_grid.instructions, refined_block.terminator)
@@ -4270,6 +4340,7 @@ GlobalDeclIR[] bind_global_private_functions(GlobalDeclIR[] globals, ParsedFunct
 ProgramIR refine_program_ir_with_regex(ProgramIR program, bool regex_imported):
     BindingIR[] unnormalized_globals = collect_global_bindings(program.globals)
     string[] record_names = collect_declared_record_names(program.records)
+    validate_fifo_types(program, record_names)
     ParsedFunction[] bound_functions = bind_program_private_functions(program.functions, unnormalized_globals, record_names)
     GlobalDeclIR[] bound_globals = bind_global_private_functions(program.globals, bound_functions, record_names)
     program = ProgramIR(program.imports, bound_globals, program.records, program.enums, bound_functions)
