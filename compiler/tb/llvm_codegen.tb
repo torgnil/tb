@@ -7839,6 +7839,18 @@ string emit_last_value(string result_name, string receiver_type, string receiver
         throw 'unsupported llvm last receiver type: ' + receiver_type
     return '  ' + temp_ref(result_name) + ' = call ' + llvm_type(array_item_type(receiver_type)) + ' ' + helper_name + '(ptr ' + temp_ref(receiver_name) + ')'
 
+private string emit_record_set_membership(ParsedFunction function_ir, LinearInstruction op, string record_name, bool negate):
+    string item = op.args[1]
+    string set_name = op.args[2]
+    string result = temp_ref(op.lhs)
+    string match = negate ? result + '.in' : result
+    string line = '  ' + match + ' = call i1 @tb_bootstrap_record_set_contains_' + record_name + '(ptr ' + temp_ref(set_name) + ', ptr ' + temp_ref(item) + ')'
+    if (negate):
+        line += '\n  ' + result + ' = xor i1 ' + match + ', true'
+    if (temp_needs_backend_free(function_ir, item) && !temp_is_moved(function_ir, item) && temp_is_query_only_use_in_producing_block(function_ir, item, op.lhs)):
+        line += '\n' + emit_record_release_ptr(record_name, temp_ref(item))
+    return emit_owned_container_query_release(function_ir, set_name, op.lhs, line)
+
 bool array_scalar_query_releases_receiver(ParsedFunction function_ir, string receiver_name, string query_temp_name):
     string receiver_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, receiver_name))
     bool is_native_array = receiver_type == 'int[]' || receiver_type == 'bool[]' || receiver_type == 'string[]' || receiver_type == 'int[][]' || receiver_type == 'bool[][]' || receiver_type == 'string[][]'
@@ -8289,6 +8301,10 @@ string emit_method_call_value_instruction_core(ProgramIR program, ParsedFunction
                 owned_flag = 'true'
         lines.push('  call void @tb_bootstrap_string_array_insert(ptr ' + temp_ref(op.args[1]) + ', i64 ' + temp_ref(op.args[2]) + ', ptr ' + stored_value + ', i1 ' + owned_flag + ')')
         return emit_array_scalar_query_with_release(function_ir, op.args[1], op.lhs, join_llvm_strings(lines, '\n'))
+    if (method_name == 'reverse' && is_supported_call_array_type(method_base_type) && lookup_call_meta_index(method_name) < 0):
+        string family = method_base_type.replace('[]', '_array')
+        string return_type = method_base_type == 'int[]' ? 'ptr' : 'void'
+        return emit_array_scalar_query_with_release(function_ir, op.args[1], op.lhs, '  call ' + return_type + ' @tb_bootstrap_' + family + '_reverse(ptr ' + temp_ref(op.args[1]) + ')')
     if (method_name == 'reverse' && method_base_type.ends_with('[]') && record_name_from_type(array_item_type(method_base_type)) != '' && lookup_call_meta_index(method_name) < 0):
         string record_name = record_name_from_type(array_item_type(method_base_type))
         return emit_array_scalar_query_with_release(function_ir, op.args[1], op.lhs, '  call void @tb_bootstrap_record_array_reverse_' + record_name + '(ptr ' + temp_ref(op.args[1]) + ')')
@@ -9181,6 +9197,10 @@ string emit_value_instruction(ProgramIR program, ParsedFunction function_ir, Lin
             return track_scalar_binary('  ' + lhs + ' = and i1 ' + temp_ref(op.args[1]) + ', ' + temp_ref(op.args[2]))
         if (op_name == '||' || op_name == 'or'):
             return track_scalar_binary('  ' + lhs + ' = or i1 ' + temp_ref(op.args[1]) + ', ' + temp_ref(op.args[2]))
+        if ((op_name == 'in' || op_name == 'not in') && right_type_normalized.starts_with('set<')):
+            string record_name = record_name_from_type(set_item_type(right_type_normalized))
+            if (record_name != '' && left_type_normalized == record_name):
+                return emit_record_set_membership(function_ir, op, record_name, op_name == 'not in')
         if (op_name == 'in'):
             if (llvm_collection_storage_type(right_type_normalized).starts_with('map<')):
                 return emit_map_contains_value(function_ir, op.lhs, llvm_collection_storage_type(right_type_normalized), op.args[2], op.args[1], op.lhs)
@@ -12023,11 +12043,37 @@ string[] emit_string_helpers(bool include_num_to_string, bool include_to_int):
 string[] emit_main_args_helpers():
     return llvm_embedded_helper_text('main_args.ll').split_lines()
 
+private string[] emit_array_helpers_with_reverse(string family, int data_index, string slot_type):
+    string[] lines = llvm_embedded_helper_text('array_reverse.ll').split_lines()
+    string[] owned_setup = []
+    string[] owned_swap = []
+    if (slot_type == 'ptr'):
+        owned_setup = [
+            '  %owned.ptr = getelementptr inbounds %tb_bootstrap___ARRAY__, ptr %array, i32 0, i32 ' + (data_index + 1),
+            '  %owned = load ptr, ptr %owned.ptr'
+        ]
+        owned_swap = [
+            '  %af = getelementptr inbounds i8, ptr %owned, i32 %left',
+            '  %bf = getelementptr inbounds i8, ptr %owned, i32 %right',
+            '  %ao = load i8, ptr %af',
+            '  %bo = load i8, ptr %bf',
+            '  store i8 %ao, ptr %bf',
+            '  store i8 %bo, ptr %af'
+        ]
+    lines = replace_llvm_template_block_lines(lines, '__OWNED_SETUP__', owned_setup)
+    lines = replace_llvm_template_block_lines(lines, '__OWNED_SWAP__', owned_swap)
+    lines = replace_llvm_template_lines(lines, '__ARRAY__', family)
+    lines = replace_llvm_template_lines(lines, '__DATA_INDEX__', data_index.to_string())
+    string[] helpers = llvm_embedded_helper_text(family + '.ll').split_lines()
+    for (string line in replace_llvm_template_lines(lines, '__SLOT__', slot_type)):
+        helpers.push(line)
+    return helpers
+
 string[] emit_string_array_helpers():
-    return llvm_embedded_helper_text('string_array.ll').split_lines()
+    return emit_array_helpers_with_reverse('string_array', 2, 'ptr')
 
 string[] emit_string_array_array_helpers():
-    return llvm_embedded_helper_text('string_array_array.ll').split_lines()
+    return emit_array_helpers_with_reverse('string_array_array', 1, 'ptr')
 
 string[] emit_int_array_helpers():
     string[] lines = llvm_embedded_helper_text('int_array_base.ll').split_lines()
@@ -12156,17 +12202,17 @@ string[] emit_record_set_helpers(ProgramIR program, string record_name):
     return lines
 
 string[] emit_bool_array_helpers():
-    return llvm_embedded_helper_text('bool_array.ll').split_lines()
+    return emit_array_helpers_with_reverse('bool_array', 1, 'i8')
 
 string[] emit_bool_array_map_int_expr_helpers():
     return llvm_embedded_helper_text('bool_array_map_int_expr.ll').split_lines()
 
 string[] emit_bool_array_array_helpers():
-    return llvm_embedded_helper_text('bool_array_array.ll').split_lines()
+    return emit_array_helpers_with_reverse('bool_array_array', 1, 'ptr')
 
 
 string[] emit_int_array_array_helpers():
-    return llvm_embedded_helper_text('int_array_array.ll').split_lines()
+    return emit_array_helpers_with_reverse('int_array_array', 1, 'ptr')
 
 
 string[] replace_llvm_template_lines(string[] template_lines, string from_text, string to_text):

@@ -405,6 +405,9 @@ the entry file's directory are displayed relative to that directory.
 - Native `set<int>` supports up to 2147483647 distinct values. Adding another distinct value at that limit aborts. Adding an existing value preserves the length. Construction and growth also abort if a required allocation fails.
 - `set<int>.remove(item)`, `set<string>.remove(item)`, and `set<Record>.remove(item)` remove one matching value and return `true` when it was present, or `false` when it was absent. String sets compare string contents. Record values use the same structural field equality as `contains`; set record fields may be `int`, `bool`, or `string`. The remaining values keep their insertion order. For example, `pending.remove(node_id)` reports whether the node was still pending. A matching user-defined `remove` method takes precedence. Const sets cannot be mutated.
 - Native `set<string>` values support `add(item) -> int`, `contains(item) -> bool`, `remove(item) -> bool`, `length() -> int`, `is_empty() -> bool`, `union(other)`, `intersection(other)`, and `difference(other)`. Membership, duplicate detection, removal, and set algebra compare string contents. Results keep insertion order and own independent string storage; `add` returns the set length, and adding a duplicate leaves its order unchanged. Borrowed strings are copied into the set, while owned strings transfer to it. Direct `contains(values, item)` and UFCS `values.contains(item)` both use the native set operation when no matching declared function takes precedence.
+- Use `item in seen` and `item not in seen` with a `set<Record>` when the
+  item has the set's declared record type. Membership compares the fields
+  structurally, using the same equality as native record-set `contains`.
 - Native `set<int[]>` supports literals, `add(item)`, `contains(item)`,
   `in`, `not in`, `length()`, and `is_empty()`. Array elements are compared
   by contents and order. The set copies arrays on insertion, so changing the
@@ -1013,7 +1016,10 @@ Array helpers
   - A direct `is_empty(values)` call uses the native built-in for `int[]` and `string[]`, as before. For `bool[]`, `int[][]`, and `string[][]`, a same-named user function or lowercase record constructor keeps normal direct-call precedence.
   - For arrays of declared record types, both `is_empty(records)` and `records.is_empty()` return `bool` and borrow their receiver. A recognized owned record-array expression used only by the query is released after the boolean result is computed; named bindings (including const bindings), borrowed, global, record-field, moved, or reused receivers remain with their owners.
 
-- `records.reverse()` reverses a record array in place and returns `void`. Empty and single-element arrays keep their order.
+- `values.reverse()` reverses an array in place and returns `void`. It supports
+  `int[]`, `bool[]`, `string[]`, their two-dimensional forms, and declared
+  record arrays. For two-dimensional arrays, it reverses the order of the rows.
+  Empty and single-element arrays keep their order.
 - `print(records)` displays records with their field names in declaration order. Supported field types are `string`, `int`, and `bool`. For example, an array containing `Entry('x', 2)` prints `[Entry(key='x', value=2)]`.
 - sort(arr: T[], compare: (T, T) -> int) -> void
   - Sort the array in place using the provided comparator.

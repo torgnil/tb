@@ -2869,9 +2869,9 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             return refined_value_op(op, peek_result_type, 'owned')
         if (method_name == 'slice' && (normalized_base_type == 'bool[]' || normalized_base_type == 'int[]' || normalized_base_type == 'string[]') && lookup_function_return_type(functions, method_name) == 'unknown'):
             throw 'array slice methods are not supported; use values[start:end]'
-        if (method_name == 'reverse' && normalized_base_type.ends_with('[]') && record_type_exists(record_names, array_item_type(normalized_base_type)) && lookup_function_return_type(functions, method_name) == 'unknown'):
+        if (method_name == 'reverse' && (is_supported_call_array_type(normalized_base_type) || (normalized_base_type.ends_with('[]') && record_type_exists(record_names, array_item_type(normalized_base_type)))) && lookup_function_return_type(functions, method_name) == 'unknown'):
             if (op.args.length() != 2):
-                throw 'record array reverse takes no arguments'
+                throw 'array reverse takes no arguments'
             return refined_value_op(op, 'void', 'plain')
         if (method_name == 'to_int' && normalized_base_type != 'string' && normalized_base_type != 'unknown' && lookup_function_return_type(functions, method_name) == 'unknown' && !record_type_exists(record_names, method_name)):
             throw diagnostic_at(value_diagnostic_location(current, prior, op.args[1]), 'to_int requires a string receiver, got: ' + normalized_base_type)
@@ -3402,6 +3402,20 @@ void validate_future_binding_type(string binding_name, string expected_type, str
             if (normalized_actual_type != normalized_expected_type):
                 throw diagnostic_at(location, 'future binding ' + ir_source_binding_name(binding_name) + ' requires ' + normalized_expected_type + '; got ' + normalized_actual_type)
 
+private void validate_record_container_binding_type(string type_name, string[] record_names, string location):
+    string normalized = normalize_llvm_type_name(type_name)
+    if (normalized.starts_with('map<') && normalized.ends_with('>')):
+        string key_type = normalize_llvm_type_name(map_key_type(normalized))
+        if (record_type_exists(record_names, key_type)):
+            throw diagnostic_at(location, 'map key type ' + key_type + ' is a record; record map keys are unsupported')
+        validate_record_container_binding_type(map_value_type(normalized), record_names, location)
+    if (normalized.ends_with('[][]')):
+        string item_type = array_item_type(normalized)
+        while (item_type.ends_with('[]')):
+            item_type = array_item_type(item_type)
+        if (record_type_exists(record_names, item_type)):
+            throw diagnostic_at(location, 'nested record array type ' + normalized + ' is unsupported; record arrays support one dimension')
+
 void validate_map_or_array_set_binding_type(string binding_name, string expected_type, string actual_type, string location):
     string normalized_expected_type = normalize_llvm_type_name(expected_type)
     string normalized_actual_type = normalize_llvm_type_name(actual_type)
@@ -3508,6 +3522,11 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                 if (operator == '==' || operator == '!=' || operator == '<' || operator == '>' || operator == '<=' || operator == '>='):
                     string left_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
                     string right_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
+                    if (record_type_exists(record_names, left_type) || record_type_exists(record_names, right_type)):
+                        string location = value_diagnostic_location(block_refined, prior_instructions, op.args[1])
+                        if (location == ''):
+                            location = value_diagnostic_location(block_refined, prior_instructions, op.args[2])
+                        throw diagnostic_at(location, 'record comparison ' + operator + ' is unsupported for ' + left_type + ' and ' + right_type + '; compare fields instead')
                     if (left_type.ends_with('[]') || right_type.ends_with('[]')):
                         bool equality = operator == '==' || operator == '!='
                         if (equality && left_type != 'unknown' && right_type != 'unknown'):
@@ -3533,10 +3552,16 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                     RefineInstructionsResult contextual_key = contextualize_array_map_key(block_refined, temp_types, op.args[2], op.args[1])
                     block_refined = contextual_key.instructions
                     temp_types = contextual_key.temp_types
-                    if (normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2])) == 'set<int[]>'):
-                        string item_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
-                        if (item_type != 'int[]' && item_type != 'unknown'):
-                            throw diagnostic_at(value_diagnostic_location(block_refined, prior_instructions, op.args[1]), 'set membership requires item type int[]; got ' + item_type)
+                    string set_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
+                    if (set_type.starts_with('set<')):
+                        string expected = set_item_type(set_type)
+                        if (expected == 'int[]' || record_type_exists(record_names, expected)):
+                            string actual = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
+                            if (actual != expected && actual != 'unknown'):
+                                string location = value_diagnostic_location(block_refined, prior_instructions, op.args[1])
+                                if (location == ''):
+                                    location = value_diagnostic_location(block_refined, prior_instructions, op.args[2])
+                                throw diagnostic_at(location, 'set membership requires item type ' + expected + '; got ' + actual)
         if (op.kind == 'value' && op.detail == 'call'):
             if (op.args.length() == 3):
                 if (op.args[0] == 'contains'):
@@ -3676,6 +3701,7 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
             if (!current.args.is_empty()):
                 string binding_location = current.args.length() > 1 ? current.args[1].substring(0) : ''
                 string value_type = lookup_temp_type_slot(temp_types, current.args[0])
+                validate_record_container_binding_type(binding.type_name, record_names, binding_location)
                 validate_future_binding_type(binding.name, binding.type_name, value_type, binding_location)
                 if (value_type == 'unknown' && binding.type_name.starts_with('set<')):
                     block_refined = set_temp_type(block_refined, current.args[0], binding.type_name)
@@ -3885,6 +3911,7 @@ GlobalDeclIR refine_global(GlobalDeclIR global_decl, BindingIR[] globals, Functi
     if (normalize_llvm_type_name(binding.type_name) == 'bool[][]'):
         RefineInstructionsResult contextual_grid = contextualize_bool_grid_literal(refined, refined_result.temp_types, global_decl.value_name)
         refined = contextual_grid.instructions
+    validate_record_container_binding_type(binding.type_name, record_names, global_decl.diagnostic_location)
     validate_future_binding_type(binding.name, binding.type_name, value_type, global_decl.diagnostic_location)
     if (value_type == 'unknown' && binding.type_name.starts_with('set<')):
         refined = set_temp_type(refined, global_decl.value_name, binding.type_name)
@@ -4398,6 +4425,7 @@ ProgramIR refine_program_ir_with_regex(ProgramIR program, bool regex_imported):
             binding = BindingIR(normalized_global_type, binding.name)
         GlobalDeclIR refined_global = GlobalDeclIR(global_header.substring(0), refined_global_result.instructions, global_decl.value_name.substring(0), global_decl.module_id.substring(0), global_decl.diagnostic_location)
         string value_type = lookup_temp_type(refined_global.instructions, global_decl.value_name)
+        validate_record_container_binding_type(binding.type_name, record_names, global_decl.diagnostic_location)
         validate_future_binding_type(binding.name, binding.type_name, value_type, global_decl.diagnostic_location)
         if (value_type == 'unknown' && binding.type_name.starts_with('set<')):
             refined_global = GlobalDeclIR(refined_global.header, set_temp_type(refined_global.instructions, global_decl.value_name, binding.type_name), refined_global.value_name, refined_global.module_id, refined_global.diagnostic_location)
