@@ -2317,6 +2317,53 @@ private SubmitScopedRewrite rewrite_array_extend(Node node, string[] used_names,
         return SubmitScopedRewrite(Node('ExprStmt', '', [call]), generated, used_names, next_index + 1, bindings)
     return SubmitScopedRewrite(call, generated, used_names, next_index + 1, bindings)
 
+private SubmitScopedRewrite rewrite_int_array_predicate(Node node, Node[] generated, string[] names, int index, Node[] functions, BindingIR[] bindings):
+    Node callback = node.children[1]
+    if (callback.kind != 'Lambda' || callback.children.length() != 1 || callback.children[0].kind == 'Block'):
+        throw node.value + ' requires a single-expression predicate with one parameter'
+    string receiver_type = callback_expression_type(node.children[0], bindings, functions)
+    if (receiver_type != 'int[]'):
+        throw node.value + ' requires int[] receiver; got ' + receiver_type
+    BindingIR parameter = ir_parse_binding_decl(callback.value)
+    if (parameter.type_name != 'int' && parameter.type_name != 'const int'):
+        throw node.value + ' predicate requires int parameter; got ' + parameter.type_name
+    ArrayScalarCaptureResult captures = int_array_scalar_captures(callback, bindings)
+    if (!captures.complete):
+        throw node.value + ' predicate requires visible scalar captures'
+    string receiver_name = submit_capture_name(names, '__tb_predicate_source_', index)
+    names = add_unique_name(names, receiver_name)
+    string helper_name = submit_capture_name(names, '__tb_int_array_predicate_', index)
+    names = add_unique_name(names, helper_name)
+    Node[] body = [Node('Param', 'const int[] ' + receiver_name, [])]
+    Node[] arguments = [node.children[0]]
+    string[] allowed_names = [parameter.name]
+    for (BindingIR capture in captures.captures):
+        string capture_type = capture.type_name
+        if (capture_type.starts_with('const ')):
+            capture_type = capture_type.substring(6)
+        if (!(capture_type == 'int' || capture_type == 'bool' || capture_type == 'string')):
+            throw node.value + ' predicate requires scalar captures; got ' + capture_type
+        body.push(Node('Param', 'const ' + capture_type + ' ' + capture.name, []))
+        arguments.push(Node('Identifier', capture.name, []))
+        allowed_names.push(capture.name)
+    Node condition = callback.children[0]
+    if (!int_array_scalar_expression(condition, allowed_names, functions)):
+        throw node.value + ' predicate requires a scalar expression'
+    SubmitLambdaScope scope = int_array_scalar_capture_scope(callback, captures.captures)
+    string predicate_type = submit_lambda_expression_type_context(condition, scope, functions, true, 'filter')
+    if (predicate_type != 'bool'):
+        throw node.value + ' predicate must return bool; got ' + predicate_type
+    bool require_all = node.value == 'all'
+    if (require_all):
+        condition = Node('Unary', '!', [condition])
+    Node decisive = Node('Bool', require_all ? 'false' : 'true', [])
+    Node fallback = Node('Bool', require_all ? 'true' : 'false', [])
+    Node guard = Node('If', '', [condition, Node('Return', '', [decisive])])
+    body.push(Node('ForEach', callback.value, [Node('Identifier', receiver_name, []), guard]))
+    body.push(Node('Return', '', [fallback]))
+    generated.push(Node('Function', 'bool ' + helper_name, body))
+    return SubmitScopedRewrite(Node('Call', helper_name, arguments), generated, names, index + 1, bindings)
+
 SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, int next_index, Node[] functions, BindingIR[] bindings, bool include_submit, bool top_level_global_initializer):
     if (node.kind == 'MethodCall' && node.children.length() == 2):
         Node callback = node.children[1]
@@ -2396,6 +2443,10 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
         current_index = rewritten_child.next_index
 
     Node rewritten = Node(node.kind, node.value, rewritten_children)
+    if (node.kind == 'MethodCall' && (node.value == 'all' || node.value == 'any') && rewritten_children.length() == 2):
+        string callback_kind = rewritten_children[1].kind
+        if (callback_kind == 'Lambda' || callback_kind == 'Lambda0' || callback_kind == 'Lambda2'):
+            return rewrite_int_array_predicate(rewritten, generated, current_names, current_index, functions, bindings)
     if (!top_level_global_initializer && node.kind == 'MethodCall' && node.value == 'map' && node.children.length() == 2):
         Node lambda_node = node.children[1]
         ArrayScalarCaptureResult capture_result = string_array_callback_captures(lambda_node, bindings)
@@ -6601,6 +6652,7 @@ ProgramIR lower_specialized_tokens_ir(Token[] tokens):
     bool has_binary_callback_identifier = false
     bool has_submit_identifier = false
     bool has_map_method = false
+    bool has_array_predicate = false
     bool has_filter_identifier = false
     bool has_flat_map_identifier = false
     bool has_arrow_symbol = false
@@ -6616,8 +6668,11 @@ ProgramIR lower_specialized_tokens_ir(Token[] tokens):
             has_submit_identifier = true
         if (token_is(token, 'SYMBOL', '->')):
             has_arrow_symbol = true
-        if (follows_dot && token_is(token, 'IDENTIFIER', 'map')):
-            has_map_method = true
+        if (follows_dot && token.kind == 'IDENTIFIER'):
+            if (token.value == 'map'):
+                has_map_method = true
+            else if (token.value == 'all' || token.value == 'any'):
+                has_array_predicate = true
         follows_dot = token_is(token, 'SYMBOL', '.')
         if (token_is(token, 'IDENTIFIER', 'filter')):
             has_filter_identifier = true
@@ -6629,7 +6684,7 @@ ProgramIR lower_specialized_tokens_ir(Token[] tokens):
             has_const = true
     if (!has_arrow_symbol && (has_map_method || has_filter_identifier) && tokens_may_have_bare_array_callback(tokens)):
         has_named_array_callback = program_has_visible_named_array_callback(parse_specialized_program(tokens))
-    bool needs_program = has_extension || has_named_array_callback || ((has_binary_callback_identifier || has_submit_identifier || has_map_method || has_filter_identifier || has_flat_map_identifier) && has_arrow_symbol)
+    bool needs_program = has_extension || has_named_array_callback || ((has_binary_callback_identifier || has_submit_identifier || has_map_method || has_filter_identifier || has_flat_map_identifier || has_array_predicate) && has_arrow_symbol)
     bool has_range_foreach = tokens_have_direct_range_foreach(tokens)
     bool has_private_global = false
     bool has_private_record = false
