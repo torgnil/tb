@@ -362,7 +362,9 @@ captures resolve to the nearest binding visible when submission occurs.
 The compiler reports the source file, line, and column for undeclared names,
 type mismatches in declarations and assignments, indexed writes to strings,
 and non-boolean loop and branch conditions. It also locates common index type
-errors and invalid receivers for `to_int()` and `to_num()`. Lexer and parser
+errors, invalid receivers for `to_int()` and `to_num()`, and incorrect
+argument types in `substring` calls and string `char_at`, `replace`,
+`contains`, and `index_of` methods. Lexer and parser
 errors on source tokens use the original file and position, including in
 imported modules. When source text is available, the diagnostic shows the line
 and a caret. File paths within the entry file's directory are displayed

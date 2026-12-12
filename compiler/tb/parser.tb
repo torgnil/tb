@@ -27,7 +27,7 @@ string token_diagnostic_location(Token token):
     return token.line.to_string() + ':' + token.column.to_string()
 
 string node_diagnostic_location(Node node):
-    if (node.kind == 'Identifier' && !node.children.is_empty()):
+    if (!node.children.is_empty() && node.children[0].kind == 'SourceLocation'):
         return node.children[0].value
     if ((node.kind == 'Field' || node.kind == 'Index') && !node.children.is_empty()):
         return node_diagnostic_location(node.children[0])
@@ -286,14 +286,18 @@ ParseNodesResult parse_receiver_callback_args(Token[] tokens, int index, Node ca
                 pos += 2
             if (grouped):
                 if (!token_is(tokens[pos], 'SYMBOL', ')')):
-                    return parse_argument_nodes(tokens, index)
+                    return parse_argument_nodes(tokens, index, false)
                 pos += 1
             if (token_is(tokens[pos], 'SYMBOL', '->')):
                 ParseResult body = parse_lambda_body(tokens, pos + 1)
                 return ParseNodesResult([Node(kind, binding, [body.node])], body.next_index)
-    return parse_argument_nodes(tokens, index)
+    string name = callee.value
+    bool locate_literals = name == 'substring'
+    if (callee.kind == 'Field'):
+        locate_literals = locate_literals || name == 'char_at' || name == 'replace' || name == 'contains' || name == 'index_of'
+    return parse_argument_nodes(tokens, index, locate_literals)
 
-ParseNodesResult parse_argument_nodes(Token[] tokens, int index):
+ParseNodesResult parse_argument_nodes(Token[] tokens, int index, bool locate_literals):
     Node[] args = []
     int current = index
     # A two-parameter inline callback may use the call's own parentheses.
@@ -306,7 +310,12 @@ ParseNodesResult parse_argument_nodes(Token[] tokens, int index):
     if (!token_is(token_at(tokens, current), 'SYMBOL', ')')):
         while (true):
             ParseResult argument = parse_expression(tokens, current)
-            args.push(argument.node)
+            Node value = argument.node
+            if (locate_literals && (value.kind == 'Int' || value.kind == 'Num' || value.kind == 'String' || value.kind == 'Bool')):
+                string location = token_diagnostic_location(token_at(tokens, current))
+                if (location != ''):
+                    value = Node(value.kind, value.value, [Node('SourceLocation', location, [])])
+            args.push(value)
             current = argument.next_index
             if (token_is(token_at(tokens, current), 'SYMBOL', ',')):
                 current += 1
