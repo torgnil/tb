@@ -660,6 +660,9 @@ Submitted scalar lambda blocks also support `try` / `catch` with brace-delimited
 11. Built-in calling and printing
 
 - `print(...)` is a built-in function, not a keyword.
+- `print(graph)` displays a `map<int, int[]>` in insertion order, for example
+  `{2: [3, 5], -1: []}`. Replacing a value keeps its key in place. Empty maps
+  display as `{}`.
 - Native string concatenation and in-place append terminate the program if the
   required allocation size is out of range or storage cannot be allocated.
 - Integer printing uses `printf` with `%lld\n` via an emitted LLVM format string.

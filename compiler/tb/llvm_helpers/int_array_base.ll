@@ -584,6 +584,12 @@ done:
 }
 define private i32 @tb_bootstrap_print_int_array(ptr %array) {
 entry:
+  %printed = call i32 @tb_bootstrap_print_int_array_with_close(ptr %array, ptr @.fmt.array.close)
+  ret i32 %printed
+}
+
+define private i32 @tb_bootstrap_print_int_array_with_close(ptr %array, ptr %closing) {
+entry:
   %open = call i32 (ptr, ...) @printf(ptr @.fmt.array.open)
   %len = call i32 @tb_bootstrap_int_array_length(ptr %array)
   br label %loop.cond
@@ -605,7 +611,7 @@ loop.step:
   %next.index = add i32 %index, 1
   br label %loop.cond
 done:
-  %close = call i32 (ptr, ...) @printf(ptr @.fmt.array.close)
+  %close = call i32 (ptr, ...) @printf(ptr %closing)
   ret i32 %close
 }
 
