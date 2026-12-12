@@ -430,6 +430,13 @@ private string submit_lambda_expression_type_context(Node node, SubmitLambdaScop
                 if (set_item_type != 'string'):
                     throw 'thread_pool.submit lambda set contains requires string; got ' + set_item_type
                 return 'bool'
+        if (node.value == 'contains' && node.children.length() == 2 && (callback_name == 'all' || callback_name == 'any')):
+            string contains_receiver = submit_lambda_expression_type_context(node.children[0], scope, functions, array_callback_context, callback_name)
+            if (contains_receiver == 'string'):
+                string needle_type = submit_lambda_expression_type_context(node.children[1], scope, functions, array_callback_context, callback_name)
+                if (needle_type != 'string'):
+                    throw callback_name + ' predicate contains requires string; got ' + needle_type
+                return 'bool'
         if (node.value == 'contains' && array_callback_context):
             if (node.children.length() != 2):
                 throw 'int[] ' + callback_name + ' callback set contains takes one argument'
@@ -2317,24 +2324,25 @@ private SubmitScopedRewrite rewrite_array_extend(Node node, string[] used_names,
         return SubmitScopedRewrite(Node('ExprStmt', '', [call]), generated, used_names, next_index + 1, bindings)
     return SubmitScopedRewrite(call, generated, used_names, next_index + 1, bindings)
 
-private SubmitScopedRewrite rewrite_int_array_predicate(Node node, Node[] generated, string[] names, int index, Node[] functions, BindingIR[] bindings):
+private SubmitScopedRewrite rewrite_array_predicate(Node node, Node[] generated, string[] names, int index, Node[] functions, BindingIR[] bindings):
     Node callback = node.children[1]
     if (callback.kind != 'Lambda' || callback.children.length() != 1 || callback.children[0].kind == 'Block'):
         throw node.value + ' requires a single-expression predicate with one parameter'
     string receiver_type = callback_expression_type(node.children[0], bindings, functions)
-    if (receiver_type != 'int[]'):
-        throw node.value + ' requires int[] receiver; got ' + receiver_type
+    if (receiver_type != 'int[]' && receiver_type != 'bool[]' && receiver_type != 'string[]'):
+        throw node.value + ' requires int[], bool[], or string[] receiver; got ' + receiver_type
+    string item_type = array_item_type(receiver_type)
     BindingIR parameter = ir_parse_binding_decl(callback.value)
-    if (parameter.type_name != 'int' && parameter.type_name != 'const int'):
-        throw node.value + ' predicate requires int parameter; got ' + parameter.type_name
+    if (parameter.type_name != item_type && parameter.type_name != 'const ' + item_type):
+        throw node.value + ' predicate requires ' + item_type + ' parameter; got ' + parameter.type_name
     ArrayScalarCaptureResult captures = int_array_scalar_captures(callback, bindings)
     if (!captures.complete):
         throw node.value + ' predicate requires visible scalar captures'
     string receiver_name = submit_capture_name(names, '__tb_predicate_source_', index)
     names = add_unique_name(names, receiver_name)
-    string helper_name = submit_capture_name(names, '__tb_int_array_predicate_', index)
+    string helper_name = submit_capture_name(names, '__tb_array_predicate_', index)
     names = add_unique_name(names, helper_name)
-    Node[] body = [Node('Param', 'const int[] ' + receiver_name, [])]
+    Node[] body = [Node('Param', 'const ' + receiver_type + ' ' + receiver_name, [])]
     Node[] arguments = [node.children[0]]
     string[] allowed_names = [parameter.name]
     for (BindingIR capture in captures.captures):
@@ -2350,7 +2358,7 @@ private SubmitScopedRewrite rewrite_int_array_predicate(Node node, Node[] genera
     if (!int_array_scalar_expression(condition, allowed_names, functions)):
         throw node.value + ' predicate requires a scalar expression'
     SubmitLambdaScope scope = int_array_scalar_capture_scope(callback, captures.captures)
-    string predicate_type = submit_lambda_expression_type_context(condition, scope, functions, true, 'filter')
+    string predicate_type = submit_lambda_expression_type_context(condition, scope, functions, true, node.value)
     if (predicate_type != 'bool'):
         throw node.value + ' predicate must return bool; got ' + predicate_type
     bool require_all = node.value == 'all'
@@ -2446,7 +2454,7 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
     if (node.kind == 'MethodCall' && (node.value == 'all' || node.value == 'any') && rewritten_children.length() == 2):
         string callback_kind = rewritten_children[1].kind
         if (callback_kind == 'Lambda' || callback_kind == 'Lambda0' || callback_kind == 'Lambda2'):
-            return rewrite_int_array_predicate(rewritten, generated, current_names, current_index, functions, bindings)
+            return rewrite_array_predicate(rewritten, generated, current_names, current_index, functions, bindings)
     if (!top_level_global_initializer && node.kind == 'MethodCall' && node.value == 'map' && node.children.length() == 2):
         Node lambda_node = node.children[1]
         ArrayScalarCaptureResult capture_result = string_array_callback_captures(lambda_node, bindings)

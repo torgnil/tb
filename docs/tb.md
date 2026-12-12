@@ -590,8 +590,9 @@ Submitted scalar lambda blocks also support `try` / `catch` with brace-delimited
 - `copy(array)` and `array.copy()` return an independent mutable snapshot for `int[]`, `bool[]`, `string[]`, `int[][]`, `bool[][]`, and `string[][]`. For one-dimensional arrays of a declared record type, they return a new owned array, clone owned record elements, and preserve borrowed record elements as borrowed aliases; higher-rank record arrays are unsupported. Nested array copies clone both array structure levels, and record fields follow the existing record-clone ownership rules. Const sources are accepted.
 - A copied array can be queried or copied again in the same expression. For example, `make_values(seed).copy().sum()` sums a snapshot of an `int[]` result, and `flags.copy().sum()` counts the `true` values in a `bool[]` snapshot.
 - `values.all(predicate)` and `values.any(predicate)` accept a single-expression
-  boolean lambda on `int[]`. The item parameter can be inferred, and the lambda
-  can capture visible `int`, `bool`, and `string` values. For example,
+  boolean lambda on `int[]`, `bool[]`, and `string[]`. The item parameter can
+  be inferred, and the lambda can capture visible `int`, `bool`, and `string`
+  values. String predicates can use `contains`. For example,
   `distances.all(d -> d == first)` checks that every distance matches `first`.
   Predicates run in array order. `all` stops at the first false result, and
   `any` stops at the first true result. An empty array yields true for `all`
