@@ -37,7 +37,8 @@ fi
 
 if [ "$needs_build" -eq 1 ]; then
     cp "$verifier_source" "$cached_source"
-    "$repo_root/tb.sh" "$cached_source"
+    # Keep stdout available for machine-readable fixture results.
+    "$repo_root/tb.sh" "$cached_source" >&2
 fi
 
 exec "$verifier_binary" "$@"

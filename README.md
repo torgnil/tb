@@ -131,6 +131,15 @@ Run the native regression suite:
 ./verify_fixtures_tb.sh tests/fixtures --compiler bin/tb
 ```
 
+Pass `--jsonl` to emit one JSON object per fixture in numeric order, followed
+by a summary object. Fixture records have `type: "fixture"`, a string `id`
+matching the filename stem, and `status` of `"pass"`, `"fail"` for an
+expectation mismatch, or `"error"` for a fixture that could not be verified.
+The `type: "summary"` record has numeric `total`, `passed`, `failed`, and
+`errors` counts. Fixture output is omitted from these records. Setup and
+execution diagnostics go to stderr, and a setup failure produces no records.
+The exit status is 0 when all fixtures pass and 1 when verification fails.
+
 The process fixtures use `python3` for portable child commands. Symlink
 fixtures require permission to create symbolic links on the test filesystem.
 
