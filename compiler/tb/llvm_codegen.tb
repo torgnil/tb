@@ -2635,6 +2635,24 @@ void validate_named_user_call_arguments(ProgramIR program, ParsedFunction caller
         arg_index += 1
         param_index += 1
 
+private bool supports_argument_cleanup(string arg_type):
+    return arg_type == 'string' || arg_type == 'int[]' || arg_type == 'bool[]' || arg_type == 'string[]' || arg_type == 'int[][]' || arg_type == 'bool[][]' || arg_type == 'string[][]' || record_name_from_type(arg_type) != ''
+
+# Literal elements and constructor fields transfer to their container only
+# after all operands have finished evaluating. The last operand needs no
+# guard, since construction itself does not throw a tb exception.
+private void guard_partial_expression(ParsedFunction function_ir, LinearInstruction op, int first, string[] guarded):
+    if (LLVM_SCAN_NEEDS_TRY_CATCH == 0 && LLVM_SCAN_NEEDS_THREAD_POOL == 0):
+        return
+    int index = first
+    while (index + 1 < op.args.length()):
+        string name = op.args[index]
+        if (temp_needs_backend_free(function_ir, name)):
+            string arg_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, name))
+            if (supports_argument_cleanup(arg_type) && !temp_is_moved(function_ir, name)):
+                guarded.push(name.substring(0))
+        index += 1
+
 private string[] user_call_managed_argument_cleanup(ProgramIR program, ParsedFunction function_ir, string call_name, string[] call_args, int first_arg_index, bool direct_named_call, string call_result_temp, string[] guarded):
     int call_meta_index = lookup_call_meta_index(call_name)
     if (call_meta_index < 0 || call_meta_index >= program.functions.length()):
@@ -2652,7 +2670,7 @@ private string[] user_call_managed_argument_cleanup(ProgramIR program, ParsedFun
         if (!already_released):
             string arg_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, temp_name))
             bool record_array = temp_is_record_array(function_ir, temp_name)
-            bool supported_managed = arg_type == 'string' || arg_type == 'int[]' || arg_type == 'bool[]' || arg_type == 'string[]' || arg_type == 'int[][]' || arg_type == 'bool[][]' || arg_type == 'string[][]' || temp_is_record(function_ir, temp_name)
+            bool supported_managed = supports_argument_cleanup(arg_type)
             if (record_array && direct_named_call && record_array_call_temporary_is_releasable(program, function_ir, call_name, call_args, first_arg_index, call_result_temp)):
                 lines.push(emit_backend_release_ptr(arg_type, temp_ref(temp_name)))
                 released_temps.push(temp_name)
@@ -7389,6 +7407,7 @@ string emit_call_value_instruction_core(ProgramIR program, ParsedFunction functi
     string result_type = lookup_call_meta_return_type(call_meta_index)
     string result_llvm_type = lookup_call_meta_return_llvm_type(call_meta_index)
     if (call_meta_index < 0 && lookup_record_decl(program, call_name).header != ''):
+        guard_partial_expression(function_ir, op, 1, guarded)
         string record_line = emit_record_value_instruction(program, function_ir, op)
         if (LLVM_USER_CALL_STATS_ACTIVE != 0):
             LLVM_USER_CALL_RECORD_CTOR_EMITTED_BYTES += record_line.length()
@@ -8984,6 +9003,8 @@ string emit_value_instruction(ProgramIR program, ParsedFunction function_ir, Lin
         string array_result_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.lhs))
         if (array_result_type.starts_with('queue<')):
             return emit_fifo_literal(function_ir, op, array_result_type)
+        if (array_result_type == 'string[]' || array_result_type.ends_with('[][]') || record_name_from_type(array_item_type(array_result_type)) != ''):
+            guard_partial_expression(function_ir, op, 0, guarded)
         if (array_result_type == 'string[]'):
             return emit_string_array_value_instruction(function_ir, op)
         if (array_result_type == 'string[][]'):
@@ -9054,6 +9075,7 @@ string emit_value_instruction(ProgramIR program, ParsedFunction function_ir, Lin
         string right_type_normalized = normalize_llvm_type_name(right_type)
         if (op_name == '+'):
             if (left_type_normalized == 'string' || right_type_normalized == 'string'):
+                guard_partial_expression(function_ir, op, 1, guarded)
                 string left_ref = temp_ref(op.args[1])
                 string right_ref = temp_ref(op.args[2])
                 string left_value = left_ref
@@ -10364,11 +10386,29 @@ string emit_assign_index_instruction(ProgramIR program, ParsedFunction function_
         return join_llvm_strings(lines, '\n')
     return '  ; assign_index ' + temp_ref(op.args[0]) + ' ' + temp_ref(op.args[1]) + ' ' + temp_ref(op.args[2])
 
-# A user call identifies its owned arguments only after dispatch. Each
-# instruction occupies one lines slot, so we can install a guard immediately
-# after its producer, before any subsequent argument can throw.
-private void append_block_instructions(string[] lines, ProgramIR program, ParsedFunction function_ir, LinearInstruction[] instructions, string label, string prefix):
+# A ternary or short-circuit operand splits an expression into blocks.
+# Search back through those blocks only, stopping at the statement block.
+private int earlier_operand_line(ParsedFunction function_ir, int[] starts, string name):
+    int block = starts.length() - 1
+    while (block > 0):
+        string label = function_ir.blocks[block].label
+        if (!label.starts_with('choice.') && !label.starts_with('logic.')):
+            break
+        block -= 1
+        LinearInstruction[] instructions = function_ir.blocks[block].instructions
+        int index = instructions.length() - 1
+        while (index >= 0):
+            if (instructions[index].lhs == name):
+                return starts[block] + index
+            index -= 1
+    return -1
+
+# Each instruction occupies one lines slot. Install guards after their
+# producers and restore them in reverse order when the consumer finishes.
+private void append_block_instructions(string[] lines, ProgramIR program, ParsedFunction function_ir, LinearInstruction[] instructions, string label, string prefix, int[] starts):
     int start = lines.length()
+    starts.push(start)
+    int last_call = -1
     string[] guarded = []
     int index = 0
     for (LinearInstruction op in instructions):
@@ -10376,24 +10416,32 @@ private void append_block_instructions(string[] lines, ProgramIR program, Parsed
         string suffix = prefix + '.' + index
         string line = emit_instruction(program, function_ir, label, op, suffix, guarded)
         if (guarded.length() > first):
+            bool partial = op.detail == 'binary' || op.detail == 'array' || (op.detail == 'call' && lookup_call_meta_index(op.args[0]) < 0)
             string restore = ''
             int arg = first
             while (arg < guarded.length()):
                 string name = guarded[arg]
                 string stem = 'tb.call.cleanup.' + suffix + '.' + name
-                string release = emit_backend_release_ptr(normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, name)), temp_ref(name))
-                string guard = begin_argument_guard(stem, release)
                 int producer = index - 1
                 while (producer >= 0 && instructions[producer].lhs != name):
                     producer -= 1
-                if (producer >= 0):
-                    lines[start + producer] = lines[start + producer] + '\n' + guard
+                # Avoid setjmp for literals with no intervening calls.
+                if (partial && producer >= 0 && producer >= last_call):
+                    arg += 1
+                    continue
+                int slot = producer >= 0 ? start + producer : earlier_operand_line(function_ir, starts, name)
+                string release = emit_backend_release_ptr(normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, name)), temp_ref(name))
+                string guard = begin_argument_guard(stem, release)
+                if (slot >= 0):
+                    lines[slot] = lines[slot] + '\n' + guard
                     restore = '\n' + end_argument_guard(stem) + restore
                 else:
                     # An argument from another block is live at the call.
                     line = guard + '\n' + line + '\n' + end_argument_guard(stem)
                 arg += 1
             line = line + restore
+        if (op.detail == 'call' || op.detail == 'method-call' || op.detail == 'method-call-lambda' || op.detail == 'call-expr'):
+            last_call = index
         lines.push(line)
         index += 1
 
@@ -11216,6 +11264,7 @@ void append_plain_function_lines(string[] lines, ProgramIR program, ParsedFuncti
         for (string line in emit_function_exception_unwind_lines(function_ir)):
             lines.push(line)
     bool first = true
+    int[] block_starts = []
     int block_index = 0
     while (block_index < function_ir.blocks.length()):
         BlockIR block = function_ir.blocks[block_index]
@@ -11228,7 +11277,7 @@ void append_plain_function_lines(string[] lines, ProgramIR program, ParsedFuncti
             if (needs_runtime_global_init && is_bootstrap_c_main(function_ir)):
                 lines.push('  call void ' + globals_init_function_symbol() + '()')
             first = false
-        append_block_instructions(lines, program, function_ir, block.instructions, block.label, block.label)
+        append_block_instructions(lines, program, function_ir, block.instructions, block.label, block.label, block_starts)
         if (block.terminator.kind == ''):
             if (block_index == function_ir.blocks.length() - 1 && normalize_llvm_type_name(result_type) == 'void'):
                 if (has_exception_frame):
@@ -11907,7 +11956,7 @@ string[] emit_runtime_global_init_lines(ProgramIR program, GlobalDeclIR global_d
         renamed_index += 1
     ParsedFunction function_ir = ParsedFunction('func void __tb_init_globals', '__tb_init_globals', '__tb_init_globals', '', false, 'void', [], [], [BlockIR('entry', renamed, TerminatorIR('', []))])
     string[] lines = []
-    append_block_instructions(lines, program, function_ir, renamed, 'globals', 'globals.' + binding.name)
+    append_block_instructions(lines, program, function_ir, renamed, 'globals', 'globals.' + binding.name, [])
     LinearInstruction store_op = LinearInstruction('assign_local', '', '', '', binding.name, [rename_global_temp_if_needed(global_decl.value_name, temp_names, prefix)])
     lines.push(emit_instruction(program, function_ir, 'globals', store_op, 'globals.' + binding.name + '.store', []))
     return lines
