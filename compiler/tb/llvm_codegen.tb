@@ -2635,16 +2635,13 @@ void validate_named_user_call_arguments(ProgramIR program, ParsedFunction caller
         arg_index += 1
         param_index += 1
 
-record UserCallArgumentCleanup(string[] normal, string[] unwind);
-
-private UserCallArgumentCleanup user_call_managed_argument_cleanup(ProgramIR program, ParsedFunction function_ir, string call_name, string[] call_args, int first_arg_index, bool direct_named_call, string call_result_temp):
+private string[] user_call_managed_argument_cleanup(ProgramIR program, ParsedFunction function_ir, string call_name, string[] call_args, int first_arg_index, bool direct_named_call, string call_result_temp, string[] guarded):
     int call_meta_index = lookup_call_meta_index(call_name)
     if (call_meta_index < 0 || call_meta_index >= program.functions.length()):
-        return UserCallArgumentCleanup([], [])
+        return []
     string[] released_temps = []
     string[] lines = []
-    string[] unwind = []
-    bool may_unwind = LLVM_SCAN_NEEDS_INT_ARRAY != 0 && (LLVM_SCAN_NEEDS_TRY_CATCH != 0 || LLVM_SCAN_NEEDS_THREAD_POOL != 0)
+    bool may_unwind = LLVM_SCAN_NEEDS_TRY_CATCH != 0 || LLVM_SCAN_NEEDS_THREAD_POOL != 0
     int index = first_arg_index
     while (index < call_args.length()):
         string temp_name = call_args[index]
@@ -2663,13 +2660,12 @@ private UserCallArgumentCleanup user_call_managed_argument_cleanup(ProgramIR pro
                 string release = emit_backend_release_ptr(arg_type, temp_ref(temp_name))
                 lines.push(release)
                 released_temps.push(temp_name)
-                if (may_unwind && arg_type == 'int[]' && !temp_is_moved(function_ir, temp_name)):
-                    unwind.push(release.substring(0))
+                if (may_unwind && !temp_is_moved(function_ir, temp_name)):
+                    guarded.push(temp_name.substring(0))
         index += 1
-    return UserCallArgumentCleanup(lines, unwind)
+    return lines
 
-private string guard_user_call_argument_cleanup(string call_line, string[] unwind, string call_result_temp):
-    string stem = 'tb.call.cleanup.' + call_result_temp
+private string begin_argument_guard(string stem, string release):
     string saved = '%' + stem + '.saved'
     string handler = '%' + stem + '.handler'
     string active = '%' + stem + '.active'
@@ -2693,22 +2689,20 @@ private string guard_user_call_argument_cleanup(string call_line, string[] unwin
         unwind_label + ':',
         '  store ptr ' + handler + ', ptr ' + exception_handler_symbol()
     ]
-    lines = append_lines(lines, unwind)
+    lines.push(release.substring(0))
     lines.push('  call void @longjmp(ptr ' + handler + ', i32 1)')
     lines.push('  unreachable')
     lines.push(call_label + ':')
-    lines.push(call_line.substring(0))
-    lines.push('  store ptr ' + handler + ', ptr ' + exception_handler_symbol())
-    lines.push('  call void @llvm.stackrestore.p0(ptr ' + saved + ')')
     return join_llvm_strings(lines, '\n')
 
-string append_user_call_managed_argument_releases(ProgramIR program, ParsedFunction function_ir, string call_name, string[] call_args, int first_arg_index, string call_line, bool direct_named_call, string call_result_temp):
-    UserCallArgumentCleanup cleanup = user_call_managed_argument_cleanup(program, function_ir, call_name, call_args, first_arg_index, direct_named_call, call_result_temp)
-    if (cleanup.normal.is_empty()):
+private string end_argument_guard(string stem):
+    return '  store ptr %' + stem + '.handler, ptr ' + exception_handler_symbol() + '\n  call void @llvm.stackrestore.p0(ptr %' + stem + '.saved)'
+
+string append_user_call_managed_argument_releases(ProgramIR program, ParsedFunction function_ir, string call_name, string[] call_args, int first_arg_index, string call_line, bool direct_named_call, string call_result_temp, string[] guarded):
+    string[] cleanup = user_call_managed_argument_cleanup(program, function_ir, call_name, call_args, first_arg_index, direct_named_call, call_result_temp, guarded)
+    if (cleanup.is_empty()):
         return call_line
-    if (!cleanup.unwind.is_empty()):
-        call_line = guard_user_call_argument_cleanup(call_line, cleanup.unwind, call_result_temp)
-    return call_line + '\n' + join_llvm_strings(cleanup.normal, '\n')
+    return call_line + '\n' + join_llvm_strings(cleanup, '\n')
 
 bool temp_is_thread_pool(ParsedFunction function_ir, string temp_name):
     return is_thread_pool_type_name(lookup_temp_llvm_type(function_ir, temp_name))
@@ -6806,7 +6800,7 @@ string emit_record_value_instruction(ProgramIR program, ParsedFunction function_
         return line
     return emit_record_value_instruction_core(program, function_ir, op)
 
-string emit_call_value_instruction_core(ProgramIR program, ParsedFunction function_ir, LinearInstruction op):
+string emit_call_value_instruction_core(ProgramIR program, ParsedFunction function_ir, LinearInstruction op, string[] guarded):
     string lhs = temp_ref(op.lhs)
     string call_name = op.args[0]
     string call_arg1_type = ''
@@ -7454,7 +7448,7 @@ string emit_call_value_instruction_core(ProgramIR program, ParsedFunction functi
         if (LLVM_USER_CALL_STATS_ACTIVE != 0):
             LLVM_USER_CALL_VOID_LINE_BYTES += line.length()
         record_llvm_user_call_stats(op.args.length() - 1, param_count, true, false, line.length())
-        return append_user_call_managed_argument_releases(program, function_ir, call_name, op.args, 1, line, true, op.lhs)
+        return append_user_call_managed_argument_releases(program, function_ir, call_name, op.args, 1, line, true, op.lhs, guarded)
     if (LLVM_USER_CALL_STATS_ACTIVE != 0):
         LLVM_USER_CALL_TEMP_REF_CALLS += 1
         LLVM_USER_CALL_NONVOID_LHS_TEMP_REF_CALLS += 1
@@ -7463,17 +7457,17 @@ string emit_call_value_instruction_core(ProgramIR program, ParsedFunction functi
     if (LLVM_USER_CALL_STATS_ACTIVE != 0):
         LLVM_USER_CALL_NONVOID_LINE_BYTES += line.length()
     record_llvm_user_call_stats(op.args.length() - 1, param_count, false, false, line.length())
-    return append_user_call_managed_argument_releases(program, function_ir, call_name, op.args, 1, line, true, op.lhs)
+    return append_user_call_managed_argument_releases(program, function_ir, call_name, op.args, 1, line, true, op.lhs, guarded)
 
-string emit_call_value_instruction(ProgramIR program, ParsedFunction function_ir, LinearInstruction op):
+string emit_call_value_instruction(ProgramIR program, ParsedFunction function_ir, LinearInstruction op, string[] guarded):
     if (LLVM_BACKEND_PROFILE_ACTIVE != 0):
         int start_ms = time_ms()
-        string line = emit_call_value_instruction_core(program, function_ir, op)
+        string line = emit_call_value_instruction_core(program, function_ir, op, guarded)
         int elapsed_ms = time_ms() - start_ms
         LLVM_EMIT_CALL_VALUE_MS += elapsed_ms
         LLVM_EMIT_CALL_VALUE_COUNT += 1
         return line
-    return emit_call_value_instruction_core(program, function_ir, op)
+    return emit_call_value_instruction_core(program, function_ir, op, guarded)
 
 string emit_tracked_builtin_call_line(string line):
     if (LLVM_USER_CALL_STATS_ACTIVE != 0):
@@ -7667,7 +7661,7 @@ string emit_builtin_query_call_value_instruction(ProgramIR program, ParsedFuncti
         if (direct_call_matches_named_function(program, function_ir, op, call_name) || direct_call_matches_record_constructor(program, function_ir, op, call_name)):
             return ''
         LinearInstruction length_method = LinearInstruction('value', op.lhs, op.result_type, op.ownership_mode, 'method-call', ['length', op.args[1]])
-        return emit_method_call_value_instruction_core(program, function_ir, length_method)
+        return emit_method_call_value_instruction_core(program, function_ir, length_method, [])
     if (call_name == 'hash'):
         if (op.args.length() != 2):
             throw 'unsupported llvm hash arity'
@@ -8259,7 +8253,7 @@ private string emit_fifo_local_binding(ParsedFunction function_ir, BindingIR bin
     lines.push('  store i1 true, ptr ' + owned_slot_ref(binding.name))
     return join_llvm_strings(lines, '\n')
 
-string emit_method_call_value_instruction_core(ProgramIR program, ParsedFunction function_ir, LinearInstruction op):
+string emit_method_call_value_instruction_core(ProgramIR program, ParsedFunction function_ir, LinearInstruction op, string[] guarded):
     string lhs = temp_ref(op.lhs)
     string method_name = op.args[0]
     if (method_name == 'write_all' || method_name == 'append_all'):
@@ -8267,7 +8261,7 @@ string emit_method_call_value_instruction_core(ProgramIR program, ParsedFunction
             if (op.args.length() != 3):
                 throw 'unsupported llvm ' + method_name + ' method arity'
             LinearInstruction path_write_call = LinearInstruction('value', op.lhs, op.result_type, op.ownership_mode, 'call', [method_name, op.args[1], op.args[2]])
-            return emit_call_value_instruction_core(program, function_ir, path_write_call)
+            return emit_call_value_instruction_core(program, function_ir, path_write_call, guarded)
     if (op.args.length() < 2):
         throw 'unsupported llvm method-call arity: ' + method_name
     string method_base_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.args[1]))
@@ -8297,7 +8291,7 @@ string emit_method_call_value_instruction_core(ProgramIR program, ParsedFunction
                 index_of_call_args.push(op.args[index_of_arg])
                 index_of_arg += 1
             LinearInstruction index_of_call = LinearInstruction('value', op.lhs, op.result_type, op.ownership_mode, 'call', index_of_call_args)
-            return emit_call_value_instruction_core(program, function_ir, index_of_call)
+            return emit_call_value_instruction_core(program, function_ir, index_of_call, guarded)
     if (method_name == 'last' && direct_call_matches_record_constructor(program, function_ir, op, method_name)):
         string[] last_call_args = [method_name]
         int last_arg = 1
@@ -8305,7 +8299,7 @@ string emit_method_call_value_instruction_core(ProgramIR program, ParsedFunction
             last_call_args.push(op.args[last_arg])
             last_arg += 1
         LinearInstruction last_call = LinearInstruction('value', op.lhs, op.result_type, op.ownership_mode, 'call', last_call_args)
-        return emit_call_value_instruction_core(program, function_ir, last_call)
+        return emit_call_value_instruction_core(program, function_ir, last_call, guarded)
     if (method_name == 'last' && !direct_call_matches_named_function(program, function_ir, op, method_name) && !direct_call_matches_record_constructor(program, function_ir, op, method_name) && (method_base_type == 'string' || method_base_type == 'int[]' || method_base_type == 'bool[]' || method_base_type == 'string[]' || method_base_type == 'int[][]' || method_base_type == 'bool[][]' || method_base_type == 'string[][]')):
         if (op.args.length() != 2):
             throw 'unsupported llvm last arity'
@@ -8320,7 +8314,7 @@ string emit_method_call_value_instruction_core(ProgramIR program, ParsedFunction
             remove_call_args.push(op.args[remove_arg])
             remove_arg += 1
         LinearInstruction remove_call = LinearInstruction('value', op.lhs, op.result_type, op.ownership_mode, 'call', remove_call_args)
-        return emit_call_value_instruction_core(program, function_ir, remove_call)
+        return emit_call_value_instruction_core(program, function_ir, remove_call, guarded)
     if (method_name == 'pop' && method_base_type == 'bool[]' && lookup_call_meta_index(method_name) < 0):
         if (op.args.length() != 2):
             throw 'unsupported llvm bool[] pop arity'
@@ -8392,12 +8386,12 @@ string emit_method_call_value_instruction_core(ProgramIR program, ParsedFunction
         if (op.args.length() != 2):
             throw 'unsupported llvm abs arity'
         LinearInstruction abs_call = LinearInstruction('value', op.lhs, op.result_type, op.ownership_mode, 'call', ['abs', op.args[1]])
-        return emit_call_value_instruction_core(program, function_ir, abs_call)
+        return emit_call_value_instruction_core(program, function_ir, abs_call, guarded)
     if ((method_name == 'min' || method_name == 'max') && (method_base_type == 'int' || method_base_type == 'num')):
         if (op.args.length() != 3):
             throw 'unsupported llvm ' + method_name + ' arity'
         LinearInstruction minmax_call = LinearInstruction('value', op.lhs, op.result_type, op.ownership_mode, 'call', [method_name, op.args[1], op.args[2]])
-        return emit_call_value_instruction_core(program, function_ir, minmax_call)
+        return emit_call_value_instruction_core(program, function_ir, minmax_call, guarded)
     if (op.args.length() >= 2 && is_string_char_predicate_name(method_name) && temp_is_string_index_value(function_ir, op.args[1])):
         LinearInstruction index_op = lookup_temp_instruction(function_ir, op.args[1])
         if (temp_needs_backend_free(function_ir, index_op.args[0])):
@@ -8734,19 +8728,19 @@ string emit_method_call_value_instruction_core(ProgramIR program, ParsedFunction
         index += 1
     if (normalize_llvm_type_name(result_type) == 'void'):
         string void_line = '  call void @' + op.args[0] + '(' + join_llvm_strings(args, ', ') + ')'
-        return append_user_call_managed_argument_releases(program, function_ir, op.args[0], op.args, 1, void_line, false, op.lhs)
+        return append_user_call_managed_argument_releases(program, function_ir, op.args[0], op.args, 1, void_line, false, op.lhs, guarded)
     string call_line = '  ' + lhs + ' = call ' + llvm_type(result_type) + ' @' + op.args[0] + '(' + join_llvm_strings(args, ', ') + ')'
-    return append_user_call_managed_argument_releases(program, function_ir, op.args[0], op.args, 1, call_line, false, op.lhs)
+    return append_user_call_managed_argument_releases(program, function_ir, op.args[0], op.args, 1, call_line, false, op.lhs, guarded)
 
-string emit_method_call_value_instruction(ProgramIR program, ParsedFunction function_ir, LinearInstruction op):
+string emit_method_call_value_instruction(ProgramIR program, ParsedFunction function_ir, LinearInstruction op, string[] guarded):
     if (LLVM_BACKEND_PROFILE_ACTIVE != 0):
         int start_ms = time_ms()
-        string line = emit_method_call_value_instruction_core(program, function_ir, op)
+        string line = emit_method_call_value_instruction_core(program, function_ir, op, guarded)
         int elapsed_ms = time_ms() - start_ms
         LLVM_EMIT_METHOD_VALUE_MS += elapsed_ms
         LLVM_EMIT_METHOD_VALUE_COUNT += 1
         return line
-    return emit_method_call_value_instruction_core(program, function_ir, op)
+    return emit_method_call_value_instruction_core(program, function_ir, op, guarded)
 
 bool temp_is_owned_bool_values_scalar_read(ParsedFunction function_ir, string row_name, string scalar_name):
     LinearInstruction row = lookup_temp_instruction(function_ir, row_name)
@@ -8955,7 +8949,7 @@ string emit_slice_value_instruction(ParsedFunction function_ir, LinearInstructio
         throw 'unsupported llvm record array slice arity'
     throw 'unsupported llvm slice base type: ' + lookup_temp_llvm_type(function_ir, op.args[0])
 
-string emit_value_instruction(ProgramIR program, ParsedFunction function_ir, LinearInstruction op):
+string emit_value_instruction(ProgramIR program, ParsedFunction function_ir, LinearInstruction op, string[] guarded):
     string lhs = temp_ref(op.lhs)
     if (op.detail == 'bool-grid-snapshot-copy'):
         if (op.args.length() != 1 || normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.args[0])) != 'bool[][]'):
@@ -9289,7 +9283,7 @@ string emit_value_instruction(ProgramIR program, ParsedFunction function_ir, Lin
             throw 'unsupported llvm not in operand types: ' + left_type + ' not in ' + right_type
         throw 'unsupported llvm binary op: ' + op_name
     if (op.detail == 'call'):
-        return track_call_value(emit_call_value_instruction(program, function_ir, op))
+        return track_call_value(emit_call_value_instruction(program, function_ir, op, guarded))
     if (op.detail == 'field'):
         string base_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.args[1]))
         if (enum_decl_exists(program, base_type)):
@@ -9344,8 +9338,8 @@ string emit_value_instruction(ProgramIR program, ParsedFunction function_ir, Lin
         throw 'unsupported llvm method-call-lambda: ' + join_llvm_strings(op.args, ' ')
     if (op.detail == 'method-call'):
         if (op.args.length() >= 2 && op.args[0] == 'contains' && direct_call_matches_named_function(program, function_ir, op, 'contains')):
-            return track_call_value(emit_call_value_instruction(program, function_ir, op))
-        string method_line = emit_method_call_value_instruction(program, function_ir, op)
+            return track_call_value(emit_call_value_instruction(program, function_ir, op, guarded))
+        string method_line = emit_method_call_value_instruction(program, function_ir, op, guarded)
         string method_base_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.args[1]))
         if (method_base_type == 'string' || method_base_type == 'string[]' || method_base_type == 'string[][]'):
             return track_string_method_value(method_line)
@@ -10370,11 +10364,44 @@ string emit_assign_index_instruction(ProgramIR program, ParsedFunction function_
         return join_llvm_strings(lines, '\n')
     return '  ; assign_index ' + temp_ref(op.args[0]) + ' ' + temp_ref(op.args[1]) + ' ' + temp_ref(op.args[2])
 
-string emit_instruction(ProgramIR program, ParsedFunction function_ir, string block_label, LinearInstruction op, string temp_suffix):
+# A user call identifies its owned arguments only after dispatch. Each
+# instruction occupies one lines slot, so we can install a guard immediately
+# after its producer, before any subsequent argument can throw.
+private void append_block_instructions(string[] lines, ProgramIR program, ParsedFunction function_ir, LinearInstruction[] instructions, string label, string prefix):
+    int start = lines.length()
+    string[] guarded = []
+    int index = 0
+    for (LinearInstruction op in instructions):
+        int first = guarded.length()
+        string suffix = prefix + '.' + index
+        string line = emit_instruction(program, function_ir, label, op, suffix, guarded)
+        if (guarded.length() > first):
+            string restore = ''
+            int arg = first
+            while (arg < guarded.length()):
+                string name = guarded[arg]
+                string stem = 'tb.call.cleanup.' + suffix + '.' + name
+                string release = emit_backend_release_ptr(normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, name)), temp_ref(name))
+                string guard = begin_argument_guard(stem, release)
+                int producer = index - 1
+                while (producer >= 0 && instructions[producer].lhs != name):
+                    producer -= 1
+                if (producer >= 0):
+                    lines[start + producer] = lines[start + producer] + '\n' + guard
+                    restore = '\n' + end_argument_guard(stem) + restore
+                else:
+                    # An argument from another block is live at the call.
+                    line = guard + '\n' + line + '\n' + end_argument_guard(stem)
+                arg += 1
+            line = line + restore
+        lines.push(line)
+        index += 1
+
+string emit_instruction(ProgramIR program, ParsedFunction function_ir, string block_label, LinearInstruction op, string temp_suffix, string[] guarded):
     if (op.kind == 'value'):
         if (LLVM_BACKEND_PROFILE_ACTIVE != 0):
             int start_ms = time_ms()
-            string line = emit_value_instruction(program, function_ir, op)
+            string line = emit_value_instruction(program, function_ir, op, guarded)
             int elapsed_ms = time_ms() - start_ms
             LLVM_EMIT_VALUE_MS += elapsed_ms
             LLVM_EMIT_VALUE_COUNT += 1
@@ -10400,7 +10427,7 @@ string emit_instruction(ProgramIR program, ParsedFunction function_ir, string bl
                 LLVM_EMIT_VALUE_CONTAINER_MS += elapsed_ms
                 LLVM_EMIT_VALUE_CONTAINER_COUNT += 1
             return line
-        return emit_value_instruction(program, function_ir, op)
+        return emit_value_instruction(program, function_ir, op, guarded)
     if (op.kind == 'move_temp'):
         return '  ; move_temp ' + op.detail + ' ' + temp_ref(op.args[0])
     if (op.kind == 'prepare_throw_string'):
@@ -11201,10 +11228,7 @@ void append_plain_function_lines(string[] lines, ProgramIR program, ParsedFuncti
             if (needs_runtime_global_init && is_bootstrap_c_main(function_ir)):
                 lines.push('  call void ' + globals_init_function_symbol() + '()')
             first = false
-        int instruction_index = 0
-        for (LinearInstruction op in block.instructions):
-            lines.push(emit_instruction(program, function_ir, block.label, op, block.label + '.' + instruction_index))
-            instruction_index += 1
+        append_block_instructions(lines, program, function_ir, block.instructions, block.label, block.label)
         if (block.terminator.kind == ''):
             if (block_index == function_ir.blocks.length() - 1 && normalize_llvm_type_name(result_type) == 'void'):
                 if (has_exception_frame):
@@ -11883,12 +11907,9 @@ string[] emit_runtime_global_init_lines(ProgramIR program, GlobalDeclIR global_d
         renamed_index += 1
     ParsedFunction function_ir = ParsedFunction('func void __tb_init_globals', '__tb_init_globals', '__tb_init_globals', '', false, 'void', [], [], [BlockIR('entry', renamed, TerminatorIR('', []))])
     string[] lines = []
-    int instruction_index = 0
-    while (instruction_index < renamed.length()):
-        lines.push(emit_instruction(program, function_ir, 'globals', renamed[instruction_index], 'globals.' + binding.name + '.' + instruction_index))
-        instruction_index += 1
+    append_block_instructions(lines, program, function_ir, renamed, 'globals', 'globals.' + binding.name)
     LinearInstruction store_op = LinearInstruction('assign_local', '', '', '', binding.name, [rename_global_temp_if_needed(global_decl.value_name, temp_names, prefix)])
-    lines.push(emit_instruction(program, function_ir, 'globals', store_op, 'globals.' + binding.name + '.store'))
+    lines.push(emit_instruction(program, function_ir, 'globals', store_op, 'globals.' + binding.name + '.store', []))
     return lines
 
 string[] emit_global_init_helper(ProgramIR program):
@@ -13506,7 +13527,7 @@ string[] llvm_codegen_ir_borrowed(ProgramIR program):
             lines.push(declaration)
     if (needs_string_helpers || needs_thread_pool || needs_try_catch || needs_function_exception_frames || needs_path_write || needs_int_array || needs_string_array_map_expression || needs_string_array_filter_expression):
         lines.push('declare i32 @setjmp(ptr) returns_twice')
-    if (needs_int_array && (needs_try_catch || needs_thread_pool)):
+    if (needs_try_catch || needs_thread_pool):
         lines.push('declare ptr @llvm.stacksave.p0()')
         lines.push('declare void @llvm.stackrestore.p0(ptr)')
     if (needs_string_helpers || needs_thread_pool || needs_throw || needs_try_catch || needs_function_exception_frames || needs_read_lines || needs_read_file || needs_path_write || needs_int_array || needs_string_array_map_expression || needs_string_array_filter_expression):
@@ -13944,7 +13965,7 @@ void llvm_print_ir(ProgramIR program):
     if (needs_string_helpers || needs_thread_pool || needs_try_catch || needs_function_exception_frames || needs_path_write || needs_int_array || needs_string_array_map_expression || needs_string_array_filter_expression):
         print('declare i32 @setjmp(ptr) returns_twice')
         emitted_any_header = true
-    if (needs_int_array && (needs_try_catch || needs_thread_pool)):
+    if (needs_try_catch || needs_thread_pool):
         print('declare ptr @llvm.stacksave.p0()')
         print('declare void @llvm.stackrestore.p0(ptr)')
     if (needs_string_helpers || needs_thread_pool || needs_throw || needs_try_catch || needs_function_exception_frames || needs_read_lines || needs_read_file || needs_path_write || needs_int_array || needs_string_array_map_expression || needs_string_array_filter_expression):
