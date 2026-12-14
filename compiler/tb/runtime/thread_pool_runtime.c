@@ -993,7 +993,11 @@ tb_thread_pool* tb_thread_pool_new(int64_t thread_count) {
     if (pool == NULL) {
         goto startup_failed;
     }
-    pool->workers = (pthread_t*)malloc(sizeof(pthread_t) * (size_t)thread_count);
+    pool->workers = NULL;
+    if (!tb_thread_pool_size_fits((uint64_t)thread_count, sizeof(*pool->workers))) {
+        goto startup_failed;
+    }
+    pool->workers = (pthread_t*)malloc(sizeof(*pool->workers) * (size_t)thread_count);
     if (pool->workers == NULL) {
         goto startup_failed;
     }

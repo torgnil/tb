@@ -10,14 +10,15 @@ void* tb_thread_pool_int_array_snapshot(void* raw_array) {
     if (source == NULL || source->length < 0) {
         return NULL;
     }
+    size_t bytes = tb_thread_pool_snapshot_bytes((size_t)source->length, sizeof(*source->data));
     tb_thread_pool_int_array* snapshot = (tb_thread_pool_int_array*)tb_thread_pool_checked_malloc(sizeof(tb_thread_pool_int_array));
     snapshot->length = source->length;
     snapshot->capacity = source->length;
-    snapshot->data = source->length > 0
-        ? (int64_t*)tb_thread_pool_checked_malloc((size_t)source->length * sizeof(int64_t))
+    snapshot->data = bytes > 0
+        ? (int64_t*)tb_thread_pool_checked_malloc(bytes)
         : NULL;
-    if (source->length > 0) {
-        memcpy(snapshot->data, source->data, (size_t)source->length * sizeof(int64_t));
+    if (bytes > 0) {
+        memcpy(snapshot->data, source->data, bytes);
     }
     return snapshot;
 }
@@ -36,13 +37,14 @@ void* tb_thread_pool_bool_array_snapshot(void* raw_array) {
     if (source == NULL || source->length < 0) {
         return NULL;
     }
+    size_t bytes = tb_thread_pool_snapshot_bytes((size_t)source->length, sizeof(*source->data));
     tb_thread_pool_bool_array* snapshot = (tb_thread_pool_bool_array*)tb_thread_pool_checked_malloc(sizeof(tb_thread_pool_bool_array));
     snapshot->length = source->length;
-    snapshot->data = source->length > 0
-        ? (bool*)tb_thread_pool_checked_malloc((size_t)source->length * sizeof(bool))
+    snapshot->data = bytes > 0
+        ? (bool*)tb_thread_pool_checked_malloc(bytes)
         : NULL;
-    if (source->length > 0) {
-        memcpy(snapshot->data, source->data, (size_t)source->length * sizeof(bool));
+    if (bytes > 0) {
+        memcpy(snapshot->data, source->data, bytes);
     }
     return snapshot;
 }

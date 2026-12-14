@@ -299,9 +299,10 @@ static size_t expected_checkpoint_bytes(void) {
     size_t strings = 6 * (24 + message_length + 1 + 1) +
                      10 * (24 + message_length + 1);
     size_t arrays = 6 * (sizeof(tb_thread_pool_int_array) + 4 * sizeof(int64_t));
+    /* Both rows have headers. Only the populated row allocates four slots. */
     size_t nested = 6 * (sizeof(tb_thread_pool_int_array_array) +
                          2 * sizeof(void*) + 2 * sizeof(unsigned char) +
-                         2 * (sizeof(tb_thread_pool_int_array) + 4 * sizeof(int64_t)));
+                         2 * sizeof(tb_thread_pool_int_array) + 4 * sizeof(int64_t));
     return futures + strings + arrays + nested;
 }
 
@@ -459,6 +460,10 @@ static void run_round(int64_t seed) {
 
         require(tb_future_int_array_array_is_done(nested_success[index]), "nested future not done");
         require(tb_future_int_array_array_wait_for(nested_success[index], 0), "nested wait_for missed completed future");
+        tb_thread_pool_int_array_array* stored = nested_success[index]->result;
+        tb_thread_pool_int_array* empty_row = stored->data[1];
+        require(empty_row->length == 0 && empty_row->capacity == 0 && empty_row->data == NULL,
+                "empty result row unexpectedly allocated storage");
         tb_thread_pool_int_array_array* first_nested = tb_future_int_array_array_await(nested_success[index]);
         tb_thread_pool_int_array_array* second_nested = tb_future_int_array_array_await(nested_success[index]);
         tb_thread_pool_int_array* first_row = first_nested->data[0];
@@ -523,7 +528,7 @@ static void run_round(int64_t seed) {
     size_t expected_bytes = expected_checkpoint_bytes();
     pthread_mutex_unlock(&tracker_mutex);
     observed_checkpoint_bytes = checkpoint_bytes;
-    require(checkpoint_blocks == 110, "live allocation checkpoint did not contain 110 selected blocks");
+    require(checkpoint_blocks == 104, "live allocation checkpoint did not contain 104 selected blocks");
     require(checkpoint_bytes == expected_bytes, "live allocation checkpoint byte formula mismatch");
     for (int index = 6; index < 12; index += 1) {
         tb_future_i64_release(int_success[index]);
@@ -552,7 +557,7 @@ int main(int argc, char** argv) {
     seed_value = (int64_t)parsed;
     snprintf(expected_message, sizeof(expected_message), "failure-%lld", parsed);
     run_round(seed_value);
-    printf("lifecycle seed=%lld tasks=84 queue=80 checkpoint=110/%zu final=0/0\n",
+    printf("lifecycle seed=%lld tasks=84 queue=80 checkpoint=104/%zu final=0/0\n",
            (long long)seed_value, observed_checkpoint_bytes);
     return 0;
 }
