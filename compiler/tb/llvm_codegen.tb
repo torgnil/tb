@@ -2649,7 +2649,8 @@ private void guard_partial_expression(ParsedFunction function_ir, LinearInstruct
         string name = op.args[index]
         if (temp_needs_backend_free(function_ir, name)):
             string arg_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, name))
-            if (supports_argument_cleanup(arg_type) && !temp_is_moved(function_ir, name)):
+            bool composite_value = op.detail == 'map' && (arg_type.starts_with('map<') || temp_is_record_array(function_ir, name))
+            if ((supports_argument_cleanup(arg_type) || composite_value) && !temp_is_moved(function_ir, name)):
                 guarded.push(name.substring(0))
         index += 1
 
@@ -9020,8 +9021,10 @@ string emit_value_instruction(ProgramIR program, ParsedFunction function_ir, Lin
         if (array_result_type.ends_with('[]') && record_name_from_type(array_item_type(array_result_type)) != ''):
             return emit_record_array_value_instruction(program, function_ir, op)
         throw 'unsupported llvm array result type: ' + op.result_type + ' inferred=' + array_result_type + ' lhs=' + op.lhs + ' fn=' + function_ir.header
-    if ((op.detail == 'set' || op.detail == 'map') && normalize_llvm_type_name(op.result_type) == 'set<int[]>'):
-        return emit_int_array_set_literal(function_ir, op)
+    if (op.detail == 'set' || op.detail == 'map'):
+        guard_partial_expression(function_ir, op, 0, guarded)
+        if (normalize_llvm_type_name(op.result_type) == 'set<int[]>'):
+            return emit_int_array_set_literal(function_ir, op)
     if (op.detail == 'set'):
         if (normalize_llvm_type_name(op.result_type) == 'set<int>'):
             return emit_int_set_value_instruction(op)
@@ -10416,7 +10419,7 @@ private void append_block_instructions(string[] lines, ProgramIR program, Parsed
         string suffix = prefix + '.' + index
         string line = emit_instruction(program, function_ir, label, op, suffix, guarded)
         if (guarded.length() > first):
-            bool partial = op.detail == 'binary' || op.detail == 'array' || (op.detail == 'call' && lookup_call_meta_index(op.args[0]) < 0)
+            bool partial = op.detail == 'binary' || op.detail == 'array' || op.detail == 'map' || op.detail == 'set' || (op.detail == 'call' && lookup_call_meta_index(op.args[0]) < 0)
             string restore = ''
             int arg = first
             while (arg < guarded.length()):
