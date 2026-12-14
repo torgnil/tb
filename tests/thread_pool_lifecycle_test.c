@@ -325,7 +325,7 @@ static void run_round(int64_t seed) {
     tb_thread_pool_int_array empty_row = {0, 0, NULL};
     void* nested_rows[2] = {&nested_row, &empty_row};
     unsigned char nested_owned[2] = {0, 0};
-    tb_thread_pool_int_array_array nested = {2, nested_rows, nested_owned};
+    tb_thread_pool_int_array_array nested = {2, 2, nested_rows, nested_owned};
 
     tb_thread_pool* pool = tb_thread_pool_new(4);
     tb_future_i64* blockers[4];

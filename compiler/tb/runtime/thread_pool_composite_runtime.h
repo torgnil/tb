@@ -45,6 +45,7 @@ typedef struct tb_thread_pool_int_array {
 
 typedef struct tb_thread_pool_int_array_array {
     int32_t length;
+    int32_t capacity;
     void** data;
     unsigned char* owned;
 } tb_thread_pool_int_array_array;
@@ -56,6 +57,7 @@ typedef struct tb_thread_pool_bool_array {
 
 typedef struct tb_thread_pool_bool_array_array {
     int32_t length;
+    int32_t capacity;
     void** data;
     unsigned char* owned;
 } tb_thread_pool_bool_array_array;
@@ -69,6 +71,7 @@ typedef struct tb_thread_pool_string_array {
 
 typedef struct tb_thread_pool_string_array_array {
     int32_t length;
+    int32_t capacity;
     void** data;
     unsigned char* owned;
 } tb_thread_pool_string_array_array;

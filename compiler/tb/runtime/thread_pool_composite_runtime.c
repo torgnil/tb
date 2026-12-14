@@ -65,6 +65,7 @@ void* tb_thread_pool_bool_array_array_snapshot(void* raw_array) {
     }
     tb_thread_pool_bool_array_array* snapshot = (tb_thread_pool_bool_array_array*)tb_thread_pool_checked_malloc(sizeof(tb_thread_pool_bool_array_array));
     snapshot->length = source->length;
+    snapshot->capacity = source->length;
     snapshot->data = source->length > 0
         ? (void**)tb_thread_pool_checked_calloc((size_t)source->length, sizeof(void*))
         : NULL;
@@ -144,6 +145,7 @@ void* tb_thread_pool_string_array_array_snapshot(void* raw_array) {
     }
     tb_thread_pool_string_array_array* snapshot = (tb_thread_pool_string_array_array*)tb_thread_pool_checked_malloc(sizeof(tb_thread_pool_string_array_array));
     snapshot->length = source->length;
+    snapshot->capacity = source->length;
     snapshot->data = source->length > 0
         ? (void**)tb_thread_pool_checked_calloc((size_t)source->length, sizeof(void*))
         : NULL;
@@ -185,6 +187,7 @@ void* tb_thread_pool_int_array_array_snapshot(void* raw_array) {
     }
     tb_thread_pool_int_array_array* snapshot = (tb_thread_pool_int_array_array*)tb_thread_pool_checked_malloc(sizeof(tb_thread_pool_int_array_array));
     snapshot->length = source->length;
+    snapshot->capacity = source->length;
     snapshot->data = source->length > 0
         ? (void**)tb_thread_pool_checked_calloc((size_t)source->length, sizeof(void*))
         : NULL;
