@@ -2381,8 +2381,7 @@ bool record_array_cleanup_scalar_type(string type_name):
     type_name = normalize_llvm_type_name(type_name)
     return type_name == 'int' || type_name == 'bool' || type_name == 'num'
 
-# This is deliberately a closed proof over the small read-only IR vocabulary below.
-# In particular, a scalar result does not make forwarding, storage, or throwing safe.
+# Only accept operations that cannot retain an alias to the argument.
 bool consumer_array_identifier_is_parameter(ParsedFunction function_ir, string temp_name, string record_array_type):
     LinearInstruction identifier = lookup_temp_instruction(function_ir, temp_name)
     if (identifier.kind != 'value' || identifier.detail != 'identifier' || identifier.args.is_empty()):
@@ -2414,19 +2413,48 @@ bool record_field_is_unmanaged_scalar(ProgramIR program, string record_name, str
             return record_array_cleanup_scalar_type(field.type_name) && normalize_llvm_type_name(field.type_name) == normalize_llvm_type_name(result_type)
     return false
 
+# A managed return must explicitly copy the borrowed result before the
+# caller can release its array. Match the exact preparation and source.
+private bool record_array_return_is_snapshot(ParsedFunction consumer, string array_type, LinearInstruction prepare, string name):
+    if (prepare.args.length() != 1 || prepare.args[0] != name || temp_needs_backend_free(consumer, name)):
+        return false
+    LinearInstruction source = lookup_temp_instruction(consumer, name)
+    string result = normalize_llvm_type_name(consumer.return_type)
+    if (result == array_type):
+        return prepare.kind == 'prepare_return_record_array' && consumer_array_identifier_is_parameter(consumer, name, array_type)
+    if (result == array_item_type(array_type)):
+        return prepare.kind == 'prepare_return_borrowed_value' && consumer_index_is_parameter_record(consumer, name, array_type)
+    if (source.detail != 'field'):
+        return false
+    return (result == 'string' && prepare.kind == 'prepare_return_string') || (result == 'int[]' && prepare.kind == 'prepare_return_int_array')
+
 bool record_array_consumer_proves_non_escape(ProgramIR program, ParsedFunction consumer, string array_type):
     array_type = normalize_llvm_type_name(array_type)
     string record_name = record_name_from_type(array_item_type(array_type))
-    if (record_name == '' || !record_array_cleanup_scalar_type(consumer.return_type)):
-        return false
-    if (consumer.blocks.length() != 1):
+    if (record_name == '' || consumer.blocks.length() != 1):
         return false
     BlockIR block = consumer.blocks[0]
-    if (block.terminator.kind != 'return' || block.terminator.args.length() != 1):
+    if (block.terminator.args.length() != 1):
         return false
+    string return_temp = block.terminator.args[0]
+    bool snapshot = block.terminator.kind == 'return_owned'
+    if (!snapshot && (block.terminator.kind != 'return' || !record_array_cleanup_scalar_type(consumer.return_type))):
+        return false
+    bool prepared = false
     for (LinearInstruction op in block.instructions):
-        if (op.kind != 'value'):
+        if (prepared):
             return false
+        if (op.kind == 'assign_field'):
+            if (op.args.length() != 2 || !consumer_index_is_parameter_record(consumer, op.args[0], array_type)):
+                return false
+            if (!record_field_is_unmanaged_scalar(program, record_name, op.detail, lookup_temp_llvm_type(consumer, op.args[1]))):
+                return false
+            continue
+        if (op.kind != 'value'):
+            if (!snapshot || !record_array_return_is_snapshot(consumer, array_type, op, return_temp)):
+                return false
+            prepared = true
+            continue
         string result_type = normalize_llvm_type_name(op.result_type)
         if (op.detail == 'identifier'):
             if (op.args.is_empty()):
@@ -2449,7 +2477,10 @@ bool record_array_consumer_proves_non_escape(ProgramIR program, ParsedFunction c
             LinearInstruction base = lookup_temp_instruction(consumer, op.args[1])
             if (base.kind != 'value' || base.detail != 'index' || !consumer_index_is_parameter_record(consumer, base.lhs, array_type)):
                 return false
-            if (!record_field_is_unmanaged_scalar(program, record_name, op.args[0], result_type)):
+            if (op.lhs != return_temp || !snapshot):
+                if (!record_field_is_unmanaged_scalar(program, record_name, op.args[0], result_type)):
+                    return false
+            else if (result_type != 'string' && result_type != 'int[]'):
                 return false
         else if (op.detail == 'binary'):
             if (op.args.length() != 3):
@@ -2460,8 +2491,25 @@ bool record_array_consumer_proves_non_escape(ProgramIR program, ParsedFunction c
                 return false
         else:
             return false
-    string return_temp = block.terminator.args[0]
-    return normalize_llvm_type_name(lookup_temp_llvm_type(consumer, return_temp)) == normalize_llvm_type_name(consumer.return_type)
+    return prepared == snapshot && normalize_llvm_type_name(lookup_temp_llvm_type(consumer, return_temp)) == normalize_llvm_type_name(consumer.return_type)
+
+# Accept one forwarding step only. The target must pass the same closed
+# check itself, so recursive calls and further forwarding are excluded.
+private bool record_array_scalar_forwarder(ProgramIR program, ParsedFunction consumer, string array_type):
+    if (consumer.params.length() != 1 || consumer.blocks.length() != 1 || !record_array_cleanup_scalar_type(consumer.return_type)):
+        return false
+    BlockIR block = consumer.blocks[0]
+    if (block.instructions.length() != 2 || block.terminator.kind != 'return' || block.terminator.args.length() != 1):
+        return false
+    LinearInstruction call = block.instructions[1]
+    if (call.kind != 'value' || (call.detail != 'call' && call.detail != 'method-call') || call.args.length() != 2 || call.lhs != block.terminator.args[0]):
+        return false
+    if (call.args[1] != block.instructions[0].lhs || !consumer_array_identifier_is_parameter(consumer, call.args[1], array_type)):
+        return false
+    ParsedFunction target = lookup_named_function_decl(program, call.args[0])
+    if (target.header == '' || target.params.length() != 1 || normalize_llvm_type_name(target.params[0].type_name) != array_type || target.return_type != consumer.return_type):
+        return false
+    return record_array_consumer_proves_non_escape(program, target, array_type)
 
 bool producer_scalar_argument_type(string type_name):
     type_name = normalize_llvm_type_name(type_name)
@@ -2638,7 +2686,7 @@ private bool record_array_call_temporary_is_releasable(ProgramIR program, Parsed
     # Generated field projections copy scalar fields into an independent array.
     if (call_name.starts_with('record.project.') && consumer.params.length() == 1):
         return true
-    if (!record_array_consumer_proves_non_escape(program, consumer, array_type)):
+    if (!record_array_consumer_proves_non_escape(program, consumer, array_type) && !record_array_scalar_forwarder(program, consumer, array_type)):
         return false
     return fresh_record_array_literal(program, caller, argument_temp, array_type) || record_array_producer_literal_is_owned(program, caller, argument_temp, array_type)
 
