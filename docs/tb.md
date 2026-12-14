@@ -758,7 +758,10 @@ Process execution
   or empty executable name raises `run_process: empty command`; an empty
   working directory raises `run_process_in_directory: empty working directory`.
   Spawn, input staging (when supplied), or capture failure raises
-  `run_process: unable to run <executable>`. Result strings are owned through
+  `run_process: unable to run <executable>`. Each output stream must fit in
+  a tb string, including space for its header and terminator. If a capture
+  buffer cannot grow, the runtime discards both partial streams and reports
+  a capture failure. Result strings are owned through
   ordinary record field lifetime rules. This synchronous API has no streaming
   input. Input and captured output are text in tb strings; embedded NUL bytes
   cannot be represented.

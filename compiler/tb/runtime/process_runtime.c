@@ -20,6 +20,49 @@
 #include <time.h>
 #include <unistd.h>
 
+#else
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+#endif
+
+/* tb_string_new reserves 24 header bytes and one trailing NUL. The
+   capture buffer itself needs just the payload and NUL. */
+static int tb_process_reserve_capture(char **data, size_t *capacity,
+                                      size_t length, size_t extra) {
+    const size_t max_length = SIZE_MAX < INT64_MAX ? SIZE_MAX - 25 : INT64_MAX - 25;
+    if (length > max_length || extra > max_length - length) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    size_t needed = length + extra + 1;
+    if (needed <= *capacity) {
+        return 0;
+    }
+    size_t next = *capacity == 0 ? 4096 : *capacity;
+    while (next < needed) {
+        if (next > (max_length + 1) / 2) {
+            next = needed;
+            break;
+        }
+        next *= 2;
+    }
+    char *grown = realloc(*data, next);
+    if (grown == NULL) {
+        errno = ENOMEM;
+        return -1;
+    }
+    *data = grown;
+    *capacity = next;
+    return 0;
+}
+
+#ifndef _WIN32
 extern char **environ;
 
 #define TB_PROCESS_TIMED_DRAIN_BUDGET (256U * 1024U)
@@ -81,28 +124,9 @@ static int tb_process_add_chdir(posix_spawn_file_actions_t *actions,
 
 static int tb_process_buffer_append(tb_process_buffer *buffer,
                                     const char *data, size_t length) {
-    if (buffer->length == SIZE_MAX ||
-        length > SIZE_MAX - buffer->length - 1) {
-        errno = EOVERFLOW;
+    if (tb_process_reserve_capture(&buffer->data, &buffer->capacity,
+                                   buffer->length, length) != 0) {
         return -1;
-    }
-    size_t needed = buffer->length + length + 1;
-    if (needed > buffer->capacity) {
-        size_t capacity = buffer->capacity == 0 ? 4096 : buffer->capacity;
-        while (capacity < needed) {
-            if (capacity > SIZE_MAX / 2) {
-                capacity = needed;
-                break;
-            }
-            capacity *= 2;
-        }
-        char *grown = (char *)realloc(buffer->data, capacity);
-        if (grown == NULL) {
-            errno = ENOMEM;
-            return -1;
-        }
-        buffer->data = grown;
-        buffer->capacity = capacity;
     }
     memcpy(buffer->data + buffer->length, data, length);
     buffer->length += length;
@@ -628,14 +652,6 @@ done:
 
 #else
 
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <errno.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
-#include <wchar.h>
-
 typedef struct {
     char *data;
     size_t length;
@@ -793,18 +809,9 @@ static int tb_process_read_capture(tb_windows_capture *capture) {
         return 1;
     }
     DWORD amount = available > 65536 ? 65536 : available;
-    if (capture->length > SIZE_MAX - amount - 1) {
+    if (tb_process_reserve_capture(&capture->data, &capture->capacity,
+                                   capture->length, amount) != 0) {
         return 0;
-    }
-    size_t needed = capture->length + amount + 1;
-    if (needed > capture->capacity) {
-        size_t capacity = needed <= SIZE_MAX / 2 ? needed * 2 : needed;
-        char *grown = realloc(capture->data, capacity);
-        if (!grown) {
-            return 0;
-        }
-        capture->data = grown;
-        capture->capacity = capacity;
     }
     DWORD read = 0;
     if (!ReadFile(capture->read_end, capture->data + capture->length, amount, &read, NULL)) {
