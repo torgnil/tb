@@ -28,6 +28,32 @@ void tb_directory_list_free(char **names, int64_t count) {
     free(names);
 }
 
+/* Both owned results and borrowed pending paths use the tb array limit.
+   The caller retains ownership of the entry if growing the table fails. */
+static int tb_directory_append(char ***entries, size_t *count, size_t *capacity,
+                               char *entry) {
+    const size_t max_slots = SIZE_MAX / sizeof(**entries);
+    const size_t limit = max_slots < INT32_MAX ? max_slots : INT32_MAX;
+    if (*count >= limit) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    if (*count == *capacity) {
+        size_t next = *capacity == 0 ? 8 :
+                      *capacity > limit / 2 ? limit : *capacity * 2;
+        char **grown = realloc(*entries, next * sizeof(**entries));
+        if (grown == NULL) {
+            errno = ENOMEM;
+            return -1;
+        }
+        *entries = grown;
+        *capacity = next;
+    }
+    (*entries)[*count] = entry;
+    *count += 1;
+    return 0;
+}
+
 int tb_directory_list(const char *path, char ***names_out, int64_t *count_out) {
     if (path == NULL || names_out == NULL || count_out == NULL) {
         errno = EINVAL;
@@ -61,12 +87,6 @@ int tb_directory_list(const char *path, char ***names_out, int64_t *count_out) {
             continue;
         }
 
-        if (count >= (size_t)INT32_MAX) {
-            failure = 1;
-            failure_errno = EOVERFLOW;
-            break;
-        }
-
         size_t name_length = strlen(entry->d_name);
         if (name_length == SIZE_MAX) {
             failure = 1;
@@ -81,26 +101,12 @@ int tb_directory_list(const char *path, char ***names_out, int64_t *count_out) {
         }
         memcpy(name_copy, entry->d_name, name_length + 1);
 
-        if (count == capacity) {
-            size_t new_capacity = capacity == 0 ? 8 : capacity * 2;
-            if (new_capacity < capacity || new_capacity > SIZE_MAX / sizeof(*names)) {
-                free(name_copy);
-                failure = 1;
-                failure_errno = EOVERFLOW;
-                break;
-            }
-            char **grown_names = (char **)realloc(names, new_capacity * sizeof(*names));
-            if (grown_names == NULL) {
-                free(name_copy);
-                failure = 1;
-                failure_errno = ENOMEM;
-                break;
-            }
-            names = grown_names;
-            capacity = new_capacity;
+        if (tb_directory_append(&names, &count, &capacity, name_copy) != 0) {
+            failure_errno = errno;
+            free(name_copy);
+            failure = 1;
+            break;
         }
-        names[count] = name_copy;
-        count += 1;
     }
 
     if (closedir(directory) != 0 && !failure) {
@@ -148,63 +154,6 @@ static char *tb_directory_join_path(const char *directory, const char *name) {
     }
     memcpy(joined_path + directory_length + separator_length, name, name_length + 1);
     return joined_path;
-}
-
-static int tb_directory_append_path(char ***paths, size_t *count, size_t *capacity,
-                                    char *path) {
-    if (*count >= (size_t)INT32_MAX) {
-        errno = EOVERFLOW;
-        return -1;
-    }
-    if (*count == *capacity) {
-        size_t new_capacity = *capacity == 0 ? 8 : *capacity * 2;
-        if (new_capacity < *capacity || new_capacity > (size_t)INT32_MAX) {
-            new_capacity = (size_t)INT32_MAX;
-        }
-        if (new_capacity <= *capacity || new_capacity > SIZE_MAX / sizeof(**paths)) {
-            errno = EOVERFLOW;
-            return -1;
-        }
-        char **grown_paths = (char **)realloc(*paths, new_capacity * sizeof(**paths));
-        if (grown_paths == NULL) {
-            errno = ENOMEM;
-            return -1;
-        }
-        *paths = grown_paths;
-        *capacity = new_capacity;
-    }
-    (*paths)[*count] = path;
-    *count += 1;
-    return 0;
-}
-
-static int tb_directory_push_pending(char ***directories, size_t *count,
-                                     size_t *capacity, char *directory) {
-    if (*count >= (size_t)INT32_MAX) {
-        errno = EOVERFLOW;
-        return -1;
-    }
-    if (*count == *capacity) {
-        size_t new_capacity = *capacity == 0 ? 8 : *capacity * 2;
-        if (new_capacity < *capacity || new_capacity > (size_t)INT32_MAX) {
-            new_capacity = (size_t)INT32_MAX;
-        }
-        if (new_capacity <= *capacity || new_capacity > SIZE_MAX / sizeof(**directories)) {
-            errno = EOVERFLOW;
-            return -1;
-        }
-        char **grown_directories = (char **)realloc(*directories,
-                                                   new_capacity * sizeof(**directories));
-        if (grown_directories == NULL) {
-            errno = ENOMEM;
-            return -1;
-        }
-        *directories = grown_directories;
-        *capacity = new_capacity;
-    }
-    (*directories)[*count] = directory;
-    *count += 1;
-    return 0;
 }
 
 int tb_directory_walk(const char *path, char ***paths_out, int64_t *count_out) {
@@ -271,15 +220,14 @@ int tb_directory_walk(const char *path, char ***paths_out, int64_t *count_out) {
             int descend = S_ISDIR(metadata.st_mode);
 #endif
 
-            if (tb_directory_append_path(&paths, &path_count, &path_capacity,
-                                         child_path) != 0) {
+            if (tb_directory_append(&paths, &path_count, &path_capacity, child_path) != 0) {
                 failure_errno = errno;
                 free(child_path);
                 goto failure;
             }
             if (descend &&
-                tb_directory_push_pending(&pending_directories, &pending_count,
-                                          &pending_capacity, child_path) != 0) {
+                tb_directory_append(&pending_directories, &pending_count,
+                                    &pending_capacity, child_path) != 0) {
                 failure_errno = errno;
                 goto failure;
             }

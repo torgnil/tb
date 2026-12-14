@@ -773,7 +773,9 @@ Core IO and string helpers
 - list_dir(path: string) -> string[]
   - Return a fresh owned array with the immediate entry names, including hidden
     files and subdirectories, sorted in bytewise lexicographic order. The result
-    excludes `.` and `..` and does not recurse. Open, read, or close failures raise
+    excludes `.` and `..` and does not recurse. The result is limited to
+    2,147,483,647 entries. Open, read, close, size overflow, or allocation
+    failures while collecting names raise
     `list_dir: unable to read <path>`; partial results are discarded. A
     same-named user function does not replace this builtin. It uses the host's
     POSIX directory APIs.
@@ -781,7 +783,8 @@ Core IO and string helpers
 - walk_dir(path: string) -> string[]
   - Return a fresh owned array containing every descendant path, including
     files, directories, hidden entries, and symlinks, sorted in bytewise
-    lexicographic order. The supplied root is not included. Child names are
+    lexicographic order. The result is limited to 2,147,483,647 entries.
+    The supplied root is not included. Child names are
     joined with one `/` at the root boundary; other spelling in the supplied
     root is retained. A root symlink is opened normally, while symlinks found
     below the root are listed but not traversed. Open, read, metadata, close,
