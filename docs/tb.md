@@ -841,7 +841,8 @@ Core IO and string helpers
 
 - read_file(path: string) -> string
   - Read the entire file contents at runtime and return them as one string.
-  - The reader grows a private string buffer as it reads.
+  - The reader reuses a private buffer across lines, normally doubling its
+    capacity when needed. The returned string can retain unused capacity.
   - If reading stops before EOF, including when the line buffer cannot grow,
     or closing the file fails, the reader discards the partial text and
     raises `read_file: unable to read <path>`.
