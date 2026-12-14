@@ -2387,7 +2387,10 @@ bool consumer_array_identifier_is_parameter(ParsedFunction function_ir, string t
     LinearInstruction identifier = lookup_temp_instruction(function_ir, temp_name)
     if (identifier.kind != 'value' || identifier.detail != 'identifier' || identifier.args.is_empty()):
         return false
-    return identifier.args[0] == function_ir.params[0].name && normalize_llvm_type_name(identifier.result_type) == record_array_type
+    for (BindingIR param in function_ir.params):
+        if (identifier.args[0] == param.name && normalize_llvm_type_name(param.type_name) == record_array_type):
+            return normalize_llvm_type_name(identifier.result_type) == record_array_type
+    return false
 
 bool consumer_index_is_parameter_record(ParsedFunction function_ir, string temp_name, string record_array_type):
     LinearInstruction index = lookup_temp_instruction(function_ir, temp_name)
@@ -2398,7 +2401,8 @@ bool consumer_index_is_parameter_record(ParsedFunction function_ir, string temp_
     if (!consumer_array_identifier_is_parameter(function_ir, index.args[0], record_array_type)):
         return false
     LinearInstruction index_value = lookup_temp_instruction(function_ir, index.args[1])
-    return index_value.kind == 'value' && index_value.detail == 'int' && index_value.args.length() == 1 && normalize_llvm_type_name(index_value.result_type) == 'int'
+    # The consumer proof checks every identifier against the parameter list.
+    return index_value.kind == 'value' && (index_value.detail == 'int' || index_value.detail == 'identifier') && normalize_llvm_type_name(index_value.result_type) == 'int'
 
 bool record_field_is_unmanaged_scalar(ProgramIR program, string record_name, string field_name, string result_type):
     RecordDeclIR record_decl = lookup_record_decl(program, record_name)
@@ -2413,9 +2417,7 @@ bool record_field_is_unmanaged_scalar(ProgramIR program, string record_name, str
 bool record_array_consumer_proves_non_escape(ProgramIR program, ParsedFunction consumer, string array_type):
     array_type = normalize_llvm_type_name(array_type)
     string record_name = record_name_from_type(array_item_type(array_type))
-    if (record_name == '' || consumer.params.length() != 1):
-        return false
-    if (normalize_llvm_type_name(consumer.params[0].type_name) != array_type || !record_array_cleanup_scalar_type(consumer.return_type)):
+    if (record_name == '' || !record_array_cleanup_scalar_type(consumer.return_type)):
         return false
     if (consumer.blocks.length() != 1):
         return false
@@ -2429,7 +2431,11 @@ bool record_array_consumer_proves_non_escape(ProgramIR program, ParsedFunction c
         if (op.detail == 'identifier'):
             if (op.args.is_empty()):
                 return false
-            if (op.args[0] != consumer.params[0].name || result_type != array_type):
+            bool matches_parameter = false
+            for (BindingIR param in consumer.params):
+                if (param.name == op.args[0] && normalize_llvm_type_name(param.type_name) == result_type):
+                    matches_parameter = true
+            if (!matches_parameter):
                 return false
         else if (op.detail == 'int'):
             if (op.args.length() != 1 || result_type != 'int'):
@@ -2596,25 +2602,45 @@ bool record_array_producer_literal_is_owned(ProgramIR program, ParsedFunction ca
         return false
     return true
 
-bool record_array_call_temporary_is_releasable(ProgramIR program, ParsedFunction caller, string call_name, string[] call_args, int first_arg_index, string call_result_temp):
-    int call_meta_index = lookup_call_meta_index(call_name)
-    if (call_meta_index < 0 || call_meta_index >= program.functions.length() || call_args.length() - first_arg_index != 1):
+# An inline literal owns its freshly constructed records. Require a single
+# use of each constructor result so no other expression retains the slot.
+private bool fresh_record_array_literal(ProgramIR program, ParsedFunction caller, string name, string array_type):
+    LinearInstruction array = lookup_temp_instruction(caller, name)
+    if (array.kind != 'value' || array.detail != 'array' || array.ownership_mode != 'owned'):
         return false
+    string record_name = record_name_from_type(array_item_type(array_type))
+    for (string item in array.args):
+        LinearInstruction element = lookup_temp_instruction(caller, item)
+        if (element.kind != 'value' || element.detail != 'call' || element.args.is_empty() || element.args[0] != record_name):
+            return false
+        if (lookup_named_function_decl(program, record_name).header != '' || lookup_record_decl(program, record_name).header == ''):
+            return false
+        if (!temp_needs_backend_free(caller, item) || !temp_is_query_only_use_in_producing_block(caller, item, name)):
+            return false
+    return true
+
+private bool record_array_call_temporary_is_releasable(ProgramIR program, ParsedFunction caller, string call_name, string argument_temp, int parameter_index, string call_result_temp):
     ParsedFunction consumer = lookup_named_function_decl(program, call_name)
-    if (consumer.header == ''):
+    if (consumer.header == '' || parameter_index >= consumer.params.length()):
         return false
-    string argument_temp = call_args[first_arg_index]
     string array_type = normalize_llvm_type_name(lookup_temp_llvm_type(caller, argument_temp))
-    if (!temp_is_record_array(caller, argument_temp) || !temp_needs_backend_free(caller, argument_temp) || temp_is_moved(caller, argument_temp)):
+    if (normalize_llvm_type_name(consumer.params[parameter_index].type_name) != array_type):
+        return false
+    int index = 0
+    for (BindingIR param in consumer.params):
+        if (index != parameter_index && !record_array_cleanup_scalar_type(param.type_name)):
+            return false
+        index += 1
+    if (!temp_needs_backend_free(caller, argument_temp) || temp_is_moved(caller, argument_temp)):
         return false
     if (call_result_temp == '' || !temp_is_query_only_use_in_producing_block(caller, argument_temp, call_result_temp)):
         return false
     # Generated field projections copy scalar fields into an independent array.
-    if (call_name.starts_with('record.project.')):
+    if (call_name.starts_with('record.project.') && consumer.params.length() == 1):
         return true
-    if (!record_array_consumer_proves_non_escape(program, consumer, array_type) || !record_array_producer_literal_is_owned(program, caller, argument_temp, array_type)):
+    if (!record_array_consumer_proves_non_escape(program, consumer, array_type)):
         return false
-    return true
+    return fresh_record_array_literal(program, caller, argument_temp, array_type) || record_array_producer_literal_is_owned(program, caller, argument_temp, array_type)
 
 void validate_named_user_call_arguments(ProgramIR program, ParsedFunction caller, string call_name, string[] call_args, int first_arg_index):
     int call_meta_index = lookup_call_meta_index(call_name)
@@ -2654,7 +2680,7 @@ private void guard_partial_expression(ParsedFunction function_ir, LinearInstruct
                 guarded.push(name.substring(0))
         index += 1
 
-private string[] user_call_managed_argument_cleanup(ProgramIR program, ParsedFunction function_ir, string call_name, string[] call_args, int first_arg_index, bool direct_named_call, string call_result_temp, string[] guarded):
+private string[] user_call_managed_argument_cleanup(ProgramIR program, ParsedFunction function_ir, string call_name, string[] call_args, int first_arg_index, string call_result_temp, string[] guarded):
     int call_meta_index = lookup_call_meta_index(call_name)
     if (call_meta_index < 0 || call_meta_index >= program.functions.length()):
         return []
@@ -2672,10 +2698,9 @@ private string[] user_call_managed_argument_cleanup(ProgramIR program, ParsedFun
             string arg_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, temp_name))
             bool record_array = temp_is_record_array(function_ir, temp_name)
             bool supported_managed = supports_argument_cleanup(arg_type)
-            if (record_array && direct_named_call && record_array_call_temporary_is_releasable(program, function_ir, call_name, call_args, first_arg_index, call_result_temp)):
-                lines.push(emit_backend_release_ptr(arg_type, temp_ref(temp_name)))
-                released_temps.push(temp_name)
-            else if (supported_managed && temp_needs_backend_free(function_ir, temp_name)):
+            if (record_array):
+                supported_managed = record_array_call_temporary_is_releasable(program, function_ir, call_name, temp_name, index - first_arg_index, call_result_temp)
+            if (supported_managed && temp_needs_backend_free(function_ir, temp_name)):
                 string release = emit_backend_release_ptr(arg_type, temp_ref(temp_name))
                 lines.push(release)
                 released_temps.push(temp_name)
@@ -2717,8 +2742,8 @@ private string begin_argument_guard(string stem, string release):
 private string end_argument_guard(string stem):
     return '  store ptr %' + stem + '.handler, ptr ' + exception_handler_symbol() + '\n  call void @llvm.stackrestore.p0(ptr %' + stem + '.saved)'
 
-string append_user_call_managed_argument_releases(ProgramIR program, ParsedFunction function_ir, string call_name, string[] call_args, int first_arg_index, string call_line, bool direct_named_call, string call_result_temp, string[] guarded):
-    string[] cleanup = user_call_managed_argument_cleanup(program, function_ir, call_name, call_args, first_arg_index, direct_named_call, call_result_temp, guarded)
+string append_user_call_managed_argument_releases(ProgramIR program, ParsedFunction function_ir, string call_name, string[] call_args, int first_arg_index, string call_line, string call_result_temp, string[] guarded):
+    string[] cleanup = user_call_managed_argument_cleanup(program, function_ir, call_name, call_args, first_arg_index, call_result_temp, guarded)
     if (cleanup.is_empty()):
         return call_line
     return call_line + '\n' + join_llvm_strings(cleanup, '\n')
@@ -7468,7 +7493,7 @@ string emit_call_value_instruction_core(ProgramIR program, ParsedFunction functi
         if (LLVM_USER_CALL_STATS_ACTIVE != 0):
             LLVM_USER_CALL_VOID_LINE_BYTES += line.length()
         record_llvm_user_call_stats(op.args.length() - 1, param_count, true, false, line.length())
-        return append_user_call_managed_argument_releases(program, function_ir, call_name, op.args, 1, line, true, op.lhs, guarded)
+        return append_user_call_managed_argument_releases(program, function_ir, call_name, op.args, 1, line, op.lhs, guarded)
     if (LLVM_USER_CALL_STATS_ACTIVE != 0):
         LLVM_USER_CALL_TEMP_REF_CALLS += 1
         LLVM_USER_CALL_NONVOID_LHS_TEMP_REF_CALLS += 1
@@ -7477,7 +7502,7 @@ string emit_call_value_instruction_core(ProgramIR program, ParsedFunction functi
     if (LLVM_USER_CALL_STATS_ACTIVE != 0):
         LLVM_USER_CALL_NONVOID_LINE_BYTES += line.length()
     record_llvm_user_call_stats(op.args.length() - 1, param_count, false, false, line.length())
-    return append_user_call_managed_argument_releases(program, function_ir, call_name, op.args, 1, line, true, op.lhs, guarded)
+    return append_user_call_managed_argument_releases(program, function_ir, call_name, op.args, 1, line, op.lhs, guarded)
 
 string emit_call_value_instruction(ProgramIR program, ParsedFunction function_ir, LinearInstruction op, string[] guarded):
     if (LLVM_BACKEND_PROFILE_ACTIVE != 0):
@@ -8748,9 +8773,9 @@ string emit_method_call_value_instruction_core(ProgramIR program, ParsedFunction
         index += 1
     if (normalize_llvm_type_name(result_type) == 'void'):
         string void_line = '  call void @' + op.args[0] + '(' + join_llvm_strings(args, ', ') + ')'
-        return append_user_call_managed_argument_releases(program, function_ir, op.args[0], op.args, 1, void_line, false, op.lhs, guarded)
+        return append_user_call_managed_argument_releases(program, function_ir, op.args[0], op.args, 1, void_line, op.lhs, guarded)
     string call_line = '  ' + lhs + ' = call ' + llvm_type(result_type) + ' @' + op.args[0] + '(' + join_llvm_strings(args, ', ') + ')'
-    return append_user_call_managed_argument_releases(program, function_ir, op.args[0], op.args, 1, call_line, false, op.lhs, guarded)
+    return append_user_call_managed_argument_releases(program, function_ir, op.args[0], op.args, 1, call_line, op.lhs, guarded)
 
 string emit_method_call_value_instruction(ProgramIR program, ParsedFunction function_ir, LinearInstruction op, string[] guarded):
     if (LLVM_BACKEND_PROFILE_ACTIVE != 0):
