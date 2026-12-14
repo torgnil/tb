@@ -712,12 +712,15 @@ static wchar_t *tb_process_command(const char *const *arguments, int32_t count) 
             return NULL;
         }
         size_t length = wcslen(arg);
-        if (capacity - used < 4 || length > (capacity - used - 4) / 2) {
+        /* Reserve the separator, both quotes and the final NUL. */
+        size_t overhead = i ? 4 : 3;
+        if (capacity - used < overhead || length > capacity - used - overhead) {
             free(arg);
             free(command);
             errno = E2BIG;
             return NULL;
         }
+        size_t spare = capacity - used - overhead - length;
         if (i) {
             command[used++] = L' ';
         }
@@ -729,7 +732,17 @@ static wchar_t *tb_process_command(const char *const *arguments, int32_t count) 
                 ++slashes;
                 continue;
             }
-            size_t escaped = (ch == L'"' || ch == L'\0') ? slashes * 2 : slashes;
+            /* Only quotes and trailing backslashes expand the argument. */
+            size_t extra = (ch == L'"' || ch == L'\0') ? slashes : 0;
+            size_t required = extra + (ch == L'"');
+            if (required > spare) {
+                free(arg);
+                free(command);
+                errno = E2BIG;
+                return NULL;
+            }
+            spare -= required;
+            size_t escaped = slashes + extra;
             for (size_t k = 0; k < escaped; ++k) {
                 command[used++] = L'\\';
             }

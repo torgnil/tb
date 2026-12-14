@@ -732,8 +732,11 @@ Process execution
   `run_process_with_input_and_timeout(argv, input, timeout_ms)`, and
   `run_process_in_directory_with_timeout(argv, working_directory, timeout_ms)`.
   Each executes the argument vector directly without a shell and searches
-  caller's `PATH`, capturing stdout and stderr separately. Existing forms
-  inherit the caller's environment. The environment form replaces it with the
+  caller's `PATH`, capturing stdout and stderr separately. On Windows, the
+  quoted command line must fit in 32,767 UTF-16 code units, including spaces,
+  escape characters and the terminating NUL.
+
+  By default the child inherits the caller's environment. The environment form replaces it with the
   supplied `NAME=VALUE` entries; use unique names. A supplied `PATH` is visible
   to the child but does not change executable lookup for that invocation.
   Calls without supplied input inherit stdin, while the input forms supply the
