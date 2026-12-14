@@ -2428,6 +2428,37 @@ private bool record_array_return_is_snapshot(ParsedFunction consumer, string arr
         return false
     return (result == 'string' && prepare.kind == 'prepare_return_string') || (result == 'int[]' && prepare.kind == 'prepare_return_int_array')
 
+# A managed store copies a borrowed field before releasing the old value,
+# or transfers a fresh literal. Match release, optional move and store as
+# one operation on the same indexed parameter record.
+private int record_array_replacement_size(ProgramIR program, ParsedFunction consumer, string array_type, int index):
+    LinearInstruction[] ops = consumer.blocks[0].instructions
+    LinearInstruction release = ops[index]
+    if (release.args.length() != 1 || index + 1 >= ops.length()):
+        return 0
+    if (!consumer_index_is_parameter_record(consumer, release.args[0], array_type)):
+        return 0
+    RecordDeclIR decl = lookup_record_decl(program, record_name_from_type(array_item_type(array_type)))
+    string field_type = normalize_llvm_type_name(record_field_binding(decl, release.detail).type_name)
+    if (field_type != 'string' && field_type != 'int[]'):
+        return 0
+    bool moved = ops[index + 1].kind == 'move_temp'
+    int size = moved ? 3 : 2
+    if (index + size > ops.length()):
+        return 0
+    LinearInstruction store = ops[index + size - 1]
+    if (store.kind != 'assign_field' || store.args.length() != 2 || store.detail != release.detail || store.args[0] != release.args[0]):
+        return 0
+    LinearInstruction source = lookup_temp_instruction(consumer, store.args[1])
+    if (source.kind != 'value' || normalize_llvm_type_name(source.result_type) != field_type):
+        return 0
+    if (moved):
+        if (ops[index + 1].args.length() != 1 || ops[index + 1].args[0] != source.lhs || source.detail != 'array' || !temp_needs_backend_free(consumer, source.lhs)):
+            return 0
+    else if (source.detail != 'field' && source.detail != 'string'):
+        return 0
+    return size
+
 bool record_array_consumer_proves_non_escape(ProgramIR program, ParsedFunction consumer, string array_type):
     array_type = normalize_llvm_type_name(array_type)
     string record_name = record_name_from_type(array_item_type(array_type))
@@ -2441,9 +2472,18 @@ bool record_array_consumer_proves_non_escape(ProgramIR program, ParsedFunction c
     if (!snapshot && (block.terminator.kind != 'return' || !record_array_cleanup_scalar_type(consumer.return_type))):
         return false
     bool prepared = false
-    for (LinearInstruction op in block.instructions):
+    int index = 0
+    while (index < block.instructions.length()):
         if (prepared):
             return false
+        LinearInstruction op = block.instructions[index]
+        if (op.kind == 'release_field'):
+            int size = record_array_replacement_size(program, consumer, array_type, index)
+            if (size == 0):
+                return false
+            index += size
+            continue
+        index += 1
         if (op.kind == 'assign_field'):
             if (op.args.length() != 2 || !consumer_index_is_parameter_record(consumer, op.args[0], array_type)):
                 return false
@@ -2468,6 +2508,15 @@ bool record_array_consumer_proves_non_escape(ProgramIR program, ParsedFunction c
         else if (op.detail == 'int'):
             if (op.args.length() != 1 || result_type != 'int'):
                 return false
+        else if (op.detail == 'string'):
+            if (result_type != 'string'):
+                return false
+        else if (op.detail == 'array'):
+            if (result_type != 'int[]' || !temp_needs_backend_free(consumer, op.lhs)):
+                return false
+            for (string element in op.args):
+                if (normalize_llvm_type_name(lookup_temp_llvm_type(consumer, element)) != 'int'):
+                    return false
         else if (op.detail == 'index'):
             if (op.args.length() != 2 || result_type != array_item_type(array_type) || !consumer_index_is_parameter_record(consumer, op.lhs, array_type)):
                 return false
@@ -2477,10 +2526,7 @@ bool record_array_consumer_proves_non_escape(ProgramIR program, ParsedFunction c
             LinearInstruction base = lookup_temp_instruction(consumer, op.args[1])
             if (base.kind != 'value' || base.detail != 'index' || !consumer_index_is_parameter_record(consumer, base.lhs, array_type)):
                 return false
-            if (op.lhs != return_temp || !snapshot):
-                if (!record_field_is_unmanaged_scalar(program, record_name, op.args[0], result_type)):
-                    return false
-            else if (result_type != 'string' && result_type != 'int[]'):
+            if (result_type != 'string' && result_type != 'int[]' && !record_field_is_unmanaged_scalar(program, record_name, op.args[0], result_type)):
                 return false
         else if (op.detail == 'binary'):
             if (op.args.length() != 3):
@@ -2493,23 +2539,36 @@ bool record_array_consumer_proves_non_escape(ProgramIR program, ParsedFunction c
             return false
     return prepared == snapshot && normalize_llvm_type_name(lookup_temp_llvm_type(consumer, return_temp)) == normalize_llvm_type_name(consumer.return_type)
 
-# Accept one forwarding step only. The target must pass the same closed
-# check itself, so recursive calls and further forwarding are excluded.
-private bool record_array_scalar_forwarder(ProgramIR program, ParsedFunction consumer, string array_type):
+private string record_array_forward_target(ParsedFunction consumer, string array_type):
     if (consumer.params.length() != 1 || consumer.blocks.length() != 1 || !record_array_cleanup_scalar_type(consumer.return_type)):
-        return false
+        return ''
     BlockIR block = consumer.blocks[0]
     if (block.instructions.length() != 2 || block.terminator.kind != 'return' || block.terminator.args.length() != 1):
-        return false
+        return ''
     LinearInstruction call = block.instructions[1]
     if (call.kind != 'value' || (call.detail != 'call' && call.detail != 'method-call') || call.args.length() != 2 || call.lhs != block.terminator.args[0]):
-        return false
+        return ''
     if (call.args[1] != block.instructions[0].lhs || !consumer_array_identifier_is_parameter(consumer, call.args[1], array_type)):
-        return false
-    ParsedFunction target = lookup_named_function_decl(program, call.args[0])
-    if (target.header == '' || target.params.length() != 1 || normalize_llvm_type_name(target.params[0].type_name) != array_type || target.return_type != consumer.return_type):
-        return false
-    return record_array_consumer_proves_non_escape(program, target, array_type)
+        return ''
+    return call.args[0].substring(0)
+
+# Follow only wrappers whose entire body forwards the sole parameter.
+# Track names so recursive wrappers cannot loop during compilation.
+private bool record_array_scalar_forwarder(ProgramIR program, ParsedFunction consumer, string array_type):
+    string name = record_array_forward_target(consumer, array_type)
+    string[] seen = []
+    while (name != ''):
+        for (string prior in seen):
+            if (prior == name):
+                return false
+        seen.push(name.substring(0))
+        ParsedFunction target = lookup_named_function_decl(program, name)
+        if (target.header == '' || target.params.length() != 1 || normalize_llvm_type_name(target.params[0].type_name) != array_type || target.return_type != consumer.return_type):
+            return false
+        if (record_array_consumer_proves_non_escape(program, target, array_type)):
+            return true
+        name = record_array_forward_target(target, array_type)
+    return false
 
 bool producer_scalar_argument_type(string type_name):
     type_name = normalize_llvm_type_name(type_name)
