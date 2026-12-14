@@ -1,4 +1,4 @@
-%tb_bootstrap_bool_array = type { i32, ptr }
+%tb_bootstrap_bool_array = type { i32, i32, ptr }
 define private ptr @tb_bootstrap_bool_array_new(i32 %len) {
 entry:
   %len.negative = icmp slt i32 %len, 0
@@ -31,7 +31,9 @@ initialize:
   %initialized.data = phi ptr [ null, %initialize.empty ], [ %data, %initialize.data ]
   %len.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 0
   store i32 %len, ptr %len.ptr
-  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 1
+  %cap.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 1
+  store i32 %len, ptr %cap.ptr
+  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 2
   store ptr %initialized.data, ptr %data.ptr
   ret ptr %array
 }
@@ -56,7 +58,7 @@ empty:
   ret i1 false
 pop:
   %last.index = sub i32 %len, 1
-  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 1
+  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 2
   %data = load ptr, ptr %data.ptr
   %slot = getelementptr inbounds i8, ptr %data, i32 %last.index
   %value.byte = load i8, ptr %slot
@@ -68,12 +70,21 @@ pop:
 define private ptr @tb_grow_bool_array(ptr %array, i32 %len) {
 entry:
   %full = icmp eq i32 %len, 2147483647
-  br i1 %full, label %fail, label %resize
-resize:
-  %new.len = add i32 %len, 1
-  %bytes = zext i32 %new.len to i64
-  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 1
+  br i1 %full, label %fail, label %check.capacity
+check.capacity:
+  %cap.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 1
+  %cap = load i32, ptr %cap.ptr
+  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 2
   %old.data = load ptr, ptr %data.ptr
+  %fits = icmp ult i32 %len, %cap
+  br i1 %fits, label %append, label %resize
+resize:
+  %empty = icmp eq i32 %cap, 0
+  %large = icmp ugt i32 %cap, 1073741823
+  %twice = shl i32 %cap, 1
+  %bounded = select i1 %large, i32 2147483647, i32 %twice
+  %new.cap = select i1 %empty, i32 8, i32 %bounded
+  %bytes = zext i32 %new.cap to i64
   %data = call ptr @realloc(ptr %old.data, i64 %bytes)
   %failed = icmp eq ptr %data, null
   br i1 %failed, label %fail, label %commit
@@ -82,8 +93,13 @@ fail:
   unreachable
 commit:
   store ptr %data, ptr %data.ptr
+  store i32 %new.cap, ptr %cap.ptr
+  br label %append
+append:
+  %slots = phi ptr [%old.data, %check.capacity], [%data, %commit]
+  %new.len = add i32 %len, 1
   store i32 %new.len, ptr %array
-  ret ptr %data
+  ret ptr %slots
 }
 define private i32 @tb_bootstrap_bool_array_push(ptr %array, i1 %value) {
 entry:
@@ -144,7 +160,7 @@ shrink:
 }
 define private i1 @tb_bootstrap_bool_array_get(ptr %array, i32 %index) {
 entry:
-  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 1
+  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 2
   %data = load ptr, ptr %data.ptr
   %slot = getelementptr inbounds i8, ptr %data, i32 %index
   %value.byte = load i8, ptr %slot
@@ -190,10 +206,10 @@ entry:
   %empty = icmp eq i64 %slice.len64, 0
   br i1 %empty, label %done, label %copy
 copy:
-  %source.slot = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 1
+  %source.slot = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 2
   %source = load ptr, ptr %source.slot
   %first = getelementptr inbounds i8, ptr %source, i64 %start.clamped
-  %dest.slot = getelementptr inbounds %tb_bootstrap_bool_array, ptr %result, i32 0, i32 1
+  %dest.slot = getelementptr inbounds %tb_bootstrap_bool_array, ptr %result, i32 0, i32 2
   %dest = load ptr, ptr %dest.slot
   call void @llvm.memcpy.p0.p0.i64(ptr %dest, ptr %first, i64 %slice.len64, i1 false)
   br label %done
@@ -202,7 +218,7 @@ done:
 }
 define private void @tb_bootstrap_bool_array_set(ptr %array, i32 %index, i1 %value) {
 entry:
-  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 1
+  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 2
   %data = load ptr, ptr %data.ptr
   %slot = getelementptr inbounds i8, ptr %data, i32 %index
   %value.byte = zext i1 %value to i8
@@ -226,12 +242,14 @@ done:
 }
 define private void @tb_bootstrap_bool_array_clear(ptr %array) {
 entry:
-  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 1
+  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 2
   %data = load ptr, ptr %data.ptr
   call void @free(ptr %data)
   store ptr null, ptr %data.ptr
   %len.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 0
   store i32 0, ptr %len.ptr
+  %cap.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 1
+  store i32 0, ptr %cap.ptr
   ret void
 }
 define private i1 @tb_bootstrap_bool_array_contains(ptr %array, i1 %needle) {
@@ -304,9 +322,9 @@ null:
 copy:
   %len = call i32 @tb_bootstrap_bool_array_length(ptr %array)
   %clone = call ptr @tb_bootstrap_bool_array_new(i32 %len)
-  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 1
+  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 2
   %data = load ptr, ptr %data.ptr
-  %clone.data.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %clone, i32 0, i32 1
+  %clone.data.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %clone, i32 0, i32 2
   %clone.data = load ptr, ptr %clone.data.ptr
   %len64 = sext i32 %len to i64
   %has.items = icmp sgt i32 %len, 0
@@ -322,7 +340,7 @@ entry:
   %is.null = icmp eq ptr %array, null
   br i1 %is.null, label %done, label %free
 free:
-  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 1
+  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 2
   %data = load ptr, ptr %data.ptr
   call void @free(ptr %data)
   call void @free(ptr %array)
@@ -335,7 +353,7 @@ define private ptr @tb_bootstrap_bool_array_sort_asc(ptr %array) {
 entry:
   %len.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 0
   %len = load i32, ptr %len.ptr
-  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 1
+  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 2
   %data = load ptr, ptr %data.ptr
   br label %count.cond
 count.cond:

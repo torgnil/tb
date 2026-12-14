@@ -52,6 +52,7 @@ typedef struct tb_thread_pool_int_array_array {
 
 typedef struct tb_thread_pool_bool_array {
     int32_t length;
+    int32_t capacity;
     bool* data;
 } tb_thread_pool_bool_array;
 

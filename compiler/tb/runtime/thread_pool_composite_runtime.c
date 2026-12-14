@@ -40,6 +40,7 @@ void* tb_thread_pool_bool_array_snapshot(void* raw_array) {
     size_t bytes = tb_thread_pool_snapshot_bytes((size_t)source->length, sizeof(*source->data));
     tb_thread_pool_bool_array* snapshot = (tb_thread_pool_bool_array*)tb_thread_pool_checked_malloc(sizeof(tb_thread_pool_bool_array));
     snapshot->length = source->length;
+    snapshot->capacity = source->length;
     snapshot->data = bytes > 0
         ? (bool*)tb_thread_pool_checked_malloc(bytes)
         : NULL;
