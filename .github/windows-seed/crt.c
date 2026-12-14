@@ -25,18 +25,24 @@ int tb_windows_gettimeofday(struct tb_timeval *result, void *timezone) {
 }
 
 int64_t tb_windows_getline(char **buffer, size_t *capacity, FILE *stream) {
+    /* The managed string header and terminator consume 25 bytes. */
+    const size_t max_length = INT64_MAX - 25;
     size_t length = 0;
     int next;
 
     while ((next = fgetc(stream)) != EOF) {
+        if (length >= max_length) {
+            errno = EOVERFLOW;
+            return -1;
+        }
         if (*buffer == NULL || length + 1 >= *capacity) {
-            if (length >= SIZE_MAX / 2) {
-                errno = ENOMEM;
-                return -1;
-            }
             size_t new_capacity = length < 64 ? 128 : (length + 1) * 2;
+            if (new_capacity > max_length + 1) {
+                new_capacity = max_length + 1;
+            }
             char *grown = realloc(*buffer, new_capacity);
             if (grown == NULL) {
+                errno = ENOMEM;
                 return -1;
             }
             *buffer = grown;

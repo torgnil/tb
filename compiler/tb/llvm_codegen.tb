@@ -5548,6 +5548,26 @@ string emit_string_constant(StringConstIR constant):
     LLVM_EMIT_STRING_CONSTANT_BYTES += line.length()
     return line
 
+# getline can fail to allocate its buffer without setting the stream
+# error indicator. Only a clean EOF completes a read.
+private void append_reader_cleanup(string[] lines):
+    lines.push('  %read.error = call i32 @ferror(ptr %file)')
+    lines.push('  %stream.failed = icmp ne i32 %read.error, 0')
+    lines.push('  %read.eof = call i32 @feof(ptr %file)')
+    lines.push('  %incomplete = icmp eq i32 %read.eof, 0')
+    lines.push('  %read.failed = or i1 %stream.failed, %incomplete')
+    lines.push('  %line.final = load ptr, ptr %line.slot')
+    lines.push('  %line.final.ok = icmp ne ptr %line.final, null')
+    lines.push('  br i1 %line.final.ok, label %free.line, label %close.file')
+    lines.push('free.line:')
+    lines.push('  call void @free(ptr %line.final)')
+    lines.push('  br label %close.file')
+    lines.push('close.file:')
+    lines.push('  %close.result = call i32 @fclose(ptr %file)')
+    lines.push('  %close.failed = icmp ne i32 %close.result, 0')
+    lines.push('  %io.failed = or i1 %read.failed, %close.failed')
+    lines.push('  br i1 %io.failed, label %discard.result, label %success')
+
 string[] emit_read_lines_helper():
     string[] lines = []
     lines.push('@.mode.read_lines = private unnamed_addr constant [3 x i8] c"rb\\00"')
@@ -5606,19 +5626,7 @@ string[] emit_read_lines_helper():
     lines.push('  %array.len = call i32 @tb_bootstrap_string_array_push(ptr %array, ptr %line.copy, i1 true)')
     lines.push('  br label %read.cond')
     lines.push('read.done:')
-    lines.push('  %read.error = call i32 @ferror(ptr %file)')
-    lines.push('  %read.failed = icmp ne i32 %read.error, 0')
-    lines.push('  %line.final = load ptr, ptr %line.slot')
-    lines.push('  %line.final.ok = icmp ne ptr %line.final, null')
-    lines.push('  br i1 %line.final.ok, label %free.line, label %close.file')
-    lines.push('free.line:')
-    lines.push('  call void @free(ptr %line.final)')
-    lines.push('  br label %close.file')
-    lines.push('close.file:')
-    lines.push('  %close.result = call i32 @fclose(ptr %file)')
-    lines.push('  %close.failed = icmp ne i32 %close.result, 0')
-    lines.push('  %io.failed = or i1 %read.failed, %close.failed')
-    lines.push('  br i1 %io.failed, label %discard.result, label %success')
+    append_reader_cleanup(lines)
     lines.push('discard.result:')
     lines.push('  call void @tb_bootstrap_string_array_free(ptr %array)')
     lines.push('  br label %failure')
@@ -5770,19 +5778,7 @@ string[] emit_read_file_helper():
     lines.push('  store ptr %result.new, ptr %result.slot')
     lines.push('  br label %loop.cond')
     lines.push('done:')
-    lines.push('  %read.error = call i32 @ferror(ptr %file)')
-    lines.push('  %read.failed = icmp ne i32 %read.error, 0')
-    lines.push('  %line.final = load ptr, ptr %line.slot')
-    lines.push('  %line.final.ok = icmp ne ptr %line.final, null')
-    lines.push('  br i1 %line.final.ok, label %free.line, label %close.file')
-    lines.push('free.line:')
-    lines.push('  call void @free(ptr %line.final)')
-    lines.push('  br label %close.file')
-    lines.push('close.file:')
-    lines.push('  %close.result = call i32 @fclose(ptr %file)')
-    lines.push('  %close.failed = icmp ne i32 %close.result, 0')
-    lines.push('  %io.failed = or i1 %read.failed, %close.failed')
-    lines.push('  br i1 %io.failed, label %discard.result, label %success')
+    append_reader_cleanup(lines)
     lines.push('discard.result:')
     lines.push('  %result.partial = load ptr, ptr %result.slot')
     lines.push('  call void @tb_release(ptr %result.partial)')
@@ -13776,6 +13772,7 @@ string[] llvm_codegen_ir_borrowed(ProgramIR program):
         lines.push('declare i32 @fclose(ptr)')
     if (needs_read_lines || needs_read_file):
         lines.push('declare i32 @ferror(ptr)')
+        lines.push('declare i32 @feof(ptr)')
     if (needs_read_lines || needs_read_file):
         lines.push('declare i64 @getline(ptr, ptr, ptr)')
     for (string declaration in foreign_module_llvm_declarations(foreign_modules)):
@@ -14243,6 +14240,7 @@ void llvm_print_ir(ProgramIR program):
         emitted_any_header = true
     if (needs_read_lines || needs_read_file):
         print('declare i32 @ferror(ptr)')
+        print('declare i32 @feof(ptr)')
         emitted_any_header = true
     if (needs_read_lines || needs_read_file):
         print('declare i64 @getline(ptr, ptr, ptr)')

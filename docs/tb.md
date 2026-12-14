@@ -831,14 +831,17 @@ Core IO and string helpers
   - Read lines in one pass and return them in a `string[]`, including from
     non-seekable inputs such as `/dev/stdin`. A terminal LF is removed from
     each line; blank lines are kept, CR in CRLF input is preserved, and a final
-    line without LF is returned. Read or close errors raise `read_lines: unable to read <path>`; failed
-    reads discard any partial array.
+    line without LF is returned.
+  - If reading stops before EOF, including when the line buffer cannot grow,
+    or closing the file fails, the reader discards the partial array and
+    raises `read_lines: unable to read <path>`.
 
 - read_file(path: string) -> string
   - Read the entire file contents at runtime and return them as one string.
   - The reader grows a private string buffer as it reads.
-  - Return file contents as a single string. Read or close errors raise
-    `read_file: unable to read <path>`; failed reads discard partial text.
+  - If reading stops before EOF, including when the line buffer cannot grow,
+    or closing the file fails, the reader discards the partial text and
+    raises `read_file: unable to read <path>`.
 
 - split_lines(text: string) -> string[]
   - Split at each LF, preserving empty lines and any preceding CR. A final LF ends the last line. Empty input returns an empty array.
