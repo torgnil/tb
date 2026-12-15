@@ -1133,7 +1133,8 @@ Array helpers
 
 - flat_map(arr: T[], item -> U[]) -> U[]
   - Transform each element into an array and flatten the results by one level.
-  - For `int[]` and `string[]` results, the runtime checks the combined length before appending
+  - For `int[]`, `string[]` and the specialized `edges_for_point` helper's
+    `Edge[]` results, the runtime checks the combined length before appending
     each chunk. If the result would exceed 2,147,483,647 elements, it aborts.
   - Example: `range(n).flat_map(int i -> edges_for_point(points, i))`
   - Native `int[]` receivers support expression and block callbacks returning `int[]`. Blocks may return array literals, direct declared helper results, or helper-produced locals; every nonthrowing path must return `int[]`, while explicit throws remain valid. In ordinary function bodies, both forms may capture visible `int`, `bool`, and `string` bindings as read-only values evaluated after the receiver and before traversal. Expression captures may appear in literals or exact-typed helper arguments. Managed captures and global initializer callbacks remain unsupported.

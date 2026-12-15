@@ -145,11 +145,13 @@ read:
   %len = load i32, ptr %len.ptr
   ret i32 %len
 }
-define private i32 @tb_bootstrap_record_array_push___RECORD__(ptr %array, ptr %value, i1 %is_owned) {
+; Reserve a suffix for immediate initialization and return its first index.
+define private i32 @tb_bootstrap_record_array_append_slots___RECORD__(ptr %array, i32 %count) {
 entry:
   %len.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 0
   %len = load i32, ptr %len.ptr
-  %at.limit = icmp eq i32 %len, 2147483647
+  %remaining = sub i32 2147483647, %len
+  %at.limit = icmp ugt i32 %count, %remaining
   br i1 %at.limit, label %length.failed, label %check.capacity
 length.failed:
   call void @abort()
@@ -157,8 +159,8 @@ length.failed:
 check.capacity:
   %cap.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 1
   %cap = load i32, ptr %cap.ptr
-  %next.len = add i32 %len, 1
-  %has.capacity = icmp slt i32 %len, %cap
+  %next.len = add i32 %len, %count
+  %has.capacity = icmp ule i32 %next.len, %cap
   %data.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 2
   %data.old = load ptr, ptr %data.ptr
   %owned.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 3
@@ -198,14 +200,14 @@ initialize.spare:
   store i32 %new.cap, ptr %cap.ptr
   br label %append
 append:
-  %data = phi ptr [%data.old, %check.capacity], [%data.new, %initialize.spare]
-  %owned = phi ptr [%owned.old, %check.capacity], [%owned.new, %initialize.spare]
-  %slot = getelementptr inbounds ptr, ptr %data, i32 %len
-  store ptr %value, ptr %slot
-  %owned.slot = getelementptr inbounds i8, ptr %owned, i32 %len
-  %owned.byte = zext i1 %is_owned to i8
-  store i8 %owned.byte, ptr %owned.slot
   store i32 %next.len, ptr %len.ptr
+  ret i32 %len
+}
+define private i32 @tb_bootstrap_record_array_push___RECORD__(ptr %array, ptr %value, i1 %is_owned) {
+entry:
+  %index = call i32 @tb_bootstrap_record_array_append_slots___RECORD__(ptr %array, i32 1)
+  call void @tb_bootstrap_record_array_set_owned___RECORD__(ptr %array, i32 %index, ptr %value, i1 %is_owned)
+  %next.len = add i32 %index, 1
   ret i32 %next.len
 }
 define private ptr @tb_bootstrap_record_array_clone___RECORD__(ptr %array) {
