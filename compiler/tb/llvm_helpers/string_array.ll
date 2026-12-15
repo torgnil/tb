@@ -331,12 +331,15 @@ entry:
   %result = call ptr @tb_string_array_copy_range(ptr %array, i32 %start32, i32 %slice.len32)
   ret ptr %result
 }
-define private i32 @tb_bootstrap_string_array_push(ptr %array, ptr %value, i1 %is_owned) {
+; Reserve a suffix for immediate initialization and return its first index.
+define private i32 @tb_string_array_append_slots(ptr %array, i32 %count) {
 entry:
-  %ap.old = atomicrmw add ptr @tb_rt_ap, i64 1 seq_cst, align 8
+  %count64 = zext i32 %count to i64
+  %ap.old = atomicrmw add ptr @tb_rt_ap, i64 %count64 seq_cst, align 8
   %len.ptr = getelementptr inbounds %tb_bootstrap_string_array, ptr %array, i32 0, i32 0
   %len = load i32, ptr %len.ptr
-  %at.limit = icmp eq i32 %len, 2147483647
+  %remaining = sub i32 2147483647, %len
+  %at.limit = icmp ugt i32 %count, %remaining
   br i1 %at.limit, label %length.failed, label %check.capacity
 length.failed:
   call void @abort()
@@ -344,8 +347,8 @@ length.failed:
 check.capacity:
   %cap.ptr = getelementptr inbounds %tb_bootstrap_string_array, ptr %array, i32 0, i32 1
   %cap = load i32, ptr %cap.ptr
-  %next.len = add i32 %len, 1
-  %has.capacity = icmp slt i32 %len, %cap
+  %next.len = add i32 %len, %count
+  %has.capacity = icmp ule i32 %next.len, %cap
   %data.ptr = getelementptr inbounds %tb_bootstrap_string_array, ptr %array, i32 0, i32 2
   %data.old = load ptr, ptr %data.ptr
   %owned.ptr = getelementptr inbounds %tb_bootstrap_string_array, ptr %array, i32 0, i32 3
@@ -387,15 +390,52 @@ initialize.spare:
   store i32 %new.cap, ptr %cap.ptr
   br label %append
 append:
-  %data = phi ptr [%data.old, %check.capacity], [%data.new, %initialize.spare]
-  %owned = phi ptr [%owned.old, %check.capacity], [%owned.new, %initialize.spare]
-  %slot = getelementptr inbounds ptr, ptr %data, i32 %len
-  store ptr %value, ptr %slot
-  %owned.slot = getelementptr inbounds i8, ptr %owned, i32 %len
-  %owned.byte = zext i1 %is_owned to i8
-  store i8 %owned.byte, ptr %owned.slot
   store i32 %next.len, ptr %len.ptr
+  ret i32 %len
+}
+define private i32 @tb_bootstrap_string_array_push(ptr %array, ptr %value, i1 %is_owned) {
+entry:
+  %index = call i32 @tb_string_array_append_slots(ptr %array, i32 1)
+  call void @tb_bootstrap_string_array_set_owned(ptr %array, i32 %index, ptr %value, i1 %is_owned)
+  %next.len = add i32 %index, 1
   ret i32 %next.len
+}
+define private void @tb_string_array_consume_chunk(ptr %result, ptr %chunk) {
+entry:
+  %count = call i32 @tb_bootstrap_string_array_length(ptr %chunk)
+  %empty = icmp eq i32 %count, 0
+  br i1 %empty, label %done, label %prepare
+prepare:
+  %start = call i32 @tb_string_array_append_slots(ptr %result, i32 %count)
+  %owned.ptr = getelementptr inbounds %tb_bootstrap_string_array, ptr %chunk, i32 0, i32 3
+  %owned = load ptr, ptr %owned.ptr
+  br label %loop
+loop:
+  %index = phi i32 [0, %prepare], [%next, %store]
+  %item = call ptr @tb_bootstrap_string_array_get(ptr %chunk, i32 %index)
+  %flag.ptr = getelementptr inbounds i8, ptr %owned, i32 %index
+  %flag = load i8, ptr %flag.ptr
+  %borrowed = icmp eq i8 %flag, 0
+  %present = icmp ne ptr %item, null
+  %needs.copy = and i1 %borrowed, %present
+  br i1 %needs.copy, label %copy, label %store
+copy:
+  %clone = call ptr @tb_bootstrap_string_copy(ptr %item)
+  br label %store
+store:
+  %value = phi ptr [%item, %loop], [%clone, %copy]
+  %dest = add i32 %start, %index
+  call void @tb_bootstrap_string_array_set_owned(ptr %result, i32 %dest, ptr %value, i1 %present)
+  %next = add i32 %index, 1
+  %finished = icmp eq i32 %next, %count
+  br i1 %finished, label %detach, label %loop
+detach:
+  ; All owned references now belong to the result. Free only the chunk storage.
+  store i32 0, ptr %chunk
+  br label %done
+done:
+  call void @tb_bootstrap_string_array_free(ptr %chunk)
+  ret void
 }
 define private void @tb_bootstrap_string_array_insert(ptr %array, i64 %index, ptr %value, i1 %is_owned) {
 entry:

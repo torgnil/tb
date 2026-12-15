@@ -103,28 +103,7 @@ outer.cond:
 outer.body:
   %item = call ptr @tb_bootstrap_string_array_get(ptr %array, i32 %outer.index)
   %chunk = call ptr %callback(ptr %item)
-  %chunk.len = call i32 @tb_bootstrap_string_array_length(ptr %chunk)
-  br label %inner.cond
-inner.cond:
-  %inner.index = phi i32 [0, %outer.body], [%inner.next, %inner.step]
-  %keep.inner = icmp slt i32 %inner.index, %chunk.len
-  br i1 %keep.inner, label %inner.body, label %inner.done
-inner.body:
-  %chunk.item = call ptr @tb_bootstrap_string_array_get(ptr %chunk, i32 %inner.index)
-  %chunk.item.null = icmp eq ptr %chunk.item, null
-  br i1 %chunk.item.null, label %store.null, label %copy.item
-copy.item:
-  %chunk.item.copy = call ptr @tb_bootstrap_string_copy(ptr %chunk.item)
-  %appended = call i32 @tb_bootstrap_string_array_push(ptr %result, ptr %chunk.item.copy, i1 true)
-  br label %inner.step
-store.null:
-  %appended.null = call i32 @tb_bootstrap_string_array_push(ptr %result, ptr null, i1 false)
-  br label %inner.step
-inner.step:
-  %inner.next = add i32 %inner.index, 1
-  br label %inner.cond
-inner.done:
-  call void @tb_bootstrap_string_array_free(ptr %chunk)
+  call void @tb_string_array_consume_chunk(ptr %result, ptr %chunk)
   br label %outer.step
 outer.step:
   %outer.next = add i32 %outer.index, 1
@@ -165,28 +144,7 @@ outer.cond:
 outer.body:
   %item = call ptr @tb_bootstrap_string_array_get(ptr %array, i32 %outer.index)
   %chunk = call ptr %callback(ptr %item, ptr %context)
-  %chunk.len = call i32 @tb_bootstrap_string_array_length(ptr %chunk)
-  br label %inner.cond
-inner.cond:
-  %inner.index = phi i32 [0, %outer.body], [%inner.next, %inner.step]
-  %keep.inner = icmp slt i32 %inner.index, %chunk.len
-  br i1 %keep.inner, label %inner.body, label %inner.done
-inner.body:
-  %chunk.item = call ptr @tb_bootstrap_string_array_get(ptr %chunk, i32 %inner.index)
-  %chunk.item.null = icmp eq ptr %chunk.item, null
-  br i1 %chunk.item.null, label %store.null, label %copy.item
-copy.item:
-  %chunk.item.copy = call ptr @tb_bootstrap_string_copy(ptr %chunk.item)
-  %appended = call i32 @tb_bootstrap_string_array_push(ptr %result, ptr %chunk.item.copy, i1 true)
-  br label %inner.step
-store.null:
-  %appended.null = call i32 @tb_bootstrap_string_array_push(ptr %result, ptr null, i1 false)
-  br label %inner.step
-inner.step:
-  %inner.next = add i32 %inner.index, 1
-  br label %inner.cond
-inner.done:
-  call void @tb_bootstrap_string_array_free(ptr %chunk)
+  call void @tb_string_array_consume_chunk(ptr %result, ptr %chunk)
   br label %outer.step
 outer.step:
   %outer.next = add i32 %outer.index, 1
