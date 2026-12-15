@@ -432,49 +432,73 @@ copy:
   call void @llvm.memcpy.p0.p0.i64(ptr %clone.data, ptr %data, i64 %bytes, i1 false)
   ret ptr %clone
 }
-define private i32 @tb_bootstrap_int_array_push(ptr %array, i64 %value) {
+; Reserve a nonempty suffix and return its first slot for immediate initialization.
+define private ptr @tb_int_array_append_slots(ptr %array, i32 %count) {
 entry:
-  %len.ptr = getelementptr inbounds %tb_bootstrap_int_array, ptr %array, i32 0, i32 0
-  %len = load i32, ptr %len.ptr
+  %len = load i32, ptr %array
+  %remaining = sub i32 2147483647, %len
+  %too.large = icmp ugt i32 %count, %remaining
+  br i1 %too.large, label %fail, label %check.growth
+check.growth:
+  %next.len = add i32 %len, %count
   %cap.ptr = getelementptr inbounds %tb_bootstrap_int_array, ptr %array, i32 0, i32 1
   %cap = load i32, ptr %cap.ptr
   %data.ptr = getelementptr inbounds %tb_bootstrap_int_array, ptr %array, i32 0, i32 2
   %data.old = load ptr, ptr %data.ptr
-  %at.limit = icmp eq i32 %len, 2147483647
-  br i1 %at.limit, label %length.failed, label %check.growth
-length.failed:
-  call void @abort()
-  unreachable
-check.growth:
-  %need.grow = icmp eq i32 %len, %cap
-  br i1 %need.grow, label %grow, label %store
+  %fits = icmp ule i32 %next.len, %cap
+  br i1 %fits, label %append, label %grow
 grow:
-  %cap64 = sext i32 %cap to i64
-  %doubled.cap64 = mul i64 %cap64, 2
-  %cap.too.large = icmp sgt i64 %doubled.cap64, 2147483647
-  %bounded.cap64 = select i1 %cap.too.large, i64 2147483647, i64 %doubled.cap64
-  ; Empty arrays have no backing storage.
-  %cap.empty = icmp eq i32 %cap, 0
-  %new.cap64 = select i1 %cap.empty, i64 4, i64 %bounded.cap64
-  %new.cap = trunc i64 %new.cap64 to i32
-  %new.bytes = mul i64 %new.cap64, 8
-  %new.data = call ptr @realloc(ptr %data.old, i64 %new.bytes)
-  %new.data.null = icmp eq ptr %new.data, null
-  br i1 %new.data.null, label %allocation.failed, label %update.storage
-allocation.failed:
+  %cap64 = zext i32 %cap to i64
+  %doubled = mul i64 %cap64, 2
+  %large = icmp ugt i64 %doubled, 2147483647
+  %bounded = select i1 %large, i64 2147483647, i64 %doubled
+  %empty = icmp eq i32 %cap, 0
+  %target = select i1 %empty, i64 4, i64 %bounded
+  %required = zext i32 %next.len to i64
+  %short = icmp ult i64 %target, %required
+  %capacity = select i1 %short, i64 %required, i64 %target
+  %bytes = mul i64 %capacity, 8
+  %data.new = call ptr @realloc(ptr %data.old, i64 %bytes)
+  %failed = icmp eq ptr %data.new, null
+  br i1 %failed, label %fail, label %install
+fail:
   call void @abort()
   unreachable
-update.storage:
+install:
+  %new.cap = trunc i64 %capacity to i32
   store i32 %new.cap, ptr %cap.ptr
-  store ptr %new.data, ptr %data.ptr
-  br label %store
-store:
-  %data.current = load ptr, ptr %data.ptr
-  %slot = getelementptr inbounds i64, ptr %data.current, i32 %len
+  store ptr %data.new, ptr %data.ptr
+  br label %append
+append:
+  %data = phi ptr [%data.old, %check.growth], [%data.new, %install]
+  %slot = getelementptr inbounds i64, ptr %data, i32 %len
+  store i32 %next.len, ptr %array
+  ret ptr %slot
+}
+define private i32 @tb_bootstrap_int_array_push(ptr %array, i64 %value) {
+entry:
+  %slot = call ptr @tb_int_array_append_slots(ptr %array, i32 1)
   store i64 %value, ptr %slot
-  %next.len = add i32 %len, 1
-  store i32 %next.len, ptr %len.ptr
+  %next.len = load i32, ptr %array
   ret i32 %next.len
+}
+; flat_map callbacks return an independent chunk, consumed even when empty.
+define private void @tb_int_array_consume_chunk(ptr %result, ptr %chunk) {
+entry:
+  %count = call i32 @tb_bootstrap_int_array_length(ptr %chunk)
+  %empty = icmp eq i32 %count, 0
+  br i1 %empty, label %done, label %copy
+copy:
+  %dest = call ptr @tb_int_array_append_slots(ptr %result, i32 %count)
+  %data.ptr = getelementptr inbounds %tb_bootstrap_int_array, ptr %chunk, i32 0, i32 2
+  %data = load ptr, ptr %data.ptr
+  %count64 = zext i32 %count to i64
+  %bytes = mul i64 %count64, 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %dest, ptr %data, i64 %bytes, i1 false)
+  br label %done
+done:
+  call void @tb_bootstrap_int_array_free(ptr %chunk)
+  ret void
 }
 define private i32 @tb_bootstrap_int_array_insert(ptr %array, i64 %index, i64 %value) {
 entry:
