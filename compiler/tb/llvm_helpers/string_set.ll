@@ -66,23 +66,13 @@ entry:
 }
 define private ptr @tb_bootstrap_string_set_union(ptr %left, ptr %right) {
 entry:
-  %result = call ptr @tb_bootstrap_string_set_new()
+  ; Left entries are already unique. A zero-length range also handles a null set.
   %left.length = call i32 @tb_bootstrap_string_set_length(ptr %left)
-  br label %left.condition
-left.condition:
-  %left.index = phi i32 [0, %entry], [%left.next, %left.body]
-  %left.more = icmp slt i32 %left.index, %left.length
-  br i1 %left.more, label %left.body, label %right.start
-left.body:
-  %left.value = call ptr @tb_bootstrap_string_set_get(ptr %left, i32 %left.index)
-  %left.ignored = call i32 @tb_bootstrap_string_set_add(ptr %result, ptr %left.value, i1 false)
-  %left.next = add i32 %left.index, 1
-  br label %left.condition
-right.start:
+  %result = call ptr @tb_string_array_copy_range(ptr %left, i32 0, i32 %left.length)
   %right.length = call i32 @tb_bootstrap_string_set_length(ptr %right)
   br label %right.condition
 right.condition:
-  %right.index = phi i32 [0, %right.start], [%right.next, %right.body]
+  %right.index = phi i32 [0, %entry], [%right.next, %right.body]
   %right.more = icmp slt i32 %right.index, %right.length
   br i1 %right.more, label %right.body, label %done
 right.body:
