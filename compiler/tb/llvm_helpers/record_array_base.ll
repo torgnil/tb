@@ -210,6 +210,27 @@ entry:
   %next.len = add i32 %index, 1
   ret i32 %next.len
 }
+define private void @tb_bootstrap_record_array_extend___RECORD__(ptr %result, ptr %source) {
+entry:
+  ; Snapshot the count before reserving slots, since source may be result.
+  %count = call i32 @tb_bootstrap_record_array_length___RECORD__(ptr %source)
+  %empty = icmp eq i32 %count, 0
+  br i1 %empty, label %done, label %reserve
+reserve:
+  %start = call i32 @tb_bootstrap_record_array_append_slots___RECORD__(ptr %result, i32 %count)
+  br label %copy
+copy:
+  %index = phi i32 [0, %reserve], [%next, %copy]
+  %item = call ptr @tb_bootstrap_record_array_get___RECORD__(ptr %source, i32 %index)
+  %clone = call ptr @tb_bootstrap_record_clone___RECORD__(ptr %item)
+  %dest = add i32 %start, %index
+  call void @tb_bootstrap_record_array_set_owned___RECORD__(ptr %result, i32 %dest, ptr %clone, i1 true)
+  %next = add i32 %index, 1
+  %finished = icmp eq i32 %next, %count
+  br i1 %finished, label %done, label %copy
+done:
+  ret void
+}
 define private ptr @tb_bootstrap_record_array_clone___RECORD__(ptr %array) {
 entry:
   %len = call i32 @tb_bootstrap_record_array_length___RECORD__(ptr %array)
