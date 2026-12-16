@@ -482,8 +482,8 @@ entry:
   %next.len = load i32, ptr %array
   ret i32 %next.len
 }
-; flat_map callbacks return an independent chunk, consumed even when empty.
-define private void @tb_int_array_consume_chunk(ptr %result, ptr %chunk) {
+; Read the source pointer after growth because self-extension can move it.
+define private void @tb_int_array_extend(ptr %result, ptr %chunk) {
 entry:
   %count = call i32 @tb_bootstrap_int_array_length(ptr %chunk)
   %empty = icmp eq i32 %count, 0
@@ -497,6 +497,11 @@ copy:
   call void @llvm.memcpy.p0.p0.i64(ptr %dest, ptr %data, i64 %bytes, i1 false)
   br label %done
 done:
+  ret void
+}
+define private void @tb_int_array_consume_chunk(ptr %result, ptr %chunk) {
+entry:
+  call void @tb_int_array_extend(ptr %result, ptr %chunk)
   call void @tb_bootstrap_int_array_free(ptr %chunk)
   ret void
 }

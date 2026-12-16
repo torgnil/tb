@@ -67,23 +67,27 @@ pop:
   store i32 %last.index, ptr %len.ptr
   ret i1 %value
 }
-define private ptr @tb_grow_bool_array(ptr %array, i32 %len) {
+define private ptr @tb_grow_bool_array(ptr %array, i32 %len, i32 %count) {
 entry:
-  %full = icmp eq i32 %len, 2147483647
+  %remaining = sub i32 2147483647, %len
+  %full = icmp ugt i32 %count, %remaining
   br i1 %full, label %fail, label %check.capacity
 check.capacity:
   %cap.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 1
   %cap = load i32, ptr %cap.ptr
   %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 2
   %old.data = load ptr, ptr %data.ptr
-  %fits = icmp ult i32 %len, %cap
+  %new.len = add i32 %len, %count
+  %fits = icmp ule i32 %new.len, %cap
   br i1 %fits, label %append, label %resize
 resize:
   %empty = icmp eq i32 %cap, 0
   %large = icmp ugt i32 %cap, 1073741823
   %twice = shl i32 %cap, 1
   %bounded = select i1 %large, i32 2147483647, i32 %twice
-  %new.cap = select i1 %empty, i32 8, i32 %bounded
+  %target = select i1 %empty, i32 8, i32 %bounded
+  %short = icmp ult i32 %target, %new.len
+  %new.cap = select i1 %short, i32 %new.len, i32 %target
   %bytes = zext i32 %new.cap to i64
   %data = call ptr @realloc(ptr %old.data, i64 %bytes)
   %failed = icmp eq ptr %data, null
@@ -97,14 +101,31 @@ commit:
   br label %append
 append:
   %slots = phi ptr [%old.data, %check.capacity], [%data, %commit]
-  %new.len = add i32 %len, 1
   store i32 %new.len, ptr %array
   ret ptr %slots
+}
+define private void @tb_bool_array_extend(ptr %result, ptr %source) {
+entry:
+  %count = call i32 @tb_bootstrap_bool_array_length(ptr %source)
+  %empty = icmp eq i32 %count, 0
+  br i1 %empty, label %done, label %copy
+copy:
+  %len = load i32, ptr %result
+  %data = call ptr @tb_grow_bool_array(ptr %result, i32 %len, i32 %count)
+  %dest = getelementptr inbounds i8, ptr %data, i32 %len
+  ; A self-extension reads the original prefix from the resized array.
+  %src.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %source, i32 0, i32 2
+  %src = load ptr, ptr %src.ptr
+  %bytes = zext i32 %count to i64
+  call void @llvm.memcpy.p0.p0.i64(ptr %dest, ptr %src, i64 %bytes, i1 false)
+  br label %done
+done:
+  ret void
 }
 define private i32 @tb_bootstrap_bool_array_push(ptr %array, i1 %value) {
 entry:
   %len = call i32 @tb_bootstrap_bool_array_length(ptr %array)
-  %data = call ptr @tb_grow_bool_array(ptr %array, i32 %len)
+  %data = call ptr @tb_grow_bool_array(ptr %array, i32 %len, i32 1)
   %slot = getelementptr inbounds i8, ptr %data, i32 %len
   %byte = zext i1 %value to i8
   store i8 %byte, ptr %slot
@@ -119,7 +140,7 @@ entry:
   %index.nonnegative = select i1 %index.negative, i64 0, i64 %index
   %index.past.end = icmp sgt i64 %index.nonnegative, %len
   %index.clamped = select i1 %index.past.end, i64 %len, i64 %index.nonnegative
-  %data = call ptr @tb_grow_bool_array(ptr %array, i32 %len32)
+  %data = call ptr @tb_grow_bool_array(ptr %array, i32 %len32, i32 1)
   %slot = getelementptr inbounds i8, ptr %data, i64 %index.clamped
   %next = getelementptr inbounds i8, ptr %slot, i64 1
   %tail = sub i64 %len, %index.clamped
