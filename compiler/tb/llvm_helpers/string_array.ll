@@ -400,7 +400,7 @@ entry:
   %next.len = add i32 %index, 1
   ret i32 %next.len
 }
-define private void @tb_string_array_consume_chunk(ptr %result, ptr %chunk) {
+define private void @tb_string_array_append_chunk(ptr %result, ptr %chunk, i1 %consume) {
 entry:
   %count = call i32 @tb_bootstrap_string_array_length(ptr %chunk)
   %empty = icmp eq i32 %count, 0
@@ -415,25 +415,43 @@ loop:
   %item = call ptr @tb_bootstrap_string_array_get(ptr %chunk, i32 %index)
   %flag.ptr = getelementptr inbounds i8, ptr %owned, i32 %index
   %flag = load i8, ptr %flag.ptr
-  %borrowed = icmp eq i8 %flag, 0
+  %managed = icmp ne i8 %flag, 0
   %present = icmp ne ptr %item, null
-  %needs.copy = and i1 %borrowed, %present
-  br i1 %needs.copy, label %copy, label %store
+  br i1 %present, label %choose, label %store
+choose:
+  br i1 %managed, label %owned.item, label %copy
+owned.item:
+  br i1 %consume, label %store, label %retain
+retain:
+  %retained = call ptr @tb_retain(ptr %item)
+  br label %store
 copy:
   %clone = call ptr @tb_bootstrap_string_copy(ptr %item)
   br label %store
 store:
-  %value = phi ptr [%item, %loop], [%clone, %copy]
+  %value = phi ptr [null, %loop], [%item, %owned.item], [%retained, %retain], [%clone, %copy]
   %dest = add i32 %start, %index
   call void @tb_bootstrap_string_array_set_owned(ptr %result, i32 %dest, ptr %value, i1 %present)
   %next = add i32 %index, 1
   %finished = icmp eq i32 %next, %count
-  br i1 %finished, label %detach, label %loop
+  br i1 %finished, label %finish, label %loop
+finish:
+  br i1 %consume, label %detach, label %done
 detach:
   ; All owned references now belong to the result. Free only the chunk storage.
   store i32 0, ptr %chunk
   br label %done
 done:
+  ret void
+}
+define private void @tb_string_array_extend(ptr %result, ptr %source) {
+entry:
+  call void @tb_string_array_append_chunk(ptr %result, ptr %source, i1 false)
+  ret void
+}
+define private void @tb_string_array_consume_chunk(ptr %result, ptr %chunk) {
+entry:
+  call void @tb_string_array_append_chunk(ptr %result, ptr %chunk, i1 true)
   call void @tb_bootstrap_string_array_free(ptr %chunk)
   ret void
 }
