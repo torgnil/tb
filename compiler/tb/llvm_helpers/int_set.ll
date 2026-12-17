@@ -239,10 +239,20 @@ entry:
 define private i32 @tb_bootstrap_int_set_add(ptr %set, i64 %value) {
 entry:
   %len.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 0
-  %data.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 2
   %present = call i1 @tb_bootstrap_int_set_contains(ptr %set, i64 %value)
   br i1 %present, label %done, label %insert
 insert:
+  call void @tb_int_set_insert_unique(ptr %set, i64 %value)
+  br label %done
+done:
+  %result.len = load i32, ptr %len.ptr
+  ret i32 %result.len
+}
+
+define private void @tb_int_set_insert_unique(ptr %set, i64 %value) {
+entry:
+  %len.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 0
+  %data.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 2
   call void @tb_bootstrap_int_set_reserve_for_add(ptr %set)
   %hash = call i64 @tb_bootstrap_int_set_hash(i64 %value)
   call void @tb_bootstrap_int_set_insert_index(ptr %set, i64 %hash, i64 %value)
@@ -252,10 +262,7 @@ insert:
   store i64 %value, ptr %slot
   %next.len = add i32 %len, 1
   store i32 %next.len, ptr %len.ptr
-  br label %done
-done:
-  %result.len = load i32, ptr %len.ptr
-  ret i32 %result.len
+  ret void
 }
 
 define private i1 @tb_bootstrap_int_set_remove(ptr %set, i64 %value) {
@@ -359,42 +366,52 @@ done:
 
 define private ptr @tb_bootstrap_int_set_intersection(ptr %left, ptr %right) {
 entry:
-  %result = call ptr @tb_bootstrap_int_set_new()
-  %left.len = call i32 @tb_bootstrap_int_set_length(ptr %left)
-  br label %loop.cond
-loop.cond:
-  %index = phi i32 [0, %entry], [%next.index, %loop.step]
-  %keep.loop = icmp slt i32 %index, %left.len
-  br i1 %keep.loop, label %loop.body, label %done
-loop.body:
-  %item = call i64 @tb_bootstrap_int_set_get(ptr %left, i32 %index)
-  %present = call i1 @tb_bootstrap_int_set_contains(ptr %right, i64 %item)
-  br i1 %present, label %add.item, label %loop.step
-add.item:
-  %ignored = call i32 @tb_bootstrap_int_set_add(ptr %result, i64 %item)
-  br label %loop.step
-loop.step:
-  %next.index = add i32 %index, 1
-  br label %loop.cond
-done:
+  %result = call ptr @tb_int_set_filter(ptr %left, ptr %right, i1 true)
   ret ptr %result
 }
 
 define private ptr @tb_bootstrap_int_set_difference(ptr %left, ptr %right) {
 entry:
-  %result = call ptr @tb_bootstrap_int_set_new()
+  %result = call ptr @tb_int_set_filter(ptr %left, ptr %right, i1 false)
+  ret ptr %result
+}
+
+define private ptr @tb_int_set_filter(ptr %left, ptr %right, i1 %keep.present) {
+entry:
   %left.len = call i32 @tb_bootstrap_int_set_length(ptr %left)
+  %right.len = call i32 @tb_bootstrap_int_set_length(ptr %right)
+  %same = icmp eq ptr %left, %right
+  %empty = icmp eq i32 %right.len, 0
+  %known = or i1 %same, %empty
+  br i1 %known, label %shortcut, label %prepare
+shortcut:
+  %keep.all = icmp eq i1 %same, %keep.present
+  br i1 %keep.all, label %copy, label %none
+copy:
+  %all = call ptr @tb_int_set_copy_with_min_capacity(ptr %left, i32 0)
+  ret ptr %all
+none:
+  %nothing = call ptr @tb_bootstrap_int_set_new()
+  ret ptr %nothing
+prepare:
+  ; Difference loses at most right.len elements. Intersection may be empty.
+  %delta = sub i32 %left.len, %right.len
+  %positive = icmp sgt i32 %delta, 0
+  %minimum = select i1 %positive, i32 %delta, i32 0
+  %capacity = select i1 %keep.present, i32 0, i32 %minimum
+  %result = call ptr @tb_int_set_with_capacity(i32 %capacity)
   br label %loop.cond
 loop.cond:
-  %index = phi i32 [0, %entry], [%next.index, %loop.step]
+  %index = phi i32 [0, %prepare], [%next.index, %loop.step]
   %keep.loop = icmp slt i32 %index, %left.len
   br i1 %keep.loop, label %loop.body, label %done
 loop.body:
   %item = call i64 @tb_bootstrap_int_set_get(ptr %left, i32 %index)
   %present = call i1 @tb_bootstrap_int_set_contains(ptr %right, i64 %item)
-  br i1 %present, label %loop.step, label %add.item
+  %keep = icmp eq i1 %present, %keep.present
+  br i1 %keep, label %add.item, label %loop.step
 add.item:
-  %ignored = call i32 @tb_bootstrap_int_set_add(ptr %result, i64 %item)
+  call void @tb_int_set_insert_unique(ptr %result, i64 %item)
   br label %loop.step
 loop.step:
   %next.index = add i32 %index, 1
