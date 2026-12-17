@@ -849,10 +849,17 @@ private SubmitLambdaValidation validate_submit_lambda_block_statements(Node[] st
                 throw 'thread_pool.submit lambda return must be an int, bool, num, string, int[], bool[], string[], int[][], bool[][], or string[][] expression using only in-scope values and declared helper calls'
             current.returns_all_paths = true
         else if (statement.kind == 'Throw'):
-            if (statement.children.length() != 1):
-                throw 'thread_pool.submit lambda throw requires a string literal'
-            if (statement.children[0].kind != 'String'):
-                throw 'thread_pool.submit lambda throw requires a string literal'
+            if (callback_context):
+                if (statement.children.length() != 1 || statement.children[0].kind != 'String'):
+                    throw 'thread_pool.submit lambda throw requires a string literal'
+            else:
+                if (statement.children.length() != 1):
+                    throw 'thread_pool.submit lambda throw requires a string expression'
+                string message_type = submit_lambda_expression_type(statement.children[0], scope, functions)
+                if (message_type == ''):
+                    throw 'thread_pool.submit lambda throw requires a supported string expression'
+                if (message_type != 'string'):
+                    throw 'thread_pool.submit lambda throw requires string; got ' + message_type
             current.returns_all_paths = true
         else if (statement.kind == 'If'):
             if (statement.children.length() < 1):
@@ -966,6 +973,10 @@ private SubmitLambdaValidation validate_submit_lambda_block_statements(Node[] st
                 throw 'thread_pool.submit lambda local names must be unique, including the parameter'
             SubmitLambdaScope catch_scope = copy_submit_lambda_scope(scope)
             catch_scope.declared_names = append_lines(try_validation.scope.declared_names, [catch_binding.name])
+            if (!callback_context):
+                catch_scope.names.push(catch_binding.name)
+                catch_scope.types.push('string')
+                catch_scope.const_names.push(catch_binding.name)
             SubmitLambdaValidation catch_validation = validate_submit_lambda_block_statements(catch_clause.children, catch_scope, functions, loop_depth, callback_context, callback_name)
             return_type = merge_submit_return_types(return_type, try_validation.check.return_type)
             return_type = merge_submit_return_types(return_type, catch_validation.check.return_type)
@@ -979,7 +990,7 @@ private SubmitLambdaValidation validate_submit_lambda_block_statements(Node[] st
             if (loop_depth == 0):
                 throw 'thread_pool.submit lambda continue is only supported inside a while or for loop'
         else:
-            throw 'thread_pool.submit lambda block supports only scalar locals, assignments, return, literal throw, if/else, while, for, range or array foreach, switch and try/catch statements with break/continue'
+            throw 'thread_pool.submit lambda block supports only scalar locals, assignments, return, throw, if/else, while, for, range or array foreach, switch and try/catch statements with break/continue'
         return_type = merge_submit_return_types(return_type, current.return_type)
         if (!previous_paths_return):
             previous_paths_return = current.returns_all_paths
@@ -1089,6 +1100,9 @@ private string[] collect_lambda_locals(Node node, string[] names, bool submitted
 string[] submit_lambda_free_identifiers(Node node, string[] locals, string[] names):
     if (node.kind == 'Lambda' || node.kind == 'Lambda0' || node.kind == 'Lambda2'):
         return names
+    if (node.kind == 'Catch'):
+        # Hide an outer binding only while collecting references in this handler.
+        locals = append_lines([binding_name(node.value)], locals)
     if (node.kind == 'Identifier'):
         if (!contains_name(locals, node.value)):
             names = add_unique_name(names, node.value)
