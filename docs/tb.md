@@ -111,18 +111,38 @@ int main():
 
 The local helper can call itself and sibling local helpers, and its name is
 visible throughout the enclosing function body. It can use its own parameters
-and locals plus module-visible names. It can also read enclosing `int` and
-`bool` parameters and direct-body locals, including const bindings. The current
-values are passed at each call, and captures are read-only inside the helper;
-the helper's own parameters and locals shadow outer names. Recursive and
-sibling calls forward the captured values. Enclosing `string` parameters and
-direct-body locals, including const bindings, can also be captured as read-only
-values; each call uses the current string value. Enclosing `int[]`, `bool[]`,
-`string[]`, `int[][]`, `bool[][]`, and `string[][]` parameters and direct-body
-locals, including const bindings, can also be captured as read-only values.
-Each call borrows the current array or grid, so caller mutation or reassignment
-is visible to later calls; a helper cannot reassign the captured name, write an
-element, or call a mutating array method.
+and locals plus module-visible names. A helper can read enclosing parameters
+and direct-body locals of the following types, including const bindings.
+
+- `int`, `bool`, and `string`
+- Arrays and two-dimensional grids of those types
+- Maps and sets
+
+Each call uses the current values. Collections are borrowed, so changes
+or reassignment by the caller are visible to later calls. The helper's own
+parameters and locals shadow outer names. Recursive and sibling calls
+forward the captures.
+
+Captures follow the rules for const parameters. A helper cannot reassign
+a capture, write an element, or call a mutating operation such as
+`visited.add(id)` or `counts.get_or_insert(id, 0)`.
+
+```tb
+int main():
+    set<int> visited = {1}
+    map<int, int> costs = {1: 5, 2: 8}
+
+    int cost(int id):
+        if (visited.contains(id)):
+            return costs[id]
+        return 0
+
+    print(cost(2))  # 0
+    visited.add(2)
+    print(cost(2))  # 8
+    return 0
+```
+
 Other managed captures are not supported. A helper whose
 name is shadowed by an enclosing local cannot read that local in place of a
 same-named global. Local function declarations inside deeper blocks, local
