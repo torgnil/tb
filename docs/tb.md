@@ -89,6 +89,11 @@ A private record does not hide a same-named public record or enum, or a private
 enum declared in the other file. Within its own file the private record takes
 precedence. A private enum likewise does not hide a same-named public record
 or enum in another file; its own file uses the private enum.
+Lambda parameter types follow the same visibility rules, including both
+parameters of an inline comparator. For example, a file declaring
+`private record Item(int value);` can sort its own `Item[]` with
+`items.sort((Item a, Item b) -> b.value - a.value)`. Importing that file
+does not make its private `Item` available to a caller's comparator.
 Private records and enums cannot appear in public function signatures, globals,
 or record fields.
 Private cached functions keep the existing parameter and return restrictions
