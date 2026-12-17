@@ -1859,23 +1859,24 @@ BindingIR[] submit_lambda_captures(Node lambda_node, BindingIR[] bindings):
             int_array_capture_count += 1
     if (bool_array_capture_count > 0 && (lambda_node.kind != 'Lambda0' || captured.length() != 1)):
         throw 'thread_pool.submit zero-argument lambda can capture one bool[] value by itself'
-    bool text_only = string_capture_count + string_array_capture_count == captured.length()
-    bool mixed_text = text_only && string_capture_count > 0 && string_array_capture_count > 0
-    if (lambda_node.kind == 'Lambda0' && string_array_capture_count > 0 && !text_only && !submit_lambda_string_array_scalar_captures(captured)):
-        throw 'thread_pool.submit zero-argument lambda may capture string[] values with strings, or one string[] with int and bool captures'
-    if (string_array_task && !text_only && (string_capture_count > 0 || string_array_capture_count > 0)):
-        throw 'thread_pool.submit lambda with a string[] task parameter cannot mix string or string[] captures with scalar captures'
+    # A string[] parameter only admits strings, string arrays and scalars above.
+    # A captured string[] is promoted to the same parameter during lowering.
+    if (string_array_task):
+        return captured
+    if (string_array_capture_count > 0):
+        if (managed_capture_count != string_capture_count):
+            throw 'thread_pool.submit string[] captures may only be combined with string[], string, int and bool values'
+        return captured
     if (grid_count > 0 && grid_count == managed_capture_count):
         return captured
     if (managed_capture_count > 0):
         int array_capture_index = submit_lambda_array_capture_index(captured)
         bool supported_single_managed_capture = managed_capture_count == 1 && (captured.length() == 1 || array_capture_index >= 0)
         bool supported_string_scalar_captures = lambda_node.kind == 'Lambda0' && string_capture_count == 1 && managed_capture_count == 1 && submit_lambda_string_scalar_captures(captured)
-        bool supported_multiple_string_captures = lambda_node.kind == 'Lambda0' && (mixed_text || submit_lambda_multiple_string_captures(captured))
+        bool supported_multiple_string_captures = lambda_node.kind == 'Lambda0' && submit_lambda_multiple_string_captures(captured)
         bool multiple_array_captures = lambda_node.kind == 'Lambda0' && int_array_capture_count >= 2 && managed_capture_count == int_array_capture_count
         bool explicit_array_task_captures = lambda_node.kind == 'Lambda' && int_array_task && managed_capture_count == int_array_capture_count
-        bool explicit_string_array_task_capture = string_array_task && text_only
-        if ((lambda_node.kind != 'Lambda0' && !explicit_array_task_captures && !explicit_string_array_task_capture) || (lambda_node.kind == 'Lambda0' && !supported_single_managed_capture && !multiple_array_captures && !supported_string_scalar_captures && !supported_multiple_string_captures)):
+        if ((lambda_node.kind != 'Lambda0' && !explicit_array_task_captures) || (lambda_node.kind == 'Lambda0' && !supported_single_managed_capture && !multiple_array_captures && !supported_string_scalar_captures && !supported_multiple_string_captures)):
             throw 'thread_pool.submit lambda managed captures require a zero-argument lambda with only int[] and scalar captures, one string with optional scalar captures, multiple strings only, or one int[][], bool[][], or string[][] capture'
     return captured
 
@@ -2812,15 +2813,26 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
         Node[] function_children = []
         bool array_task_parameter = false
         bool separate_array_parameter = false
-        bool string_array_task_string_captures = false
+        bool packed_text_rows = false
+        BindingIR[] text_rows = []
+        BindingIR[] text_scalars = []
         bool string_array_task_array_captures = false
         bool array_task_array_captures = false
         if (lambda_node.kind == 'Lambda' && !captured.is_empty()):
             BindingIR lambda_parameter = ir_parse_binding_decl(lambda_node.value)
             array_task_parameter = lambda_parameter.type_name == 'int[]'
             separate_array_parameter = lambda_parameter.type_name == 'string[]'
-            string_array_task_string_captures = separate_array_parameter && submit_lambda_string_capture_index(captured) >= 0
-            string_array_task_array_captures = separate_array_parameter && submit_lambda_string_array_captures(captured)
+            if (separate_array_parameter && (submit_lambda_string_capture_index(captured) >= 0 || submit_lambda_string_array_capture_index(captured) >= 0)):
+                # Keep the task in row zero and give each text capture its own
+                # row. Scalar slots use a separate int[] in capture order.
+                for (BindingIR capture : captured):
+                    string kind = normalize_llvm_type_name(capture.type_name)
+                    if (kind == 'int' || kind == 'bool'):
+                        text_scalars.push(capture)
+                    else:
+                        text_rows.push(capture)
+                packed_text_rows = !text_scalars.is_empty() || submit_lambda_string_capture_index(captured) >= 0
+            string_array_task_array_captures = separate_array_parameter && !packed_text_rows && submit_lambda_string_array_captures(captured)
             array_task_array_captures = array_task_parameter && submit_lambda_array_capture_index(captured) >= 0
         bool packed_environment = !mixed_string_scalar_captures && ((lambda_node.kind == 'Lambda0' && captured.length() > 1) || (lambda_node.kind == 'Lambda' && !captured.is_empty()))
         string environment_name = ''
@@ -2839,8 +2851,13 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
             else if (array_task_parameter):
                 function_children.push(Node('Param', 'const int[][] ' + environment_name, []))
             else if (separate_array_parameter):
-                if (string_array_task_string_captures || string_array_task_array_captures):
+                if (packed_text_rows || string_array_task_array_captures):
                     function_children.push(Node('Param', 'const string[][] ' + environment_name, []))
+                    if (!text_scalars.is_empty()):
+                        scalar_environment_name = submit_capture_name(current_names, '__tb_submit_scalars_', current_index)
+                        current_names = add_unique_name(current_names, scalar_environment_name)
+                        current_index += 1
+                        function_children.push(Node('Param', 'const int[] ' + scalar_environment_name, []))
                 else:
                     BindingIR parameter = ir_parse_binding_decl(lambda_node.value)
                     function_children.push(Node('Param', 'const ' + parameter.type_name + ' ' + parameter.name, []))
@@ -2882,18 +2899,25 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
             # Validation reserves the parameter name and rejects nested closures.
             lambda_body = rewrite_submit_array_parameter_reads(lambda_body, parameter.name, environment_name)
         if (packed_environment):
-            if (string_array_task_string_captures):
+            if (packed_text_rows):
                 BindingIR parameter = ir_parse_binding_decl(lambda_node.value)
                 Node task_value = Node('Index', '', [Node('Identifier', environment_name, []), Node('Int', '0', [])])
                 function_children.push(Node('VarDecl', 'const string[] ' + parameter.name, [task_value]))
-                for (int capture_index = 0; capture_index < captured.length(); capture_index += 1):
+                for (int capture_index = 0; capture_index < text_rows.length(); capture_index += 1):
                     Node capture_row = Node('Index', '', [Node('Identifier', environment_name, []), Node('Int', (capture_index + 1).to_string(), [])])
-                    BindingIR capture = captured[capture_index]
+                    BindingIR capture = text_rows[capture_index]
                     if (capture.type_name.ends_with('[]')):
                         function_children.push(Node('VarDecl', 'const string[] ' + capture.name, [capture_row]))
                     else:
                         Node capture_value = Node('Index', '', [capture_row, Node('Int', '0', [])])
                         function_children.push(Node('VarDecl', 'const string ' + capture.name, [capture_value]))
+                for (int i = 0; i < text_scalars.length(); i += 1):
+                    BindingIR scalar = text_scalars[i]
+                    string kind = normalize_llvm_type_name(scalar.type_name)
+                    Node value = Node('Index', '', [Node('Identifier', scalar_environment_name, []), Node('Int', i.to_string(), [])])
+                    if (kind == 'bool'):
+                        value = Node('Binary', '!=', [value, Node('Int', '0', [])])
+                    function_children.push(Node('VarDecl', 'const ' + kind + ' ' + scalar.name, [value]))
             else if (!multiple_string_captures):
                 int environment_offset = 0
                 if (lambda_node.kind == 'Lambda'):
@@ -2953,6 +2977,8 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
                     capture_type = capture_type.substring(6)
                 wrapper_children.push(Node('Param', capture_type + ' ' + binding.name, []))
                 capture_values.push(Node('Identifier', binding.name, []))
+                if (packed_text_rows && (capture_type == 'string' || capture_type == 'string[]')):
+                    continue
                 if (capture_type == 'bool'):
                     packed_values.push(Node('Ternary', '', [Node('Identifier', binding.name, []), Node('Int', '1', []), Node('Int', '0', [])]))
                 else:
@@ -2963,17 +2989,17 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
             if (multiple_string_captures):
                 Node capture_row = Node('Array', '', capture_values)
                 wrapper_children.push(Node('VarDecl', 'string[][] ' + wrapper_environment_name, [Node('Array', '', [capture_row])]))
-            else if (string_array_task_string_captures):
+            else if (packed_text_rows):
                 Node[] environment_rows = [Node('Identifier', wrapper_task_name, [])]
-                for (int capture_index = 0; capture_index < captured.length(); capture_index += 1):
+                for (int capture_index = 0; capture_index < text_rows.length(); capture_index += 1):
                     # Arrays occupy a full row. Wrap each string in a singleton row.
-                    if (captured[capture_index].type_name.ends_with('[]')):
-                        environment_rows.push(Node('Identifier', captured[capture_index].name, []))
+                    if (text_rows[capture_index].type_name.ends_with('[]')):
+                        environment_rows.push(Node('Identifier', text_rows[capture_index].name, []))
                         continue
                     string wrapper_capture_row_name = submit_capture_name(current_names, '__tb_submit_captures_', current_index)
                     current_names = add_unique_name(current_names, wrapper_capture_row_name)
                     current_index += 1
-                    wrapper_children.push(Node('VarDecl', 'string[] ' + wrapper_capture_row_name, [Node('Array', '', [Node('Identifier', captured[capture_index].name, [])])]))
+                    wrapper_children.push(Node('VarDecl', 'string[] ' + wrapper_capture_row_name, [Node('Array', '', [Node('Identifier', text_rows[capture_index].name, [])])]))
                     environment_rows.push(Node('Identifier', wrapper_capture_row_name, []))
                 wrapper_children.push(Node('VarDecl', 'string[][] ' + wrapper_environment_name, [Node('Array', '', environment_rows)]))
             else if (string_array_task_array_captures):
@@ -3010,9 +3036,12 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
             else:
                 wrapper_children.push(Node('VarDecl', 'int[] ' + wrapper_environment_name, [Node('Array', '', packed_values)]))
             Node[] submit_arguments = [Node('Identifier', wrapper_pool_name, []), Node('Identifier', worker_name, [])]
-            if (separate_array_parameter && !string_array_task_string_captures && !string_array_task_array_captures):
+            if (separate_array_parameter && !packed_text_rows && !string_array_task_array_captures):
                 submit_arguments.push(Node('Identifier', wrapper_task_name, []))
             submit_arguments.push(Node('Identifier', wrapper_environment_name, []))
+            if (!text_scalars.is_empty()):
+                wrapper_children.push(Node('VarDecl', 'int[] ' + scalar_environment_name, [Node('Array', '', packed_values)]))
+                submit_arguments.push(Node('Identifier', scalar_environment_name, []))
             Node submit_call = Node('MethodCall', 'submit', submit_arguments)
             wrapper_children.push(Node('Return', '', [submit_call]))
             generated.push(Node('Function', 'future<' + worker_return_type + '> ' + wrapper_name, wrapper_children))
