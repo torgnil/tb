@@ -487,7 +487,17 @@ relative to that directory.
   Mutating a returned array or grid row does not affect other readers or
   later awaits. Use a separate producer pool if waiting would occupy every
   worker needed to complete the task.
-- Do not start worker tasks from global initializers if they may read globals that have not finished initializing. Initialize shared state before starting tasks, preferably from `main`.
+- Named workers read globals directly. Unlike array arguments passed to
+  `submit`, global arrays and grid rows are shared. Finish initializing
+  everything a worker reads before submitting it. Submitting from `main`
+  lets all global initializers finish first.
+- Keep shared values alive and unchanged through every alias until all
+  readers finish. Await each reader before changing a binding, updating
+  a row, or closing a resource. Dropping a future does not wait for its task.
+- Releasing the last pool handle drains queued work and joins the workers
+  before returning. Leaving a scope provides this guarantee only if no
+  other pool handle remains. A retained future can still be awaited after
+  the pool shuts down. Wait for tasks in other pools separately.
 
 ```tb
 int worker_id():
