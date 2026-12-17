@@ -1813,7 +1813,7 @@ BindingIR[] submit_lambda_captures(Node lambda_node, BindingIR[] bindings):
                 type_name = type_name.substring(6)
             if (type_name == 'int' || type_name == 'bool'):
                 captured.push(binding)
-            else if (submit_grid_type(type_name) && (task_type == 'int' || task_type == 'bool' || task_type == type_name)):
+            else if (submit_grid_type(type_name) && (task_type == 'int' || task_type == 'bool' || submit_grid_type(task_type))):
                 captured.push(binding)
             else if (lambda_node.kind == 'Lambda' && int_array_task && type_name == 'int[]'):
                 captured.push(binding)
@@ -1831,7 +1831,6 @@ BindingIR[] submit_lambda_captures(Node lambda_node, BindingIR[] bindings):
                 if (lambda_node.kind == 'Lambda0'):
                     throw 'thread_pool.submit zero-argument lambda can capture int or bool values, or one string, int[], int[][], bool[][], or string[][] value; unsupported capture ' + name
                 throw 'thread_pool.submit lambda can capture only int or bool values; unsupported capture ' + name
-    string grid_type = ''
     int grid_count = 0
     int bool_array_capture_count = 0
     int string_array_capture_count = 0
@@ -1843,9 +1842,6 @@ BindingIR[] submit_lambda_captures(Node lambda_node, BindingIR[] bindings):
         if (capture_type.starts_with('const ')):
             capture_type = capture_type.substring(6)
         if (submit_grid_type(capture_type)):
-            if (grid_type != '' && grid_type != capture_type):
-                throw 'thread_pool.submit captured grids must have the same element type'
-            grid_type = capture_type
             grid_count += 1
         if (capture_type == 'bool[]'):
             bool_array_capture_count += 1
@@ -2396,8 +2392,6 @@ private SubmitScopedRewrite rewrite_submit_grids(Node lambda_node, Node[] childr
     names = add_unique_name(names, wrapper)
     string pool = submit_capture_name(names, '__tb_submit_pool_', index)
     names = add_unique_name(names, pool)
-    string rows = submit_capture_name(names, '__tb_submit_rows_', index)
-    names = add_unique_name(names, rows)
     string slots = submit_capture_name(names, '__tb_submit_slots_', index)
     names = add_unique_name(names, slots)
     index += 1
@@ -2413,39 +2407,57 @@ private SubmitScopedRewrite rewrite_submit_grids(Node lambda_node, Node[] childr
     Node[] pack = [Node('Param', 'thread_pool ' + pool, [])]
     for (BindingIR input : inputs):
         pack.push(Node('Param', normalize_llvm_type_name(input.type_name) + ' ' + input.name, []))
-    pack.push(Node('VarDecl', grid_type + ' ' + rows, [Node('Array', '', [])]))
+    # Mixed workers use a fixed native signature. Each element type has
+    # its own row list and independent slice boundaries.
+    string[] types = [grid_type]
+    if (grid_type == 'mixed'):
+        types = ['int[][]', 'bool[][]', 'string[][]']
+    Node[] unpack = []
+    Node[] submit = [Node('Identifier', pool, []), Node('Identifier', worker, [])]
+    Node[] lists = []
+    Node[] starts = []
+    for (string kind : types):
+        string list_name = submit_capture_name(names, '__tb_submit_rows_', index)
+        names = add_unique_name(names, list_name)
+        index += 1
+        pack.push(Node('VarDecl', kind + ' ' + list_name, [Node('Array', '', [])]))
+        unpack.push(Node('Param', 'const ' + kind + ' ' + list_name, []))
+        Node list_ref = Node('Identifier', list_name, [])
+        submit.push(list_ref)
+        lists.push(list_ref)
+        starts.push(Node('Int', '0', []))
     pack.push(Node('VarDecl', 'int[] ' + slots, [Node('Array', '', [])]))
-    Node[] unpack = [Node('Param', 'const ' + grid_type + ' ' + rows, [])]
-    Node row_list = Node('Identifier', rows, [])
     Node metadata = Node('Identifier', slots, [])
-    Node length = Node('MethodCall', 'length', [row_list])
-    Node[] submit = [Node('Identifier', pool, []), Node('Identifier', worker, []), row_list]
     # Integer grids carry metadata in a final row. Other grids use the
     # runtime's separate int[] snapshot.
-    if (grid_type == 'int[][]'):
+    if (types[0] == 'int[][]'):
+        Node length = Node('MethodCall', 'length', [lists[0]])
         Node last = Node('Binary', '-', [length, Node('Int', '1', [])])
-        unpack.push(Node('VarDecl', 'const int[] ' + slots, [Node('Index', '', [row_list, last])]))
+        unpack.push(Node('VarDecl', 'const int[] ' + slots, [Node('Index', '', [lists[0], last])]))
     else:
         unpack.push(Node('Param', 'const int[] ' + slots, []))
         submit.push(metadata)
-    Node start = Node('Int', '0', [])
     for (int i = 0; i < inputs.length(); i += 1):
         BindingIR input = inputs[i]
         string input_type = normalize_llvm_type_name(input.type_name)
         Node value = Node('Identifier', input.name, [])
         Node read = Node('Index', '', [metadata, Node('Int', i.to_string(), [])])
         string qualifier = 'const '
-        if (input_type == grid_type):
+        if (submit_grid_type(input_type)):
+            int list_index = 0
+            while (types[list_index] != input_type):
+                list_index += 1
+            Node row_list = lists[list_index]
             string row = submit_capture_name(names, '__tb_submit_row_', index)
             names = add_unique_name(names, row)
             index += 1
             Node push = Node('MethodCall', 'push', [row_list, Node('Identifier', row, [])])
-            string row_type = grid_type.substring(0, grid_type.length() - 2)
+            string row_type = input_type.substring(0, input_type.length() - 2)
             pack.push(Node('ForEach', 'const ' + row_type + ' ' + row, [value, Node('ExprStmt', '', [push])]))
-            value = length
+            value = Node('MethodCall', 'length', [row_list])
             Node end = read
-            read = Node('Slice', '', [row_list, start, end])
-            start = end
+            read = Node('Slice', '', [row_list, starts[list_index], end])
+            starts[list_index] = end
         else:
             if (i == 0 && lambda_node.kind == 'Lambda'):
                 qualifier = ''
@@ -2454,8 +2466,8 @@ private SubmitScopedRewrite rewrite_submit_grids(Node lambda_node, Node[] childr
                 read = Node('Binary', '!=', [read, Node('Int', '0', [])])
         pack.push(Node('ExprStmt', '', [Node('MethodCall', 'push', [metadata, value])]))
         unpack.push(Node('VarDecl', qualifier + input_type + ' ' + input.name, [read]))
-    if (grid_type == 'int[][]'):
-        pack.push(Node('ExprStmt', '', [Node('MethodCall', 'push', [row_list, metadata])]))
+    if (types[0] == 'int[][]'):
+        pack.push(Node('ExprStmt', '', [Node('MethodCall', 'push', [lists[0], metadata])]))
     pack.push(Node('Return', '', [Node('MethodCall', 'submit', submit)]))
     Node body = lambda_node.children[0]
     if (body.kind == 'Block'):
@@ -2718,7 +2730,11 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
                     grid_type = task.type_name
             for (BindingIR capture : captured):
                 if (submit_grid_type(normalize_llvm_type_name(capture.type_name))):
-                    grid_type = normalize_llvm_type_name(capture.type_name)
+                    string capture_type = normalize_llvm_type_name(capture.type_name)
+                    if (grid_type != '' && grid_type != capture_type):
+                        grid_type = 'mixed'
+                    else:
+                        grid_type = capture_type
             if (grid_type != ''):
                 return rewrite_submit_grids(lambda_node, rewritten_children, captured, grid_type, worker_return_type, generated, current_names, current_index, bindings)
         if (worker_return_type == 'num' && lambda_node.kind == 'Lambda0' && captured.length() == 1):
@@ -4121,26 +4137,21 @@ TempIRResult lower_linear_value_ir(Node node, int next_temp):
                                     return TempIRResult(name, instructions, needle.next_temp + 1)
         TempIRResult base = lower_linear_value_ir(node.children[0], next_temp)
         if (node.value == 'submit'):
-            if (node.children.length() < 2 || node.children.length() > 4):
-                throw 'thread_pool.submit currently requires a function name with zero, one, or two arguments'
+            if (node.children.length() < 2 || node.children.length() > 5):
+                throw 'thread_pool.submit requires a function name with up to three arguments'
             if (node.children[1].kind != 'Identifier'):
                 throw 'thread_pool.submit currently requires a top-level named function'
-            if (node.children.length() == 2):
-                string name = temp_name(base.next_temp)
-                LinearInstruction[] instructions = append_instructions(base.instructions, [LinearInstruction('value', name, 'unknown', 'owned', 'method-call', ['submit', base.name, node.children[1].value])])
-                return TempIRResult(name, instructions, base.next_temp + 1)
-            TempIRResult arg = lower_linear_value_ir(node.children[2], base.next_temp)
-            if (node.children.length() == 4):
-                TempIRResult second_arg = lower_linear_value_ir(node.children[3], arg.next_temp)
-                string name = temp_name(second_arg.next_temp)
-                LinearInstruction[] instructions = append_instructions(base.instructions, arg.instructions)
-                instructions = append_instructions(instructions, second_arg.instructions)
-                instructions.push(LinearInstruction('value', name, 'unknown', 'owned', 'method-call', ['submit', base.name, node.children[1].value, arg.name, second_arg.name]))
-                return TempIRResult(name, instructions, second_arg.next_temp + 1)
-            string name = temp_name(arg.next_temp)
-            LinearInstruction[] instructions = append_instructions(base.instructions, arg.instructions)
-            instructions.push(LinearInstruction('value', name, 'unknown', 'owned', 'method-call', ['submit', base.name, node.children[1].value, arg.name]))
-            return TempIRResult(name, instructions, arg.next_temp + 1)
+            string[] arguments = ['submit', base.name, node.children[1].value]
+            LinearInstruction[] instructions = base.instructions
+            int next = base.next_temp
+            for (int i = 2; i < node.children.length(); i += 1):
+                TempIRResult arg = lower_linear_value_ir(node.children[i], next)
+                instructions = append_instructions(instructions, arg.instructions)
+                arguments.push(arg.name)
+                next = arg.next_temp
+            string name = temp_name(next)
+            instructions.push(LinearInstruction('value', name, 'unknown', 'owned', 'method-call', arguments))
+            return TempIRResult(name, instructions, next + 1)
         if (node.value == 'create_prio_q'):
             if (node.children.length() == 2):
                 if (node.children[1].kind == 'Lambda2'):
