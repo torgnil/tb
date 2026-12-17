@@ -2248,6 +2248,17 @@ string emit_owned_string_receiver_release(ParsedFunction function_ir, string val
         return consumer_line
     return consumer_line + '\n' + emit_backend_release_ptr('string', temp_ref(value_name))
 
+# These builtins copy their inputs into independent results. Only release
+# owned temporaries whose last use is this call, never borrowed bindings.
+private string emit_string_transform(ParsedFunction function_ir, LinearInstruction op, string line):
+    for (int i = 1; i < op.args.length(); i++):
+        string arg = op.args[i]
+        if (i == 1 && normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, arg)) == 'string[]'):
+            line = emit_owned_container_query_release(function_ir, arg, op.lhs, line)
+        else:
+            line = emit_owned_string_receiver_release(function_ir, arg, op.lhs, line)
+    return line
+
 string emit_checked_to_int_call(ParsedFunction function_ir, string receiver_name, string result_name):
     string result_ref = temp_ref(result_name)
     string parsed_name = result_name + '.to_int.parsed'
@@ -7441,22 +7452,22 @@ string emit_call_value_instruction_core(ProgramIR program, ParsedFunction functi
         throw 'unsupported llvm to_string arg type: ' + call_arg1_type
     if (call_name == 'substring' && no_named_override):
         if (op.args.length() == 3):
-            return emit_tracked_builtin_call_line('  ' + lhs + ' = call ptr @tb_bootstrap_substring_start(ptr ' + temp_ref(op.args[1]) + ', i64 ' + temp_ref(op.args[2]) + ')')
+            return emit_tracked_builtin_call_line(emit_string_transform(function_ir, op, '  ' + lhs + ' = call ptr @tb_bootstrap_substring_start(ptr ' + temp_ref(op.args[1]) + ', i64 ' + temp_ref(op.args[2]) + ')'))
         if (op.args.length() == 4):
-            return emit_tracked_builtin_call_line('  ' + lhs + ' = call ptr @tb_bootstrap_substring_range(ptr ' + temp_ref(op.args[1]) + ', i64 ' + temp_ref(op.args[2]) + ', i64 ' + temp_ref(op.args[3]) + ')')
+            return emit_tracked_builtin_call_line(emit_string_transform(function_ir, op, '  ' + lhs + ' = call ptr @tb_bootstrap_substring_range(ptr ' + temp_ref(op.args[1]) + ', i64 ' + temp_ref(op.args[2]) + ', i64 ' + temp_ref(op.args[3]) + ')'))
         throw 'bootstrap substring currently requires one or two integer arguments'
     if (call_name == 'trim' && no_named_override):
         if (op.args.length() != 2):
             throw 'unsupported llvm trim arity'
-        return emit_tracked_builtin_call_line('  ' + lhs + ' = call ptr @tb_bootstrap_trim(ptr ' + temp_ref(op.args[1]) + ')')
+        return emit_tracked_builtin_call_line(emit_string_transform(function_ir, op, '  ' + lhs + ' = call ptr @tb_bootstrap_trim(ptr ' + temp_ref(op.args[1]) + ')'))
     if (call_name == 'trim_left' && no_named_override):
         if (op.args.length() != 2):
             throw 'unsupported llvm trim_left arity'
-        return emit_tracked_builtin_call_line('  ' + lhs + ' = call ptr @tb_bootstrap_trim_left(ptr ' + temp_ref(op.args[1]) + ')')
+        return emit_tracked_builtin_call_line(emit_string_transform(function_ir, op, '  ' + lhs + ' = call ptr @tb_bootstrap_trim_left(ptr ' + temp_ref(op.args[1]) + ')'))
     if (call_name == 'trim_right' && no_named_override):
         if (op.args.length() != 2):
             throw 'unsupported llvm trim_right arity'
-        return emit_tracked_builtin_call_line('  ' + lhs + ' = call ptr @tb_bootstrap_trim_right(ptr ' + temp_ref(op.args[1]) + ')')
+        return emit_tracked_builtin_call_line(emit_string_transform(function_ir, op, '  ' + lhs + ' = call ptr @tb_bootstrap_trim_right(ptr ' + temp_ref(op.args[1]) + ')'))
     if (call_name == 'split'):
         bool split_has_named_match = direct_split_matches_named_function(program, function_ir, op)
         bool split_has_record_match = direct_split_matches_record_constructor(program, function_ir, op)
@@ -7466,14 +7477,14 @@ string emit_call_value_instruction_core(ProgramIR program, ParsedFunction functi
             LinearInstruction sep_op = lookup_temp_instruction(function_ir, op.args[2])
             if (sep_op.kind == 'value' && sep_op.detail == 'string'):
                 if (sep_op.args[0].length() == 2 && sep_op.args[0][0] == '\'' && sep_op.args[0][1] == '\''):
-                    return emit_tracked_builtin_call_line('  ' + lhs + ' = call ptr @tb_bootstrap_split_chars(ptr ' + temp_ref(op.args[1]) + ')')
+                    return emit_tracked_builtin_call_line(emit_string_transform(function_ir, op, '  ' + lhs + ' = call ptr @tb_bootstrap_split_chars(ptr ' + temp_ref(op.args[1]) + ')'))
                 if (is_supported_single_char_string_literal(sep_op.args[0])):
-                    return emit_tracked_builtin_call_line('  ' + lhs + ' = call ptr @tb_bootstrap_split_char(ptr ' + temp_ref(op.args[1]) + ', i8 ' + single_char_string_literal_i8(sep_op.args[0]) + ')')
-            return emit_tracked_builtin_call_line('  ' + lhs + ' = call ptr @tb_bootstrap_split_string(ptr ' + temp_ref(op.args[1]) + ', ptr ' + temp_ref(op.args[2]) + ')')
+                    return emit_tracked_builtin_call_line(emit_string_transform(function_ir, op, '  ' + lhs + ' = call ptr @tb_bootstrap_split_char(ptr ' + temp_ref(op.args[1]) + ', i8 ' + single_char_string_literal_i8(sep_op.args[0]) + ')'))
+            return emit_tracked_builtin_call_line(emit_string_transform(function_ir, op, '  ' + lhs + ' = call ptr @tb_bootstrap_split_string(ptr ' + temp_ref(op.args[1]) + ', ptr ' + temp_ref(op.args[2]) + ')'))
     if (call_name == 'split_lines'):
         if (op.args.length() != 2):
             throw 'unsupported llvm split_lines arity'
-        return emit_tracked_builtin_call_line('  ' + lhs + ' = call ptr @tb_bootstrap_split_lines(ptr ' + temp_ref(op.args[1]) + ')')
+        return emit_tracked_builtin_call_line(emit_string_transform(function_ir, op, '  ' + lhs + ' = call ptr @tb_bootstrap_split_lines(ptr ' + temp_ref(op.args[1]) + ')'))
     if (call_name == 'round'):
         if (op.args.length() != 3):
             throw 'unsupported llvm round arity'
@@ -7665,7 +7676,7 @@ string emit_string_method_call_value_instruction(ProgramIR program, ParsedFuncti
     if (method_name == 'join' && method_base_type == 'string[]'):
         if (op.args.length() != 3):
             throw 'unsupported llvm string[] join arity'
-        return '  ' + lhs + ' = call ptr @tb_bootstrap_join_strings(ptr ' + temp_ref(op.args[1]) + ', ptr ' + temp_ref(op.args[2]) + ')'
+        return emit_string_transform(function_ir, op, '  ' + lhs + ' = call ptr @tb_bootstrap_join_strings(ptr ' + temp_ref(op.args[1]) + ', ptr ' + temp_ref(op.args[2]) + ')')
     if (method_name == 'length' && method_base_type == 'string[][]'):
         return emit_array_scalar_query_with_release(function_ir, op.args[1], op.lhs, '  ' + lhs + '.len32 = call i32 @tb_bootstrap_string_array_array_length(ptr ' + temp_ref(op.args[1]) + ')\n  ' + lhs + ' = sext i32 ' + temp_ref(op.lhs + '.len32') + ' to i64')
     if (method_name == 'is_empty' && method_base_type == 'string[][]'):
@@ -7704,11 +7715,11 @@ string emit_string_method_call_value_instruction(ProgramIR program, ParsedFuncti
         lines.push('  ' + lhs + ' = sext i32 ' + temp_ref(op.lhs + '.len32') + ' to i64')
         return emit_array_scalar_query_with_release(function_ir, op.args[1], op.lhs, join_llvm_strings(lines, '\n'))
     if (method_name == 'trim'):
-        return '  ' + lhs + ' = call ptr @tb_bootstrap_trim(ptr ' + temp_ref(op.args[1]) + ')'
+        return emit_string_transform(function_ir, op, '  ' + lhs + ' = call ptr @tb_bootstrap_trim(ptr ' + temp_ref(op.args[1]) + ')')
     if (method_name == 'trim_left'):
-        return '  ' + lhs + ' = call ptr @tb_bootstrap_trim_left(ptr ' + temp_ref(op.args[1]) + ')'
+        return emit_string_transform(function_ir, op, '  ' + lhs + ' = call ptr @tb_bootstrap_trim_left(ptr ' + temp_ref(op.args[1]) + ')')
     if (method_name == 'trim_right'):
-        return '  ' + lhs + ' = call ptr @tb_bootstrap_trim_right(ptr ' + temp_ref(op.args[1]) + ')'
+        return emit_string_transform(function_ir, op, '  ' + lhs + ' = call ptr @tb_bootstrap_trim_right(ptr ' + temp_ref(op.args[1]) + ')')
     if (method_name == 'starts_with' && method_base_type == 'string'):
         if (op.args.length() != 3):
             throw 'bootstrap starts_with currently requires one prefix argument'
@@ -7732,7 +7743,7 @@ string emit_string_method_call_value_instruction(ProgramIR program, ParsedFuncti
     if (method_name == 'replace'):
         if (op.args.length() != 4):
             throw 'bootstrap replace currently requires old and new string arguments'
-        return '  ' + lhs + ' = call ptr @tb_bootstrap_string_replace(ptr ' + temp_ref(op.args[1]) + ', ptr ' + temp_ref(op.args[2]) + ', ptr ' + temp_ref(op.args[3]) + ')'
+        return emit_string_transform(function_ir, op, '  ' + lhs + ' = call ptr @tb_bootstrap_string_replace(ptr ' + temp_ref(op.args[1]) + ', ptr ' + temp_ref(op.args[2]) + ', ptr ' + temp_ref(op.args[3]) + ')')
     if (method_name == 'to_string' && method_base_type == 'int'):
         return '  ' + lhs + ' = call ptr @tb_bootstrap_int_to_string(i64 ' + temp_ref(op.args[1]) + ')'
     if (method_name == 'to_string' && method_base_type == 'num'):
@@ -7766,20 +7777,20 @@ string emit_string_method_call_value_instruction(ProgramIR program, ParsedFuncti
         return '  ' + lhs + ' = call ptr @tb_bootstrap_string_char_at(ptr ' + temp_ref(op.args[1]) + ', i64 ' + temp_ref(op.args[2]) + ')'
     if (method_name == 'substring' && method_base_type == 'string'):
         if (op.args.length() == 3):
-            return '  ' + lhs + ' = call ptr @tb_bootstrap_substring_start(ptr ' + temp_ref(op.args[1]) + ', i64 ' + temp_ref(op.args[2]) + ')'
+            return emit_string_transform(function_ir, op, '  ' + lhs + ' = call ptr @tb_bootstrap_substring_start(ptr ' + temp_ref(op.args[1]) + ', i64 ' + temp_ref(op.args[2]) + ')')
         if (op.args.length() == 4):
-            return '  ' + lhs + ' = call ptr @tb_bootstrap_substring_range(ptr ' + temp_ref(op.args[1]) + ', i64 ' + temp_ref(op.args[2]) + ', i64 ' + temp_ref(op.args[3]) + ')'
+            return emit_string_transform(function_ir, op, '  ' + lhs + ' = call ptr @tb_bootstrap_substring_range(ptr ' + temp_ref(op.args[1]) + ', i64 ' + temp_ref(op.args[2]) + ', i64 ' + temp_ref(op.args[3]) + ')')
         throw 'bootstrap substring currently requires one or two integer arguments'
     if (method_name == 'split' && method_base_type == 'string'):
         LinearInstruction sep_op = lookup_temp_instruction(function_ir, op.args[2])
         if (sep_op.kind == 'value' && sep_op.detail == 'string'):
             if (sep_op.args[0].length() == 2 && sep_op.args[0][0] == '\'' && sep_op.args[0][1] == '\''):
-                return '  ' + lhs + ' = call ptr @tb_bootstrap_split_chars(ptr ' + temp_ref(op.args[1]) + ')'
+                return emit_string_transform(function_ir, op, '  ' + lhs + ' = call ptr @tb_bootstrap_split_chars(ptr ' + temp_ref(op.args[1]) + ')')
             if (is_supported_single_char_string_literal(sep_op.args[0])):
-                return '  ' + lhs + ' = call ptr @tb_bootstrap_split_char(ptr ' + temp_ref(op.args[1]) + ', i8 ' + single_char_string_literal_i8(sep_op.args[0]) + ')'
-        return '  ' + lhs + ' = call ptr @tb_bootstrap_split_string(ptr ' + temp_ref(op.args[1]) + ', ptr ' + temp_ref(op.args[2]) + ')'
+                return emit_string_transform(function_ir, op, '  ' + lhs + ' = call ptr @tb_bootstrap_split_char(ptr ' + temp_ref(op.args[1]) + ', i8 ' + single_char_string_literal_i8(sep_op.args[0]) + ')')
+        return emit_string_transform(function_ir, op, '  ' + lhs + ' = call ptr @tb_bootstrap_split_string(ptr ' + temp_ref(op.args[1]) + ', ptr ' + temp_ref(op.args[2]) + ')')
     if (method_name == 'split_lines' && method_base_type == 'string'):
-        return '  ' + lhs + ' = call ptr @tb_bootstrap_split_lines(ptr ' + temp_ref(op.args[1]) + ')'
+        return emit_string_transform(function_ir, op, '  ' + lhs + ' = call ptr @tb_bootstrap_split_lines(ptr ' + temp_ref(op.args[1]) + ')')
     return ''
 
 string emit_builtin_query_call_value_instruction(ProgramIR program, ParsedFunction function_ir, LinearInstruction op, string call_name, string call_arg1_type):
@@ -9083,9 +9094,9 @@ string emit_slice_value_instruction(ParsedFunction function_ir, LinearInstructio
     string base_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.args[0]))
     if (base_type == 'string'):
         if (op.args.length() == 2):
-            return '  ' + lhs + ' = call ptr @tb_bootstrap_substring_start(ptr ' + temp_ref(op.args[0]) + ', i64 ' + temp_ref(op.args[1]) + ')'
+            return emit_owned_string_receiver_release(function_ir, op.args[0], op.lhs, '  ' + lhs + ' = call ptr @tb_bootstrap_substring_start(ptr ' + temp_ref(op.args[0]) + ', i64 ' + temp_ref(op.args[1]) + ')')
         if (op.args.length() == 3):
-            return '  ' + lhs + ' = call ptr @tb_bootstrap_substring_range(ptr ' + temp_ref(op.args[0]) + ', i64 ' + temp_ref(op.args[1]) + ', i64 ' + temp_ref(op.args[2]) + ')'
+            return emit_owned_string_receiver_release(function_ir, op.args[0], op.lhs, '  ' + lhs + ' = call ptr @tb_bootstrap_substring_range(ptr ' + temp_ref(op.args[0]) + ', i64 ' + temp_ref(op.args[1]) + ', i64 ' + temp_ref(op.args[2]) + ')')
         throw 'unsupported llvm string slice arity'
     if (base_type == 'string[]'):
         if (op.args.length() == 2):
