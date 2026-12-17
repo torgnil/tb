@@ -174,6 +174,8 @@ produce no LLVM file. Successful runtime fixtures also require Clang.
 
 ### Known Limitations
 
+- Public HTTP serving is unsupported. See the [runtime review and proposed
+  limits](docs/http-readiness.md) before designing an HTTP integration.
 - Stage-2 self-compile memory usage is still higher than we want
 - Stage-3 self-compile throughput is still slower than we want
 - Backend string allocation churn is still high even after the major memory improvements
