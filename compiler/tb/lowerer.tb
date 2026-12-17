@@ -522,61 +522,67 @@ private string submit_lambda_expression_type_context(Node node, SubmitLambdaScop
             return true_type
         return ''
     if (node.kind == 'Call'):
-        Node function_node = submit_lambda_helper(functions, node.value)
-        if (function_node.kind == ''):
-            return ''
-        BindingIR signature = ir_parse_binding_decl(function_node.value)
-        if (!array_callback_context && !submit_lambda_result_type(signature.type_name)):
-            return ''
-        int parameter_count = 0
-        int index = 0
-        bool invalid_callback_parameter = false
-        while (index < function_node.children.length()):
-            if (function_node.children[index].kind != 'Param'):
-                break
-            BindingIR parameter = ir_parse_binding_decl(function_node.children[index].value)
-            string helper_decl_type = parameter.type_name
-            if (helper_decl_type.starts_with('const ')):
-                helper_decl_type = helper_decl_type.substring(6)
-            if (array_callback_context):
-                if (!int_array_callback_helper_parameter(parameter)):
-                    invalid_callback_parameter = true
-            else if (!(helper_decl_type == 'int' || helper_decl_type == 'bool' || helper_decl_type == 'num' || helper_decl_type == 'bool[]' || helper_decl_type == 'string[]' || helper_decl_type == 'string[][]' || submit_lambda_managed_type(helper_decl_type))):
-                return ''
-            parameter_count += 1
-            index += 1
-        if (node.children.length() != parameter_count):
-            if (array_callback_context):
-                throw 'int[] ' + callback_name + ' callback helper ' + node.value + ' expects ' + parameter_count.to_string() + ' arguments but received ' + node.children.length().to_string()
-            throw 'thread_pool.submit lambda helper ' + node.value + ' expects ' + parameter_count.to_string() + ' arguments but received ' + node.children.length().to_string()
-        if (array_callback_context):
-            bool supported_return = signature.type_name == 'int' || signature.type_name == 'bool'
-            if (callback_name == 'map' && signature.type_name == 'string'):
-                supported_return = true
-            if (callback_name == 'flat_map' && signature.type_name == 'int[]'):
-                supported_return = true
-            if (!supported_return):
-                if (callback_name == 'flat_map'):
-                    throw 'int[] flat_map callback helper ' + node.value + ' must return int[]; got ' + signature.type_name
-                throw 'int[] ' + callback_name + ' callback helper ' + node.value + ' must return int or bool; got ' + signature.type_name
-            if (invalid_callback_parameter):
-                throw 'int[] ' + callback_name + ' callback helper ' + node.value + ' parameters must use int, bool, string, or const int[], const bool[], const string[], const int[][], const bool[][], or const string[][]'
-        index = 0
-        while (index < parameter_count):
-            BindingIR parameter = ir_parse_binding_decl(function_node.children[index].value)
-            string helper_decl_type = parameter.type_name
-            if (helper_decl_type.starts_with('const ')):
-                helper_decl_type = helper_decl_type.substring(6)
-            string argument_type = submit_lambda_expression_type_context(node.children[index], scope, functions, array_callback_context, callback_name)
-            if (argument_type == ''):
-                return ''
-            if (argument_type != helper_decl_type):
-                if (array_callback_context):
-                    throw 'int[] ' + callback_name + ' callback helper ' + node.value + ' argument ' + (index + 1).to_string() + ' must have type ' + helper_decl_type + '; got ' + argument_type
-                throw 'thread_pool.submit lambda helper ' + node.value + ' argument ' + (index + 1).to_string() + ' must have type ' + helper_decl_type + '; got ' + argument_type
-            index += 1
-        return signature.type_name
+        return submit_lambda_call_type(node, scope, functions, array_callback_context, callback_name, false)
     return ''
+
+private string submit_lambda_call_type(Node node, SubmitLambdaScope scope, Node[] functions, bool array_callback_context, string callback_name, bool standalone):
+    Node function_node = submit_lambda_helper(functions, node.value)
+    if (function_node.kind == ''):
+        return ''
+    BindingIR signature = ir_parse_binding_decl(function_node.value)
+    if (standalone):
+        if (signature.type_name != 'void'):
+            throw 'thread_pool.submit lambda standalone helper ' + node.value + ' must return void; got ' + signature.type_name
+    else if (!array_callback_context && !submit_lambda_result_type(signature.type_name)):
+        return ''
+    int parameter_count = 0
+    int index = 0
+    bool invalid_callback_parameter = false
+    while (index < function_node.children.length()):
+        if (function_node.children[index].kind != 'Param'):
+            break
+        BindingIR parameter = ir_parse_binding_decl(function_node.children[index].value)
+        string helper_decl_type = parameter.type_name
+        if (helper_decl_type.starts_with('const ')):
+            helper_decl_type = helper_decl_type.substring(6)
+        if (array_callback_context):
+            if (!int_array_callback_helper_parameter(parameter)):
+                invalid_callback_parameter = true
+        else if (!(helper_decl_type == 'int' || helper_decl_type == 'bool' || helper_decl_type == 'num' || helper_decl_type == 'bool[]' || helper_decl_type == 'string[]' || helper_decl_type == 'string[][]' || submit_lambda_managed_type(helper_decl_type))):
+            return ''
+        parameter_count += 1
+        index += 1
+    if (node.children.length() != parameter_count):
+        if (array_callback_context):
+            throw 'int[] ' + callback_name + ' callback helper ' + node.value + ' expects ' + parameter_count.to_string() + ' arguments but received ' + node.children.length().to_string()
+        throw 'thread_pool.submit lambda helper ' + node.value + ' expects ' + parameter_count.to_string() + ' arguments but received ' + node.children.length().to_string()
+    if (array_callback_context):
+        bool supported_return = signature.type_name == 'int' || signature.type_name == 'bool'
+        if (callback_name == 'map' && signature.type_name == 'string'):
+            supported_return = true
+        if (callback_name == 'flat_map' && signature.type_name == 'int[]'):
+            supported_return = true
+        if (!supported_return):
+            if (callback_name == 'flat_map'):
+                throw 'int[] flat_map callback helper ' + node.value + ' must return int[]; got ' + signature.type_name
+            throw 'int[] ' + callback_name + ' callback helper ' + node.value + ' must return int or bool; got ' + signature.type_name
+        if (invalid_callback_parameter):
+            throw 'int[] ' + callback_name + ' callback helper ' + node.value + ' parameters must use int, bool, string, or const int[], const bool[], const string[], const int[][], const bool[][], or const string[][]'
+    index = 0
+    while (index < parameter_count):
+        BindingIR parameter = ir_parse_binding_decl(function_node.children[index].value)
+        string helper_decl_type = parameter.type_name
+        if (helper_decl_type.starts_with('const ')):
+            helper_decl_type = helper_decl_type.substring(6)
+        string argument_type = submit_lambda_expression_type_context(node.children[index], scope, functions, array_callback_context, callback_name)
+        if (argument_type == ''):
+            return ''
+        if (argument_type != helper_decl_type):
+            if (array_callback_context):
+                throw 'int[] ' + callback_name + ' callback helper ' + node.value + ' argument ' + (index + 1).to_string() + ' must have type ' + helper_decl_type + '; got ' + argument_type
+            throw 'thread_pool.submit lambda helper ' + node.value + ' argument ' + (index + 1).to_string() + ' must have type ' + helper_decl_type + '; got ' + argument_type
+        index += 1
+    return signature.type_name
 
 string submit_lambda_expression_type(Node node, SubmitLambdaScope scope, Node[] functions):
     return submit_lambda_expression_type_context(node, scope, functions, false, '')
@@ -808,6 +814,10 @@ private SubmitLambdaValidation validate_submit_lambda_block_statements(Node[] st
         SubmitLambdaBlockCheck current = SubmitLambdaBlockCheck('', false)
         if (statement.kind == 'VarDecl'):
             scope = validate_submit_lambda_local_declaration(statement, scope, functions, callback_context, callback_name, true)
+        else if (statement.kind == 'ExprStmt' && !callback_context && callback_name == ''):
+            Node call = statement.children[0]
+            if (call.kind != 'Call' || submit_lambda_call_type(call, scope, functions, false, '', true) != 'void'):
+                throw 'thread_pool.submit lambda statement requires a declared void helper with supported arguments'
         else if (statement.kind == 'Assign'):
             if (statement.children.length() != 2):
                 throw 'thread_pool.submit lambda assignments must target a mutable scalar local'
@@ -990,7 +1000,7 @@ private SubmitLambdaValidation validate_submit_lambda_block_statements(Node[] st
             if (loop_depth == 0):
                 throw 'thread_pool.submit lambda continue is only supported inside a while or for loop'
         else:
-            throw 'thread_pool.submit lambda block supports only scalar locals, assignments, return, throw, if/else, while, for, range or array foreach, switch and try/catch statements with break/continue'
+            throw 'thread_pool.submit lambda block supports only scalar locals, assignments, void helper calls, return, throw, if/else, while, for, range or array foreach, switch and try/catch statements with break/continue'
         return_type = merge_submit_return_types(return_type, current.return_type)
         if (!previous_paths_return):
             previous_paths_return = current.returns_all_paths

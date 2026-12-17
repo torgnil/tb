@@ -551,6 +551,25 @@ int main(string[] args):
     return 0
 ```
 
+#### Calling void helpers in submitted lambdas
+
+A submitted block can call a declared `void` helper as a statement. For
+example, given `void check(int value)`, a worker can validate its input
+before computing a result.
+
+```tb
+future<int> task = pool.submit(int value -> {
+    check(value)
+    return value * 2
+}, 7)
+```
+
+Use direct calls with the same argument types and count as the helper
+declaration. A standalone call cannot discard a value. If an argument or
+the helper throws, the nearest worker handler can catch the error.
+Otherwise, `await()` raises it. Temporary arguments are released on either
+path.
+
 #### Exceptions in submitted lambdas
 
 A submitted block can throw a string literal, a string binding, a computed
