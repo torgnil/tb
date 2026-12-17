@@ -1797,10 +1797,12 @@ BindingIR[] submit_lambda_captures(Node lambda_node, BindingIR[] bindings):
         BindingIR parameter = ir_parse_binding_decl(lambda_node.value)
         locals = add_unique_name(locals, parameter.name)
     string[] identifiers = submit_lambda_free_identifiers(lambda_node.children[0], locals, [])
+    string task_type = ''
     bool int_array_task = false
     bool string_array_task = false
     if (lambda_node.kind == 'Lambda'):
         BindingIR parameter = ir_parse_binding_decl(lambda_node.value)
+        task_type = parameter.type_name
         int_array_task = parameter.type_name == 'int[]'
         string_array_task = parameter.type_name == 'string[]'
     for (string name : identifiers):
@@ -1810,6 +1812,8 @@ BindingIR[] submit_lambda_captures(Node lambda_node, BindingIR[] bindings):
             if (type_name.starts_with('const ')):
                 type_name = type_name.substring(6)
             if (type_name == 'int' || type_name == 'bool'):
+                captured.push(binding)
+            else if (submit_grid_type(type_name) && (task_type == 'int' || task_type == 'bool' || task_type == type_name)):
                 captured.push(binding)
             else if (lambda_node.kind == 'Lambda' && int_array_task && type_name == 'int[]'):
                 captured.push(binding)
@@ -1827,6 +1831,8 @@ BindingIR[] submit_lambda_captures(Node lambda_node, BindingIR[] bindings):
                 if (lambda_node.kind == 'Lambda0'):
                     throw 'thread_pool.submit zero-argument lambda can capture int or bool values, or one string, int[], int[][], bool[][], or string[][] value; unsupported capture ' + name
                 throw 'thread_pool.submit lambda can capture only int or bool values; unsupported capture ' + name
+    string grid_type = ''
+    int grid_count = 0
     int bool_array_capture_count = 0
     int string_array_capture_count = 0
     int managed_capture_count = 0
@@ -1836,6 +1842,11 @@ BindingIR[] submit_lambda_captures(Node lambda_node, BindingIR[] bindings):
         string capture_type = binding.type_name
         if (capture_type.starts_with('const ')):
             capture_type = capture_type.substring(6)
+        if (submit_grid_type(capture_type)):
+            if (grid_type != '' && grid_type != capture_type):
+                throw 'thread_pool.submit captured grids must have the same element type'
+            grid_type = capture_type
+            grid_count += 1
         if (capture_type == 'bool[]'):
             bool_array_capture_count += 1
         if (capture_type == 'string[]'):
@@ -1854,6 +1865,8 @@ BindingIR[] submit_lambda_captures(Node lambda_node, BindingIR[] bindings):
         throw 'thread_pool.submit zero-argument lambda may capture string[] values with strings, or one string[] with int and bool captures'
     if (string_array_task && !text_only && (string_capture_count > 0 || string_array_capture_count > 0)):
         throw 'thread_pool.submit lambda with a string[] task parameter cannot mix string or string[] captures with scalar captures'
+    if (grid_count > 0 && grid_count == managed_capture_count):
+        return captured
     if (managed_capture_count > 0):
         int array_capture_index = submit_lambda_array_capture_index(captured)
         bool supported_single_managed_capture = managed_capture_count == 1 && (captured.length() == 1 || array_capture_index >= 0)
@@ -2370,6 +2383,91 @@ private SubmitScopedRewrite rewrite_array_predicate(Node node, Node[] generated,
     generated.push(Node('Function', 'bool ' + helper_name, body))
     return SubmitScopedRewrite(Node('Call', helper_name, arguments), generated, names, index + 1, bindings)
 
+private bool submit_grid_type(string type_name):
+    return type_name == 'int[][]' || type_name == 'bool[][]' || type_name == 'string[][]'
+
+# Pack rows in argument order. Each input has one metadata slot containing
+# either its exclusive row end or its scalar value. Empty grids repeat an end.
+private SubmitScopedRewrite rewrite_submit_grids(Node lambda_node, Node[] children, BindingIR[] captured, string grid_type, string result_type, Node[] generated, string[] names, int index, BindingIR[] bindings):
+    string worker = submit_worker_name(names, index)
+    names = add_unique_name(names, worker)
+    string wrapper = submit_capture_name(names, '__tb_submit_wrapper_', index)
+    names = add_unique_name(names, wrapper)
+    string pool = submit_capture_name(names, '__tb_submit_pool_', index)
+    names = add_unique_name(names, pool)
+    string rows = submit_capture_name(names, '__tb_submit_rows_', index)
+    names = add_unique_name(names, rows)
+    string slots = submit_capture_name(names, '__tb_submit_slots_', index)
+    names = add_unique_name(names, slots)
+    index += 1
+    BindingIR[] inputs = []
+    Node[] arguments = [children[0]]
+    if (lambda_node.kind == 'Lambda'):
+        inputs.push(ir_parse_binding_decl(lambda_node.value))
+        arguments.push(children[2])
+    for (BindingIR capture : captured):
+        inputs.push(capture)
+        arguments.push(Node('Identifier', capture.name, []))
+
+    Node[] pack = [Node('Param', 'thread_pool ' + pool, [])]
+    for (BindingIR input : inputs):
+        pack.push(Node('Param', normalize_llvm_type_name(input.type_name) + ' ' + input.name, []))
+    pack.push(Node('VarDecl', grid_type + ' ' + rows, [Node('Array', '', [])]))
+    pack.push(Node('VarDecl', 'int[] ' + slots, [Node('Array', '', [])]))
+    Node[] unpack = [Node('Param', 'const ' + grid_type + ' ' + rows, [])]
+    Node row_list = Node('Identifier', rows, [])
+    Node metadata = Node('Identifier', slots, [])
+    Node length = Node('MethodCall', 'length', [row_list])
+    Node[] submit = [Node('Identifier', pool, []), Node('Identifier', worker, []), row_list]
+    # Integer grids carry metadata in a final row. Other grids use the
+    # runtime's separate int[] snapshot.
+    if (grid_type == 'int[][]'):
+        Node last = Node('Binary', '-', [length, Node('Int', '1', [])])
+        unpack.push(Node('VarDecl', 'const int[] ' + slots, [Node('Index', '', [row_list, last])]))
+    else:
+        unpack.push(Node('Param', 'const int[] ' + slots, []))
+        submit.push(metadata)
+    Node start = Node('Int', '0', [])
+    for (int i = 0; i < inputs.length(); i += 1):
+        BindingIR input = inputs[i]
+        string input_type = normalize_llvm_type_name(input.type_name)
+        Node value = Node('Identifier', input.name, [])
+        Node read = Node('Index', '', [metadata, Node('Int', i.to_string(), [])])
+        string qualifier = 'const '
+        if (input_type == grid_type):
+            string row = submit_capture_name(names, '__tb_submit_row_', index)
+            names = add_unique_name(names, row)
+            index += 1
+            Node push = Node('MethodCall', 'push', [row_list, Node('Identifier', row, [])])
+            string row_type = grid_type.substring(0, grid_type.length() - 2)
+            pack.push(Node('ForEach', 'const ' + row_type + ' ' + row, [value, Node('ExprStmt', '', [push])]))
+            value = length
+            Node end = read
+            read = Node('Slice', '', [row_list, start, end])
+            start = end
+        else:
+            if (i == 0 && lambda_node.kind == 'Lambda'):
+                qualifier = ''
+            if (input_type == 'bool'):
+                value = Node('Ternary', '', [value, Node('Int', '1', []), Node('Int', '0', [])])
+                read = Node('Binary', '!=', [read, Node('Int', '0', [])])
+        pack.push(Node('ExprStmt', '', [Node('MethodCall', 'push', [metadata, value])]))
+        unpack.push(Node('VarDecl', qualifier + input_type + ' ' + input.name, [read]))
+    if (grid_type == 'int[][]'):
+        pack.push(Node('ExprStmt', '', [Node('MethodCall', 'push', [row_list, metadata])]))
+    pack.push(Node('Return', '', [Node('MethodCall', 'submit', submit)]))
+    Node body = lambda_node.children[0]
+    if (body.kind == 'Block'):
+        SubmitRangeListRewrite normalized = rewrite_submit_range_foreach_list(body.children, names, index)
+        unpack = append_nodes(unpack, normalized.nodes)
+        names = normalized.used_names
+        index = normalized.next_index
+    else:
+        unpack.push(Node('Return', '', [body]))
+    generated.push(Node('Function', result_type + ' ' + worker, unpack))
+    generated.push(Node('Function', 'future<' + result_type + '> ' + wrapper, pack))
+    return SubmitScopedRewrite(Node('Call', wrapper, arguments), generated, names, index, bindings)
+
 SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, int next_index, Node[] functions, BindingIR[] bindings, bool include_submit, bool top_level_global_initializer):
     if (node.kind == 'MethodCall' && node.children.length() == 2):
         Node callback = node.children[1]
@@ -2611,6 +2709,17 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
                     rewritten = Node(node.kind, node.value, rewritten_children)
     if (rewrite_worker):
         Node lambda_node = node.children[1]
+        if (captured.length() > 1 || (lambda_node.kind == 'Lambda' && !captured.is_empty())):
+            string grid_type = ''
+            if (lambda_node.kind == 'Lambda'):
+                BindingIR task = ir_parse_binding_decl(lambda_node.value)
+                if (submit_grid_type(task.type_name)):
+                    grid_type = task.type_name
+            for (BindingIR capture : captured):
+                if (submit_grid_type(normalize_llvm_type_name(capture.type_name))):
+                    grid_type = normalize_llvm_type_name(capture.type_name)
+            if (grid_type != ''):
+                return rewrite_submit_grids(lambda_node, rewritten_children, captured, grid_type, worker_return_type, generated, current_names, current_index, bindings)
         if (worker_return_type == 'num' && lambda_node.kind == 'Lambda0' && captured.length() == 1):
             BindingIR capture = captured[0]
             string capture_type = capture.type_name
@@ -2701,7 +2810,6 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
         current_names = add_unique_name(current_names, worker_name)
         current_index += 1
         Node[] function_children = []
-        bool grid_task_parameter = false
         bool array_task_parameter = false
         bool separate_array_parameter = false
         bool string_array_task_string_captures = false
@@ -2709,9 +2817,8 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
         bool array_task_array_captures = false
         if (lambda_node.kind == 'Lambda' && !captured.is_empty()):
             BindingIR lambda_parameter = ir_parse_binding_decl(lambda_node.value)
-            grid_task_parameter = lambda_parameter.type_name == 'int[][]'
             array_task_parameter = lambda_parameter.type_name == 'int[]'
-            separate_array_parameter = lambda_parameter.type_name == 'string[]' || lambda_parameter.type_name == 'bool[][]' || lambda_parameter.type_name == 'string[][]'
+            separate_array_parameter = lambda_parameter.type_name == 'string[]'
             string_array_task_string_captures = separate_array_parameter && submit_lambda_string_capture_index(captured) >= 0
             string_array_task_array_captures = separate_array_parameter && submit_lambda_string_array_captures(captured)
             array_task_array_captures = array_task_parameter && submit_lambda_array_capture_index(captured) >= 0
@@ -2729,7 +2836,7 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
             current_index += 1
             if (multiple_string_captures):
                 function_children.push(Node('Param', 'const string[][] ' + environment_name, []))
-            else if (array_task_parameter || grid_task_parameter):
+            else if (array_task_parameter):
                 function_children.push(Node('Param', 'const int[][] ' + environment_name, []))
             else if (separate_array_parameter):
                 if (string_array_task_string_captures || string_array_task_array_captures):
@@ -2791,11 +2898,7 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
                 int environment_offset = 0
                 if (lambda_node.kind == 'Lambda'):
                     BindingIR parameter = ir_parse_binding_decl(lambda_node.value)
-                    if (grid_task_parameter):
-                        # Row zero holds scalar captures. Expose only the original rows to the worker.
-                        Node grid = Node('Slice', '', [Node('Identifier', environment_name, []), Node('Int', '1', [])])
-                        function_children.push(Node('VarDecl', 'const int[][] ' + parameter.name, [grid]))
-                    else if (!array_task_parameter && !separate_array_parameter):
+                    if (!array_task_parameter && !separate_array_parameter):
                         Node parameter_value = Node('Index', '', [Node('Identifier', environment_name, []), Node('Int', '0', [])])
                         if (parameter.type_name == 'bool'):
                             parameter_value = Node('Binary', '!=', [parameter_value, Node('Int', '0', [])])
@@ -2809,9 +2912,8 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
                     if (array_task_array_captures || string_array_task_array_captures):
                         continue
                     Node captured_value = Node('Index', '', [Node('Identifier', environment_name, []), Node('Int', (capture_index + environment_offset).to_string(), [])])
-                    if (array_task_parameter || grid_task_parameter):
-                        string scalar_row = grid_task_parameter ? '0' : '1'
-                        captured_value = Node('Index', '', [Node('Index', '', [Node('Identifier', environment_name, []), Node('Int', scalar_row, [])]), Node('Int', capture_index.to_string(), [])])
+                    if (array_task_parameter):
+                        captured_value = Node('Index', '', [Node('Index', '', [Node('Identifier', environment_name, []), Node('Int', '1', [])]), Node('Int', capture_index.to_string(), [])])
                     if (capture_type == 'bool'):
                         captured_value = Node('Binary', '!=', [captured_value, Node('Int', '0', [])])
                     function_children.push(Node('VarDecl', 'const ' + capture_type + ' ' + binding.name, [captured_value]))
@@ -2839,7 +2941,7 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
                 current_names = add_unique_name(current_names, wrapper_task_name)
                 current_index += 1
                 wrapper_children.push(Node('Param', parameter.type_name + ' ' + wrapper_task_name, []))
-                if (!separate_array_parameter && !grid_task_parameter):
+                if (!separate_array_parameter):
                     if (parameter.type_name == 'bool'):
                         packed_values.push(Node('Ternary', '', [Node('Identifier', wrapper_task_name, []), Node('Int', '1', []), Node('Int', '0', [])]))
                     else:
@@ -2879,16 +2981,6 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
                 for (BindingIR binding : captured):
                     environment_rows.push(Node('Identifier', binding.name, []))
                 wrapper_children.push(Node('VarDecl', 'string[][] ' + wrapper_environment_name, [Node('Array', '', environment_rows)]))
-            else if (grid_task_parameter):
-                Node scalar_row = Node('Array', '', packed_values)
-                wrapper_children.push(Node('VarDecl', 'int[][] ' + wrapper_environment_name, [Node('Array', '', [scalar_row])]))
-                Node environment = Node('Identifier', wrapper_environment_name, [])
-                Node task_grid = Node('Identifier', wrapper_task_name, [])
-                string row_name = submit_capture_name(current_names, '__tb_submit_row_', current_index)
-                current_names = add_unique_name(current_names, row_name)
-                current_index += 1
-                Node push_row = Node('MethodCall', 'push', [environment, Node('Identifier', row_name, [])])
-                wrapper_children.push(Node('ForEach', 'const int[] ' + row_name, [task_grid, Node('ExprStmt', '', [push_row])]))
             else if (array_task_parameter):
                 if (array_task_array_captures):
                     Node[] environment_rows = [Node('Identifier', wrapper_task_name, [])]
