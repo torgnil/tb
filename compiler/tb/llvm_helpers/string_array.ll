@@ -793,32 +793,28 @@ entry:
   br i1 %needs.delimiter, label %measure.delimiter.len, label %measure.start
 measure.delimiter.len:
   %delimiter.len.found = call i64 @strlen(ptr %delimiter)
+  ; There is at least one gap. Leave room for the managed header and NUL.
+  %gaps32 = sub i32 %len, 1
+  %gaps = zext i32 %gaps32 to i64
+  %max.delimiter = udiv i64 9223372036854775782, %gaps
+  %too.large = icmp ugt i64 %delimiter.len.found, %max.delimiter
+  br i1 %too.large, label %invalid, label %measure.delimiters
+measure.delimiters:
+  %delimiter.bytes = mul i64 %delimiter.len.found, %gaps
   br label %measure.start
 measure.start:
-  %delimiter.len = phi i64 [0, %entry], [%delimiter.len.found, %measure.delimiter.len]
+  %delimiter.len = phi i64 [0, %entry], [%delimiter.len.found, %measure.delimiters]
+  %initial = phi i64 [0, %entry], [%delimiter.bytes, %measure.delimiters]
   br label %measure.cond
 measure.cond:
-  %measure.index = phi i32 [0, %measure.start], [%measure.next.index, %measure.step]
-  %measure.total = phi i64 [0, %measure.start], [%measure.next.total, %measure.step]
+  %measure.index = phi i32 [0, %measure.start], [%measure.next.index, %measure.body]
+  %measure.total = phi i64 [%initial, %measure.start], [%measure.next.total, %measure.body]
   %measure.keep.loop = icmp slt i32 %measure.index, %len
   br i1 %measure.keep.loop, label %measure.body, label %measure.done
 measure.body:
   %measure.item = call ptr @tb_bootstrap_string_array_get(ptr %array, i32 %measure.index)
   %measure.item.len = call i64 @strlen(ptr %measure.item)
-  %measure.has.delimiter = icmp sgt i32 %measure.index, 0
-  %measure.delimiter.add = select i1 %measure.has.delimiter, i64 %delimiter.len, i64 0
-  %measure.with.delimiter = add i64 %measure.total, %measure.delimiter.add
-  %measure.delimiter.overflow = icmp ult i64 %measure.with.delimiter, %measure.total
-  %measure.delimiter.too.large = icmp ugt i64 %measure.with.delimiter, 9223372036854775782
-  %measure.delimiter.invalid = or i1 %measure.delimiter.overflow, %measure.delimiter.too.large
-  br i1 %measure.delimiter.invalid, label %invalid, label %measure.item.length
-measure.item.length:
-  %measure.next.total = add i64 %measure.with.delimiter, %measure.item.len
-  %measure.item.overflow = icmp ult i64 %measure.next.total, %measure.with.delimiter
-  %measure.item.too.large = icmp ugt i64 %measure.next.total, 9223372036854775782
-  %measure.item.invalid = or i1 %measure.item.overflow, %measure.item.too.large
-  br i1 %measure.item.invalid, label %invalid, label %measure.step
-measure.step:
+  %measure.next.total = call i64 @tb_checked_string_append_length(i64 %measure.total, i64 %measure.item.len)
   %measure.next.index = add i32 %measure.index, 1
   br label %measure.cond
 measure.done:
