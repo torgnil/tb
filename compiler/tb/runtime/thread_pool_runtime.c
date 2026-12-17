@@ -437,15 +437,12 @@ static void tb_future_int_array_fail(tb_future_int_array* future, char* error) {
     tb_future_int_array_release_internal(future);
 }
 
-static void tb_rethrow_async_error(char* error) {
-    void* handler = __tb_exception_handler;
-    /* Each await transfers a new owned message reference to its catch. */
-    if (error != NULL) {
-        __tb_exception_message = (char*)tb_runtime_retain(error);
-    } else {
-        __tb_exception_message = NULL;
-    }
-    tb_runtime_longjmp(handler, 1);
+static void tb_future_unlock_and_rethrow(pthread_mutex_t* mutex, char* error) {
+    /* Take the catch's reference before unlocking. Never jump with the lock held. */
+    char* message = error == NULL ? NULL : (char*)tb_runtime_retain(error);
+    pthread_mutex_unlock(mutex);
+    __tb_exception_message = message;
+    tb_runtime_longjmp(__tb_exception_handler, 1);
 }
 
 static void* tb_thread_pool_worker(void* raw_pool) {
@@ -2199,19 +2196,16 @@ void tb_future_i64_release(tb_future_i64* future) {
 
 int64_t tb_future_i64_await(tb_future_i64* future) {
     int64_t result = 0;
-    bool failed = false;
-    char* error = NULL;
     pthread_mutex_lock(&future->mutex);
     while (!future->done) {
         pthread_cond_wait(&future->cond, &future->mutex);
     }
-    failed = future->failed;
-    error = future->error;
+    if (future->failed) {
+        tb_future_unlock_and_rethrow(&future->mutex, future->error);
+        return result;
+    }
     result = future->result;
     pthread_mutex_unlock(&future->mutex);
-    if (failed) {
-        tb_rethrow_async_error(error);
-    }
     return result;
 }
 
@@ -2234,19 +2228,16 @@ void tb_future_num_release(tb_future_num* future) {
 
 tb_num tb_future_num_await(tb_future_num* future) {
     tb_num result = {0, 0};
-    bool failed = false;
-    char* error = NULL;
     pthread_mutex_lock(&future->mutex);
     while (!future->done) {
         pthread_cond_wait(&future->cond, &future->mutex);
     }
-    failed = future->failed;
-    error = future->error;
+    if (future->failed) {
+        tb_future_unlock_and_rethrow(&future->mutex, future->error);
+        return result;
+    }
     result = future->result;
     pthread_mutex_unlock(&future->mutex);
-    if (failed) {
-        tb_rethrow_async_error(error);
-    }
     return result;
 }
 
@@ -2299,19 +2290,16 @@ void tb_future_bool_release(tb_future_bool* future) {
 
 bool tb_future_bool_await(tb_future_bool* future) {
     bool result = false;
-    bool failed = false;
-    char* error = NULL;
     pthread_mutex_lock(&future->mutex);
     while (!future->done) {
         pthread_cond_wait(&future->cond, &future->mutex);
     }
-    failed = future->failed;
-    error = future->error;
+    if (future->failed) {
+        tb_future_unlock_and_rethrow(&future->mutex, future->error);
+        return result;
+    }
     result = future->result;
     pthread_mutex_unlock(&future->mutex);
-    if (failed) {
-        tb_rethrow_async_error(error);
-    }
     return result;
 }
 
@@ -2349,22 +2337,19 @@ void tb_future_string_release(tb_future_string* future) {
 
 char* tb_future_string_await(tb_future_string* future) {
     char* result = NULL;
-    bool failed = false;
-    char* error = NULL;
     pthread_mutex_lock(&future->mutex);
     while (!future->done) {
         pthread_cond_wait(&future->cond, &future->mutex);
     }
-    failed = future->failed;
-    error = future->error;
+    if (future->failed) {
+        tb_future_unlock_and_rethrow(&future->mutex, future->error);
+        return result;
+    }
     result = future->result;
-    if (!failed && result != NULL) {
+    if (result != NULL) {
         result = (char*)tb_runtime_retain(result);
     }
     pthread_mutex_unlock(&future->mutex);
-    if (failed) {
-        tb_rethrow_async_error(error);
-    }
     return result;
 }
 
@@ -2407,9 +2392,7 @@ static void* tb_future_array_await_snapshot(
         pthread_cond_wait(&future->cond, &future->mutex);
     }
     if (future->failed) {
-        char* error = future->error;
-        pthread_mutex_unlock(&future->mutex);
-        tb_rethrow_async_error(error);
+        tb_future_unlock_and_rethrow(&future->mutex, future->error);
         return NULL;
     }
 
