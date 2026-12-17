@@ -4,21 +4,29 @@
 
 define private ptr @tb_prio_heap_new(i32 %len, ptr %cmp) {
 entry:
+  %negative = icmp slt i32 %len, 0
+  br i1 %negative, label %abort, label %create
+create:
   %heap = call ptr @malloc(i64 32)
   %failed = icmp eq ptr %heap, null
-  br i1 %failed, label %abort, label %allocate
+  br i1 %failed, label %abort, label %check.empty
+check.empty:
+  %empty = icmp eq i32 %len, 0
+  br i1 %empty, label %init, label %allocate
 allocate:
   %small = icmp ult i32 %len, 8
-  %capacity = select i1 %small, i32 8, i32 %len
-  %capacity64 = zext i32 %capacity to i64
+  %initial = select i1 %small, i32 8, i32 %len
+  %capacity64 = zext i32 %initial to i64
   %bytes = mul i64 %capacity64, 16
-  %data = call ptr @malloc(i64 %bytes)
-  %data.failed = icmp eq ptr %data, null
+  %buffer = call ptr @malloc(i64 %bytes)
+  %data.failed = icmp eq ptr %buffer, null
   br i1 %data.failed, label %abort, label %init
 abort:
   call void @abort()
   unreachable
 init:
+  %data = phi ptr [null, %check.empty], [%buffer, %allocate]
+  %capacity = phi i32 [0, %check.empty], [%initial, %allocate]
   %cmp.ptr = getelementptr inbounds %tb_prio_heap, ptr %heap, i32 0, i32 1
   %len.ptr = getelementptr inbounds %tb_prio_heap, ptr %heap, i32 0, i32 2
   %capacity.ptr = getelementptr inbounds %tb_prio_heap, ptr %heap, i32 0, i32 3
@@ -145,7 +153,10 @@ grow:
 allocate:
   %large = icmp ugt i32 %capacity, 1073741823
   %double = shl i32 %capacity, 1
-  %new.capacity = select i1 %large, i32 2147483647, i32 %double
+  %bounded = select i1 %large, i32 2147483647, i32 %double
+  ; The first push into an empty queue uses realloc(null, bytes).
+  %first = icmp eq i32 %capacity, 0
+  %new.capacity = select i1 %first, i32 8, i32 %bounded
   %capacity64 = zext i32 %new.capacity to i64
   %bytes = mul i64 %capacity64, 16
   %new.data = call ptr @realloc(ptr %data, i64 %bytes)
