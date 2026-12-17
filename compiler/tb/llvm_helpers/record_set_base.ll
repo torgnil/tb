@@ -78,81 +78,45 @@ entry:
 define private ptr @tb_bootstrap_record_set_union___RECORD__(ptr %left, ptr %right) {
 entry:
   %result = call ptr @tb_bootstrap_record_set_new___RECORD__()
-  %left.len = call i32 @tb_bootstrap_record_set_length___RECORD__(ptr %left)
-  %right.len = call i32 @tb_bootstrap_record_set_length___RECORD__(ptr %right)
-  br label %left.loop.cond
-left.loop.cond:
-  %left.index = phi i32 [0, %entry], [%left.next.index, %left.loop.step]
-  %left.keep.loop = icmp slt i32 %left.index, %left.len
-  br i1 %left.keep.loop, label %left.loop.body, label %right.loop.cond
-left.loop.body:
-  %left.item = call ptr @tb_bootstrap_record_set_get___RECORD__(ptr %left, i32 %left.index)
-  %left.copy = call ptr @tb_bootstrap_record_clone___RECORD__(ptr %left.item)
-  %left.ignored = call i32 @tb_bootstrap_record_set_add___RECORD__(ptr %result, ptr %left.copy, i1 true)
-  br label %left.loop.step
-left.loop.step:
-  %left.next.index = add i32 %left.index, 1
-  br label %left.loop.cond
-right.loop.cond:
-  %right.index = phi i32 [0, %left.loop.cond], [%right.next.index, %right.loop.step]
-  %right.keep.loop = icmp slt i32 %right.index, %right.len
-  br i1 %right.keep.loop, label %right.loop.body, label %done
-right.loop.body:
-  %right.item = call ptr @tb_bootstrap_record_set_get___RECORD__(ptr %right, i32 %right.index)
-  %right.copy = call ptr @tb_bootstrap_record_clone___RECORD__(ptr %right.item)
-  %right.ignored = call i32 @tb_bootstrap_record_set_add___RECORD__(ptr %result, ptr %right.copy, i1 true)
-  br label %right.loop.step
-right.loop.step:
-  %right.next.index = add i32 %right.index, 1
-  br label %right.loop.cond
-done:
+  call void @tb_bootstrap_record_array_extend___RECORD__(ptr %result, ptr %left)
+  call void @tb_record_set_append_filtered___RECORD__(ptr %result, ptr %right, ptr %left, i1 false)
   ret ptr %result
 }
 define private ptr @tb_bootstrap_record_set_intersection___RECORD__(ptr %left, ptr %right) {
 entry:
   %result = call ptr @tb_bootstrap_record_set_new___RECORD__()
-  %left.len = call i32 @tb_bootstrap_record_set_length___RECORD__(ptr %left)
-  br label %loop.cond
-loop.cond:
-  %index = phi i32 [0, %entry], [%next.index, %loop.step]
-  %keep.loop = icmp slt i32 %index, %left.len
-  br i1 %keep.loop, label %loop.body, label %done
-loop.body:
-  %item = call ptr @tb_bootstrap_record_set_get___RECORD__(ptr %left, i32 %index)
-  %present = call i1 @tb_bootstrap_record_set_contains___RECORD__(ptr %right, ptr %item)
-  br i1 %present, label %add.item, label %loop.step
-add.item:
-  %copy = call ptr @tb_bootstrap_record_clone___RECORD__(ptr %item)
-  %ignored = call i32 @tb_bootstrap_record_set_add___RECORD__(ptr %result, ptr %copy, i1 true)
-  br label %loop.step
-loop.step:
-  %next.index = add i32 %index, 1
-  br label %loop.cond
-done:
+  call void @tb_record_set_append_filtered___RECORD__(ptr %result, ptr %left, ptr %right, i1 true)
   ret ptr %result
 }
 define private ptr @tb_bootstrap_record_set_difference___RECORD__(ptr %left, ptr %right) {
 entry:
   %result = call ptr @tb_bootstrap_record_set_new___RECORD__()
-  %left.len = call i32 @tb_bootstrap_record_set_length___RECORD__(ptr %left)
+  call void @tb_record_set_append_filtered___RECORD__(ptr %result, ptr %left, ptr %right, i1 false)
+  ret ptr %result
+}
+; Source entries are unique. Union excludes records already copied from the left.
+define private void @tb_record_set_append_filtered___RECORD__(ptr %result, ptr %source, ptr %other, i1 %keep.present) {
+entry:
+  %source.len = call i32 @tb_bootstrap_record_set_length___RECORD__(ptr %source)
   br label %loop.cond
 loop.cond:
   %index = phi i32 [0, %entry], [%next.index, %loop.step]
-  %keep.loop = icmp slt i32 %index, %left.len
+  %keep.loop = icmp slt i32 %index, %source.len
   br i1 %keep.loop, label %loop.body, label %done
 loop.body:
-  %item = call ptr @tb_bootstrap_record_set_get___RECORD__(ptr %left, i32 %index)
-  %present = call i1 @tb_bootstrap_record_set_contains___RECORD__(ptr %right, ptr %item)
-  br i1 %present, label %loop.step, label %add.item
+  %item = call ptr @tb_bootstrap_record_set_get___RECORD__(ptr %source, i32 %index)
+  %present = call i1 @tb_bootstrap_record_set_contains___RECORD__(ptr %other, ptr %item)
+  %keep = icmp eq i1 %present, %keep.present
+  br i1 %keep, label %add.item, label %loop.step
 add.item:
   %copy = call ptr @tb_bootstrap_record_clone___RECORD__(ptr %item)
-  %ignored = call i32 @tb_bootstrap_record_set_add___RECORD__(ptr %result, ptr %copy, i1 true)
+  %ignored = call i32 @tb_bootstrap_record_array_push___RECORD__(ptr %result, ptr %copy, i1 true)
   br label %loop.step
 loop.step:
   %next.index = add i32 %index, 1
   br label %loop.cond
 done:
-  ret ptr %result
+  ret void
 }
 define private void @tb_bootstrap_record_set_free___RECORD__(ptr %set) {
 entry:
