@@ -1009,16 +1009,9 @@ entry:
   %total.len = add i64 %digits, %sign.len
   ret i64 %total.len
 }
-define private void @tb_bootstrap_write_int_decimal(ptr %dst, i64 %value) {
+; Write a magnitude backwards from the exclusive end, returning its first digit.
+define private ptr @tb_write_uint_decimal_backwards(ptr %term, i64 %magnitude) {
 entry:
-  %is.negative = icmp slt i64 %value, 0
-  %magnitude.neg = sub i64 0, %value
-  %magnitude = select i1 %is.negative, i64 %magnitude.neg, i64 %value
-  %digit.count = call i64 @tb_bootstrap_uint_decimal_length(i64 %magnitude)
-  %sign.len = select i1 %is.negative, i64 1, i64 0
-  %total.len = add i64 %digit.count, %sign.len
-  %term = getelementptr inbounds i8, ptr %dst, i64 %total.len
-  store i8 0, ptr %term
   br label %digits.cond
 digits.cond:
   %current = phi i64 [%magnitude, %entry], [%next.current, %digits.step]
@@ -1034,6 +1027,19 @@ digits.step:
   %next.current = udiv i64 %current, 10
   br label %digits.cond
 digits.done:
+  ret ptr %prev.ptr
+}
+define private void @tb_bootstrap_write_int_decimal(ptr %dst, i64 %value) {
+entry:
+  %is.negative = icmp slt i64 %value, 0
+  %magnitude.neg = sub i64 0, %value
+  %magnitude = select i1 %is.negative, i64 %magnitude.neg, i64 %value
+  %digit.count = call i64 @tb_bootstrap_uint_decimal_length(i64 %magnitude)
+  %sign.len = select i1 %is.negative, i64 1, i64 0
+  %total.len = add i64 %digit.count, %sign.len
+  %term = getelementptr inbounds i8, ptr %dst, i64 %total.len
+  store i8 0, ptr %term
+  %first = call ptr @tb_write_uint_decimal_backwards(ptr %term, i64 %magnitude)
   br i1 %is.negative, label %write.sign, label %done
 write.sign:
   store i8 45, ptr %dst
