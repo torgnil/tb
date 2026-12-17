@@ -340,13 +340,15 @@ private string[] thread_pool_submit_supported_arg_types():
     return ['int', 'bool', 'string', 'int[]', 'bool[]', 'int[][]', 'bool[][]', 'string[]', 'string[][]']
 
 private string[] thread_pool_submit_supported_future_types():
-    return ['future<int>', 'future<bool>', 'future<string>', 'future<int[]>', 'future<int[][]>', 'future<string[]>', 'future<num>']
+    return ['future<int>', 'future<bool>', 'future<string>', 'future<int[]>', 'future<bool[]>', 'future<int[][]>', 'future<string[]>', 'future<num>']
 
 private bool llvm_thread_pool_submit_signature_supported(string future_type, string arg_type):
     future_type = normalize_llvm_type_name(future_type)
     arg_type = normalize_llvm_type_name(arg_type)
     if (future_type == 'future<num>'):
         return arg_type == 'void' || arg_type == 'num' || arg_type == 'int' || arg_type == 'int[]'
+    if (future_type == 'future<bool[]>'):
+        return arg_type == 'void' || arg_type == 'bool[]' || arg_type == 'bool[][]'
     if (future_type == 'future<string[]>'):
         return arg_type == 'void' || arg_type == 'string[]' || arg_type == 'string[][]'
     if (arg_type == 'bool[]'):
@@ -372,6 +374,12 @@ private string llvm_thread_pool_submit_name(string future_type, string arg_type)
         return '@tb_thread_pool_submit_bool'
     if (future_type == 'future<string>' && arg_type == 'void'):
         return '@tb_thread_pool_submit_string'
+    if (future_type == 'future<bool[]>'):
+        if (arg_type == 'bool[]'):
+            return '@tb_thread_pool_submit_bool_array_bool_array'
+        if (arg_type == 'bool[][]'):
+            return '@tb_thread_pool_submit_bool_array_bool_array_array'
+        return '@tb_thread_pool_submit_bool_array'
     if (future_type == 'future<int[]>' && arg_type == 'void'):
         return '@tb_thread_pool_submit_int_array'
     if (future_type == 'future<int[][]>' && arg_type == 'void'):
@@ -485,6 +493,8 @@ private string llvm_thread_pool_submit_array_int_array_name(string future_type, 
         return '@tb_thread_pool_submit_bool_' + suffix
     if (future_type == 'future<string>' && first_arg_type != 'bool[][]'):
         return '@tb_thread_pool_submit_string_' + suffix
+    if (future_type == 'future<bool[]>' && first_arg_type == 'bool[][]'):
+        return '@tb_thread_pool_submit_bool_array_bool_array_array_int_array'
     if (future_type == 'future<string[]>' && (first_arg_type == 'string[]' || first_arg_type == 'string[][]')):
         return '@tb_thread_pool_submit_string_array_' + suffix
     return ''
@@ -538,6 +548,11 @@ private string[] emit_thread_pool_runtime_declarations():
         'declare ptr @tb_thread_pool_submit_string_array_string_array_array(ptr, ptr, ptr)',
         'declare ptr @tb_thread_pool_submit_string_array_string_array_int_array(ptr, ptr, ptr, ptr)',
         'declare ptr @tb_thread_pool_submit_string_array_string_array_array_int_array(ptr, ptr, ptr, ptr)',
+        'declare ptr @tb_thread_pool_submit_bool_array(ptr, ptr)',
+        'declare ptr @tb_thread_pool_submit_bool_array_bool_array(ptr, ptr, ptr)',
+        'declare ptr @tb_thread_pool_submit_bool_array_bool_array_array(ptr, ptr, ptr)',
+        'declare ptr @tb_thread_pool_submit_bool_array_bool_array_array_int_array(ptr, ptr, ptr, ptr)',
+        'declare ptr @tb_future_bool_array_await(ptr)',
         'declare ptr @tb_future_string_array_retain(ptr)',
         'declare void @tb_future_string_array_release(ptr)',
         'declare ptr @tb_future_string_array_await(ptr)',
@@ -2166,7 +2181,7 @@ bool temp_needs_backend_free(ParsedFunction function_ir, string temp_name):
         return true
     if (result_type == 'thread_pool'):
         return op.detail == 'call'
-    if (result_type == 'future<int>' || result_type == 'future<num>' || result_type == 'future<bool>' || result_type == 'future<string>' || result_type == 'future<int[]>' || result_type == 'future<int[][]>' || result_type == 'future<string[]>'):
+    if (result_type == 'future<int>' || result_type == 'future<num>' || result_type == 'future<bool>' || result_type == 'future<string>' || result_type == 'future<int[]>' || result_type == 'future<bool[]>' || result_type == 'future<int[][]>' || result_type == 'future<string[]>'):
         return op.detail == 'method-call'
     if (result_type == 'string[]'):
         if (op.detail == 'method-call-lambda' && op.args.length() >= 4 && (op.args[0] == 'flat_map_string_expr' || op.args[0] == 'flat_map_string_expr_captured')):
@@ -2332,7 +2347,7 @@ string emit_backend_release_ptr(string type_name, string ptr_name):
         return '  call void @tb_future_bool_release(ptr ' + ptr_name + ')'
     if (type_name == 'future<string>'):
         return '  call void @tb_future_string_release(ptr ' + ptr_name + ')'
-    if (type_name == 'future<int[]>'):
+    if (type_name == 'future<int[]>' || type_name == 'future<bool[]>'):
         return '  call void @tb_future_int_array_release(ptr ' + ptr_name + ')'
     if (type_name == 'future<int[][]>'):
         return '  call void @tb_future_int_array_array_release(ptr ' + ptr_name + ')'
@@ -2899,7 +2914,9 @@ bool temp_is_future_string(ParsedFunction function_ir, string temp_name):
     return normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, temp_name)) == 'future<string>'
 
 bool temp_is_future_int_array(ParsedFunction function_ir, string temp_name):
-    return normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, temp_name)) == 'future<int[]>'
+    # Both use the same reference-counted future with a type-specific result destructor.
+    string type_name = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, temp_name))
+    return type_name == 'future<int[]>' || type_name == 'future<bool[]>'
 
 bool temp_is_future_int_array_array(ParsedFunction function_ir, string temp_name):
     return normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, temp_name)) == 'future<int[][]>'
@@ -3006,7 +3023,7 @@ string[] emit_future_string_array_materialize_if_needed(ParsedFunction function_
 
 bool is_thread_pool_or_future_type(string type_name):
     type_name = normalize_llvm_type_name(type_name)
-    return is_thread_pool_type_name(type_name) || type_name == 'future<int>' || type_name == 'future<num>' || type_name == 'future<bool>' || type_name == 'future<string>' || type_name == 'future<int[]>' || type_name == 'future<int[][]>' || type_name == 'future<string[]>'
+    return is_thread_pool_type_name(type_name) || type_name == 'future<int>' || type_name == 'future<num>' || type_name == 'future<bool>' || type_name == 'future<string>' || type_name == 'future<int[]>' || type_name == 'future<bool[]>' || type_name == 'future<int[][]>' || type_name == 'future<string[]>'
 
 string[] emit_thread_pool_or_future_materialize_if_needed(ParsedFunction function_ir, string temp_name, string type_name, string temp_suffix):
     type_name = normalize_llvm_type_name(type_name)
@@ -3020,7 +3037,7 @@ string[] emit_thread_pool_or_future_materialize_if_needed(ParsedFunction functio
         return emit_future_bool_materialize_if_needed(function_ir, temp_name, temp_suffix)
     if (type_name == 'future<string>'):
         return emit_future_string_materialize_if_needed(function_ir, temp_name, temp_suffix)
-    if (type_name == 'future<int[]>'):
+    if (type_name == 'future<int[]>' || type_name == 'future<bool[]>'):
         return emit_future_int_array_materialize_if_needed(function_ir, temp_name, temp_suffix)
     if (type_name == 'future<int[][]>'):
         return emit_future_int_array_array_materialize_if_needed(function_ir, temp_name, temp_suffix)
@@ -3040,7 +3057,7 @@ string thread_pool_or_future_owned_value(ParsedFunction function_ir, string temp
         return emit_future_bool_owned_value(function_ir, temp_name, temp_suffix)
     if (type_name == 'future<string>'):
         return emit_future_string_owned_value(function_ir, temp_name, temp_suffix)
-    if (type_name == 'future<int[]>'):
+    if (type_name == 'future<int[]>' || type_name == 'future<bool[]>'):
         return emit_future_int_array_owned_value(function_ir, temp_name, temp_suffix)
     if (type_name == 'future<int[][]>'):
         return emit_future_int_array_array_owned_value(function_ir, temp_name, temp_suffix)
@@ -8754,6 +8771,10 @@ string emit_method_call_value_instruction_core(ProgramIR program, ParsedFunction
         if (op.args.length() != 2):
             throw 'unsupported llvm future<string> await arity'
         return '  ' + lhs + ' = call ptr @tb_future_string_await(ptr ' + temp_ref(op.args[1]) + ')'
+    if (method_name == 'await' && method_base_type == 'future<bool[]>'):
+        if (op.args.length() != 2):
+            throw 'unsupported llvm future<bool[]> await arity'
+        return '  ' + lhs + ' = call ptr @tb_future_bool_array_await(ptr ' + temp_ref(op.args[1]) + ')'
     if (method_name == 'await' && method_base_type == 'future<int[]>'):
         if (op.args.length() != 2):
             throw 'unsupported llvm future<int[]> await arity'
@@ -8782,7 +8803,7 @@ string emit_method_call_value_instruction_core(ProgramIR program, ParsedFunction
         if (op.args.length() != 2):
             throw 'unsupported llvm future<string> is_done arity'
         return '  ' + lhs + ' = call i1 @tb_future_string_is_done(ptr ' + temp_ref(op.args[1]) + ')'
-    if (method_name == 'is_done' && method_base_type == 'future<int[]>'):
+    if (method_name == 'is_done' && (method_base_type == 'future<int[]>' || method_base_type == 'future<bool[]>')):
         if (op.args.length() != 2):
             throw 'unsupported llvm future<int[]> is_done arity'
         return '  ' + lhs + ' = call i1 @tb_future_int_array_is_done(ptr ' + temp_ref(op.args[1]) + ')'
@@ -8810,7 +8831,7 @@ string emit_method_call_value_instruction_core(ProgramIR program, ParsedFunction
         if (op.args.length() != 3):
             throw 'unsupported llvm future<string> wait_for arity'
         return '  ' + lhs + ' = call i1 @tb_future_string_wait_for(ptr ' + temp_ref(op.args[1]) + ', i64 ' + temp_ref(op.args[2]) + ')'
-    if (method_name == 'wait_for' && method_base_type == 'future<int[]>'):
+    if (method_name == 'wait_for' && (method_base_type == 'future<int[]>' || method_base_type == 'future<bool[]>')):
         if (op.args.length() != 3):
             throw 'unsupported llvm future<int[]> wait_for arity'
         return '  ' + lhs + ' = call i1 @tb_future_int_array_wait_for(ptr ' + temp_ref(op.args[1]) + ', i64 ' + temp_ref(op.args[2]) + ')'
@@ -11271,7 +11292,7 @@ string[] emit_terminator(ParsedFunction function_ir, BlockIR block, TerminatorIR
                 lines.push(restore_line)
             lines.push('  ret ptr ' + returned_value)
             return lines
-        if (normalize_llvm_type_name(result_type) == 'future<int[]>'):
+        if (normalize_llvm_type_name(result_type) == 'future<int[]>' || normalize_llvm_type_name(result_type) == 'future<bool[]>'):
             string[] lines = emit_future_int_array_materialize_if_needed(function_ir, terminator.args[0], 'return.' + temp_suffix)
             string returned_value = temp_ref(terminator.args[0])
             if (temp_is_future_int_array(function_ir, terminator.args[0]) && !temp_needs_backend_free(function_ir, terminator.args[0])):
