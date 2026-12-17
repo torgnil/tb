@@ -8393,7 +8393,13 @@ private string emit_fifo_push(ParsedFunction function_ir, string queue_name, str
 private string emit_fifo_literal(ParsedFunction function_ir, LinearInstruction op, string queue_type):
     string item_type = fifo_item_type(queue_type)
     string destroy = item_type == 'int' ? 'null' : '@tb_bootstrap_record_free_' + item_type
-    string[] lines = ['  ' + temp_ref(op.lhs) + ' = call ptr @tb_fifo_new(ptr ' + destroy + ')']
+    # Masked ring indices require a power of two. Literal counts fit in i32,
+    # so rounding up and converting slots to bytes both fit in i64.
+    int count = op.args.length()
+    int capacity = count == 0 ? 0 : 8
+    while (capacity < count):
+        capacity = capacity * 2
+    string[] lines = ['  ' + temp_ref(op.lhs) + ' = call ptr @tb_fifo_new(ptr ' + destroy + ', i64 ' + capacity + ')']
     for (int i = 0; i < op.args.length(); i++):
         lines.push(emit_fifo_push(function_ir, op.lhs, op.args[i], item_type, op.lhs + '.push.' + i))
     return join_llvm_strings(lines, '\n')
@@ -13847,7 +13853,7 @@ string[] llvm_codegen_ir_borrowed(ProgramIR program):
     if (needs_fifo):
         for (string helper in llvm_embedded_helper_text('fifo_queue.ll').split_lines()):
             lines.push(helper)
-    if (needs_records || needs_maps || needs_int_set):
+    if (needs_records || needs_maps || needs_int_set || needs_fifo):
         for (string helper in llvm_embedded_helper_text('checked_alloc.ll').split_lines()):
             lines.push(helper)
     if (needs_owned_slot_moves):
@@ -14320,7 +14326,7 @@ void llvm_print_ir(ProgramIR program):
     if (needs_fifo):
         for (string line in llvm_embedded_helper_text('fifo_queue.ll').split_lines()):
             print(line)
-    if (needs_records || needs_maps || needs_int_set):
+    if (needs_records || needs_maps || needs_int_set || needs_fifo):
         for (string line in llvm_embedded_helper_text('checked_alloc.ll').split_lines()):
             print(line)
     if (needs_owned_slot_moves):

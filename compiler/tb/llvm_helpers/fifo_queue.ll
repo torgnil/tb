@@ -1,19 +1,24 @@
 %tb_fifo = type { i64, i64, i64, ptr, ptr, i64 }
 
-define private ptr @tb_fifo_new(ptr %destroy) {
+define private ptr @tb_fifo_new(ptr %destroy, i64 %capacity) {
 entry:
-  %q = call ptr @malloc(i64 48)
-  %failed = icmp eq ptr %q, null
-  br i1 %failed, label %abort, label %init
-abort:
-  call void @abort()
-  unreachable
-init:
+  %q = call ptr @tb_checked_alloc(i64 48)
   store %tb_fifo zeroinitializer, ptr %q
   %destroy.ptr = getelementptr inbounds %tb_fifo, ptr %q, i32 0, i32 4
   store ptr %destroy, ptr %destroy.ptr
   %refs.ptr = getelementptr inbounds %tb_fifo, ptr %q, i32 0, i32 5
   store i64 1, ptr %refs.ptr
+  %empty = icmp eq i64 %capacity, 0
+  br i1 %empty, label %done, label %reserve
+reserve:
+  %bytes = mul i64 %capacity, 8
+  %data = call ptr @tb_checked_alloc(i64 %bytes)
+  %cap.ptr = getelementptr inbounds %tb_fifo, ptr %q, i32 0, i32 2
+  %data.ptr = getelementptr inbounds %tb_fifo, ptr %q, i32 0, i32 3
+  store i64 %capacity, ptr %cap.ptr
+  store ptr %data, ptr %data.ptr
+  br label %done
+done:
   ret ptr %q
 }
 
@@ -51,9 +56,8 @@ allocate:
   %twice = mul i64 %cap, 2
   %new.cap = select i1 %empty, i64 8, i64 %twice
   %bytes = mul i64 %new.cap, 8
-  %new.data = call ptr @malloc(i64 %bytes)
-  %failed = icmp eq ptr %new.data, null
-  br i1 %failed, label %abort, label %copy
+  %new.data = call ptr @tb_checked_alloc(i64 %bytes)
+  br label %copy
 abort:
   call void @abort()
   unreachable
