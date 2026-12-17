@@ -69,61 +69,55 @@ entry:
   ; Left entries are already unique. A zero-length range also handles a null set.
   %left.length = call i32 @tb_bootstrap_string_set_length(ptr %left)
   %result = call ptr @tb_string_array_copy_range(ptr %left, i32 0, i32 %left.length)
-  %right.length = call i32 @tb_bootstrap_string_set_length(ptr %right)
-  br label %right.condition
-right.condition:
-  %right.index = phi i32 [0, %entry], [%right.next, %right.body]
-  %right.more = icmp slt i32 %right.index, %right.length
-  br i1 %right.more, label %right.body, label %done
-right.body:
-  %right.value = call ptr @tb_bootstrap_string_set_get(ptr %right, i32 %right.index)
-  %right.ignored = call i32 @tb_bootstrap_string_set_add(ptr %result, ptr %right.value, i1 false)
-  %right.next = add i32 %right.index, 1
-  br label %right.condition
-done:
+  call void @tb_string_set_append_filtered(ptr %result, ptr %right, ptr %left, i1 false)
   ret ptr %result
 }
 define private ptr @tb_bootstrap_string_set_intersection(ptr %left, ptr %right) {
 entry:
   %result = call ptr @tb_bootstrap_string_set_new()
-  %left.length = call i32 @tb_bootstrap_string_set_length(ptr %left)
-  br label %condition
-condition:
-  %index = phi i32 [0, %entry], [%next, %step]
-  %more = icmp slt i32 %index, %left.length
-  br i1 %more, label %body, label %done
-body:
-  %value = call ptr @tb_bootstrap_string_set_get(ptr %left, i32 %index)
-  %present = call i1 @tb_bootstrap_string_set_contains(ptr %right, ptr %value)
-  br i1 %present, label %add.value, label %step
-add.value:
-  %ignored = call i32 @tb_bootstrap_string_set_add(ptr %result, ptr %value, i1 false)
-  br label %step
-step:
-  %next = add i32 %index, 1
-  br label %condition
-done:
+  call void @tb_string_set_append_filtered(ptr %result, ptr %left, ptr %right, i1 true)
   ret ptr %result
 }
 define private ptr @tb_bootstrap_string_set_difference(ptr %left, ptr %right) {
 entry:
   %result = call ptr @tb_bootstrap_string_set_new()
-  %left.length = call i32 @tb_bootstrap_string_set_length(ptr %left)
+  call void @tb_string_set_append_filtered(ptr %result, ptr %left, ptr %right, i1 false)
+  ret ptr %result
+}
+; Source entries are unique. For union, exclude everything in the initial result.
+define private void @tb_string_set_append_filtered(ptr %result, ptr %source, ptr %other, i1 %keep.present) {
+entry:
+  %length = call i32 @tb_bootstrap_string_set_length(ptr %source)
   br label %condition
 condition:
   %index = phi i32 [0, %entry], [%next, %step]
-  %more = icmp slt i32 %index, %left.length
+  %more = icmp slt i32 %index, %length
   br i1 %more, label %body, label %done
 body:
-  %value = call ptr @tb_bootstrap_string_set_get(ptr %left, i32 %index)
-  %present = call i1 @tb_bootstrap_string_set_contains(ptr %right, ptr %value)
-  br i1 %present, label %step, label %add.value
-add.value:
-  %ignored = call i32 @tb_bootstrap_string_set_add(ptr %result, ptr %value, i1 false)
+  %value = call ptr @tb_bootstrap_string_set_get(ptr %source, i32 %index)
+  %present = call i1 @tb_bootstrap_string_set_contains(ptr %other, ptr %value)
+  %keep = icmp eq i1 %present, %keep.present
+  br i1 %keep, label %prepare, label %step
+prepare:
+  %owned.ptr = getelementptr inbounds %tb_bootstrap_string_array, ptr %source, i32 0, i32 3
+  %owned = load ptr, ptr %owned.ptr
+  %flag.ptr = getelementptr inbounds i8, ptr %owned, i32 %index
+  %flag = load i8, ptr %flag.ptr
+  %managed = icmp ne i8 %flag, 0
+  br i1 %managed, label %retain, label %copy
+retain:
+  %retained = call ptr @tb_retain(ptr %value)
+  br label %append
+copy:
+  %copied = call ptr @tb_bootstrap_string_copy(ptr %value)
+  br label %append
+append:
+  %item = phi ptr [%retained, %retain], [%copied, %copy]
+  %ignored = call i32 @tb_bootstrap_string_array_push(ptr %result, ptr %item, i1 true)
   br label %step
 step:
   %next = add i32 %index, 1
   br label %condition
 done:
-  ret ptr %result
+  ret void
 }
