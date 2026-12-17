@@ -511,6 +511,13 @@ private string llvm_thread_pool_submit_array_int_array_name(string future_type, 
 
 private string[] emit_thread_pool_runtime_declarations():
     return [
+        'declare ptr @tb_thread_pool_submit_array_grids(ptr, ptr, ptr, ptr, ptr, ptr)',
+        'declare void @tb_thread_pool_int_array_snapshot_free(ptr)',
+        'declare void @tb_thread_pool_bool_array_snapshot_free(ptr)',
+        'declare void @tb_thread_pool_string_array_snapshot_free(ptr)',
+        'declare void @tb_thread_pool_int_array_array_snapshot_free(ptr)',
+        'declare void @tb_thread_pool_bool_array_array_snapshot_free(ptr)',
+        'declare void @tb_thread_pool_string_array_array_snapshot_free(ptr)',
         'declare ptr @tb_thread_pool_submit_i64_grids(ptr, ptr, ptr, ptr, ptr)',
         'declare ptr @tb_thread_pool_submit_bool_grids(ptr, ptr, ptr, ptr, ptr)',
         'declare ptr @tb_thread_pool_submit_string_grids(ptr, ptr, ptr, ptr, ptr)',
@@ -8873,17 +8880,21 @@ string emit_method_call_value_instruction_core(ProgramIR program, ParsedFunction
             throw 'unsupported llvm thread_pool submit arity'
         string future_type = normalize_llvm_type_name(op.result_type)
         if (op.args.length() == 6):
-            string result = 'i64'
-            if (future_type == 'future<bool>'):
-                result = 'bool'
-            else if (future_type == 'future<string>'):
-                result = 'string'
+            string result_type = future_value_type(future_type)
+            string result = result_type
+            if (result_type == 'int'):
+                result = 'i64'
+            else if (is_supported_call_array_type(result_type)):
+                result = 'array'
             string call = '  ' + lhs + ' = call ptr @tb_thread_pool_submit_' + result + '_grids(ptr ' + temp_ref(op.args[1]) + ', ptr @' + op.args[2]
             string releases = ''
             for (int i = 3; i < 6; i += 1):
                 call += ', ptr ' + temp_ref(op.args[i])
                 if (temp_needs_backend_free(function_ir, op.args[i])):
                     releases += '\n' + emit_backend_release_ptr(normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.args[i])), temp_ref(op.args[i]))
+            if (result == 'array'):
+                string snapshot_type = result_type.replace('[]', '_array')
+                call += ', ptr @tb_thread_pool_' + snapshot_type + '_snapshot_free'
             return call + ')' + releases
         if (op.args.length() == 5):
             string first_arg_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.args[3]))

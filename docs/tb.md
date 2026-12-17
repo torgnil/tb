@@ -460,13 +460,18 @@ relative to that directory.
 - A submitted lambda can mix `int[][]`, `bool[][]` and `string[][]` grids
   with `int` and `bool` values. It can take an explicit argument of any of
   those five types. For example, `pool.submit(int i -> flags[i][0] ? names[i][0] : 'off', row)`
-  evaluates `row` once before reading the captures. Workers combining
-  different grid types may return `int`, `bool` or `string`. Workers using
-  grids of one type keep the result types supported for a single grid.
-- A named worker can take three arguments in the order
-  `(int[][], bool[][], string[][])` and return `int`, `bool` or `string`.
-  For example, `pool.submit(check, numbers, flags, words)` snapshots all
-  three grids before returning.
+  evaluates `row` once before reading the captures.
+- Workers combining different grid types may return `int`, `bool`, `string`
+  or a one- or two-dimensional array of any of those types. For example,
+  `pool.submit(() -> names[indexes[0][0]])` selects a string row using
+  an integer grid and returns a `future<string[]>`. The future keeps the
+  row alive after the worker finishes. Each `await()` copies the result,
+  including every row of a returned grid.
+- A named worker taking `(int[][], bool[][], string[][])` in that order
+  supports the same results. For example,
+  `pool.submit(check, numbers, flags, words)` snapshots all three grids
+  before returning. Workers using only one grid type keep the result
+  types supported for that input.
 - Submission copies each grid independently, including empty and ragged
   rows. Even when two bindings refer to the same grid, a helper changing
   one private snapshot leaves the other unchanged. Repeated reads of one

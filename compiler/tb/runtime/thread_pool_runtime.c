@@ -183,6 +183,7 @@ typedef enum tb_task_kind {
     TB_TASK_KIND_I64_FROM_GRIDS,
     TB_TASK_KIND_BOOL_FROM_GRIDS,
     TB_TASK_KIND_STRING_FROM_GRIDS,
+    TB_TASK_KIND_ARRAY_FROM_GRIDS,
     TB_TASK_KIND_STRING_ARRAY_FROM_GRID,
     TB_TASK_KIND_STRING_ARRAY_FROM_ARRAY_SCALARS,
     TB_TASK_KIND_STRING_ARRAY_FROM_GRID_SCALARS,
@@ -234,6 +235,7 @@ typedef struct tb_task {
         bool (*bool_from_grids_fn)(void*, void*, void*);
         tb_bool_from_string_array_int_array_task_fn bool_from_string_array_int_array_fn;
         char* (*string_from_grids_fn)(void*, void*, void*);
+        void* (*array_from_grids_fn)(void*, void*, void*);
         tb_string_from_string_array_int_array_task_fn string_from_string_array_int_array_fn;
         tb_i64_from_int_array_task_fn i64_from_int_array_fn;
         tb_i64_from_int_array_array_task_fn i64_from_int_array_array_fn;
@@ -498,6 +500,29 @@ static void tb_detach_result_row(void** rows, unsigned char* owned, int32_t coun
             owned[i] = 0;
         }
     }
+}
+
+/* A named worker may return an input grid or one of its rows. Transfer
+   just that object to the future before disposing of the other snapshots. */
+static void tb_thread_pool_transfer_grid_result(tb_task* task, void* result) {
+    void (*release)(void*) = task->future.int_array_future->release_result;
+    tb_thread_pool_int_array_array* numbers = task->arg.grids.numbers;
+    tb_thread_pool_bool_array_array* flags = task->arg.grids.flags;
+    tb_thread_pool_string_array_array* words = task->arg.grids.words;
+    if (result == numbers) {
+        task->arg.grids.numbers = NULL;
+    } else if (result == flags) {
+        task->arg.grids.flags = NULL;
+    } else if (result == words) {
+        task->arg.grids.words = NULL;
+    } else if (release == tb_thread_pool_int_array_snapshot_free && numbers) {
+        tb_detach_result_row(numbers->data, numbers->owned, numbers->length, result);
+    } else if (release == tb_thread_pool_bool_array_snapshot_free && flags) {
+        tb_detach_result_row(flags->data, flags->owned, flags->length, result);
+    } else if (release == tb_thread_pool_string_array_snapshot_free && words) {
+        tb_detach_result_row(words->data, words->owned, words->length, result);
+    }
+    tb_thread_pool_release_grids(task);
 }
 
 static void tb_array_worker_release_inputs(tb_task* task, void* result) {
@@ -928,6 +953,10 @@ static void* tb_thread_pool_worker(void* raw_pool) {
             pthread_cond_broadcast(&task->future.string_future->cond);
             pthread_mutex_unlock(&task->future.string_future->mutex);
             tb_future_string_release_internal(task->future.string_future);
+        } else if (task->kind == TB_TASK_KIND_ARRAY_FROM_GRIDS && caught == 0) {
+            void* result = task->function.array_from_grids_fn(task->arg.grids.numbers, task->arg.grids.flags, task->arg.grids.words);
+            tb_thread_pool_transfer_grid_result(task, result);
+            tb_future_int_array_complete(task->future.int_array_future, result);
         } else if (task->kind == TB_TASK_KIND_STRING_ARRAY && caught == 0) {
             tb_future_int_array_complete(task->future.int_array_future, task->function.string_array_fn());
         } else if (tb_array_worker_has_input(task->kind) && caught == 0) {
@@ -941,7 +970,10 @@ static void* tb_thread_pool_worker(void* raw_pool) {
             /* The throw transfers an owned message; task argument cleanup is independent. */
             char* error = __tb_exception_message;
             __tb_exception_message = NULL;
-            if (task->kind == TB_TASK_KIND_STRING_ARRAY || tb_array_worker_has_input(task->kind)) {
+            if (task->kind == TB_TASK_KIND_ARRAY_FROM_GRIDS) {
+                tb_thread_pool_release_grids(task);
+                tb_future_int_array_fail(task->future.int_array_future, error);
+            } else if (task->kind == TB_TASK_KIND_STRING_ARRAY || tb_array_worker_has_input(task->kind)) {
                 if (tb_array_worker_has_input(task->kind)) {
                     tb_array_worker_release_inputs(task, NULL);
                 }
@@ -2296,6 +2328,15 @@ static tb_task* tb_thread_pool_grid_task(tb_task_kind kind, void* numbers, void*
     task->arg.grids.words = tb_thread_pool_string_array_array_snapshot(words);
     task->next = NULL;
     return task;
+}
+
+tb_future_int_array* tb_thread_pool_submit_array_grids(
+    tb_thread_pool* pool, void* (*function)(void*, void*, void*),
+    void* numbers, void* flags, void* words, void (*release_result)(void*)) {
+    tb_task* task = tb_thread_pool_grid_task(TB_TASK_KIND_ARRAY_FROM_GRIDS, numbers, flags, words);
+    task->function.array_from_grids_fn = function;
+    task->future.int_array_future = tb_future_int_array_new(release_result);
+    return tb_enqueue_array_worker(pool, task);
 }
 
 static tb_future_i64* tb_thread_pool_new_i64_future(void) {
