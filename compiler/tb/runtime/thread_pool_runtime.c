@@ -189,7 +189,9 @@ typedef enum tb_task_kind {
     TB_TASK_KIND_BOOL_ARRAY,
     TB_TASK_KIND_BOOL_ARRAY_FROM_ARRAY,
     TB_TASK_KIND_BOOL_ARRAY_FROM_GRID,
-    TB_TASK_KIND_BOOL_ARRAY_FROM_GRID_SCALARS
+    TB_TASK_KIND_BOOL_ARRAY_FROM_GRID_SCALARS,
+    TB_TASK_KIND_GRID_FROM_GRID,
+    TB_TASK_KIND_GRID_FROM_GRID_SCALARS
 } tb_task_kind;
 
 typedef struct tb_task {
@@ -471,13 +473,15 @@ static void tb_thread_pool_release_grids(tb_task* task) {
 }
 
 static bool tb_array_worker_has_scalars(tb_task_kind kind) {
-    return kind == TB_TASK_KIND_BOOL_ARRAY_FROM_GRID_SCALARS ||
+    return kind == TB_TASK_KIND_GRID_FROM_GRID_SCALARS ||
+           kind == TB_TASK_KIND_BOOL_ARRAY_FROM_GRID_SCALARS ||
            kind == TB_TASK_KIND_STRING_ARRAY_FROM_ARRAY_SCALARS ||
            kind == TB_TASK_KIND_STRING_ARRAY_FROM_GRID_SCALARS;
 }
 
 static bool tb_array_worker_has_input(tb_task_kind kind) {
-    return kind == TB_TASK_KIND_BOOL_ARRAY_FROM_ARRAY ||
+    return kind == TB_TASK_KIND_GRID_FROM_GRID ||
+           kind == TB_TASK_KIND_BOOL_ARRAY_FROM_ARRAY ||
            kind == TB_TASK_KIND_BOOL_ARRAY_FROM_GRID ||
            kind == TB_TASK_KIND_STRING_ARRAY_FROM_STRING_ARRAY ||
            kind == TB_TASK_KIND_STRING_ARRAY_FROM_GRID ||
@@ -501,6 +505,14 @@ static void tb_array_worker_release_inputs(tb_task* task, void* result) {
         tb_thread_pool_int_array_snapshot_free(task->secondary_arg);
     }
     void* input = task->arg.string_arg;
+    if (task->kind == TB_TASK_KIND_GRID_FROM_GRID || task->kind == TB_TASK_KIND_GRID_FROM_GRID_SCALARS) {
+        /* Input and result have the same grid type. An identity return
+           transfers the input snapshot to the future. */
+        if (input != result) {
+            task->future.int_array_future->release_result(input);
+        }
+        return;
+    }
     if (task->kind == TB_TASK_KIND_STRING_ARRAY_FROM_GRID ||
         task->kind == TB_TASK_KIND_STRING_ARRAY_FROM_GRID_SCALARS) {
         tb_thread_pool_string_array_array* grid = input;
@@ -1568,15 +1580,11 @@ tb_future_string_array* tb_thread_pool_submit_string_array(tb_thread_pool* pool,
     return future;
 }
 
-static tb_task* tb_array_worker_task(tb_task_kind kind, void* snapshot) {
+static tb_task* tb_array_worker_task(tb_task_kind kind, void* snapshot, void (*release_result)(void*)) {
     tb_task* task = (tb_task*)tb_thread_pool_checked_malloc(sizeof(tb_task));
     task->kind = kind;
     task->arg.string_arg = snapshot;
-    bool flags = kind == TB_TASK_KIND_BOOL_ARRAY || kind == TB_TASK_KIND_BOOL_ARRAY_FROM_ARRAY ||
-                 kind == TB_TASK_KIND_BOOL_ARRAY_FROM_GRID ||
-                 kind == TB_TASK_KIND_BOOL_ARRAY_FROM_GRID_SCALARS;
-    task->future.int_array_future = tb_future_int_array_new(flags
-        ? tb_thread_pool_bool_array_snapshot_free : tb_thread_pool_string_array_snapshot_free);
+    task->future.int_array_future = tb_future_int_array_new(release_result);
     task->next = NULL;
     return task;
 }
@@ -1587,52 +1595,94 @@ static tb_future_int_array* tb_enqueue_array_worker(tb_thread_pool* pool, tb_tas
     return future;
 }
 
+tb_future_int_array* tb_thread_pool_submit_bool_grid(tb_thread_pool* pool, tb_int_array_task_fn function) {
+    tb_task* task = tb_array_worker_task(TB_TASK_KIND_INT_ARRAY, NULL, tb_thread_pool_bool_array_array_snapshot_free);
+    task->function.int_array_fn = function;
+    return tb_enqueue_array_worker(pool, task);
+}
+
+tb_future_int_array* tb_thread_pool_submit_bool_grid_input(tb_thread_pool* pool, tb_array_from_array_task_fn function, void* arg) {
+    void* snapshot = tb_thread_pool_bool_array_array_snapshot(arg);
+    tb_task* task = tb_array_worker_task(TB_TASK_KIND_GRID_FROM_GRID, snapshot, tb_thread_pool_bool_array_array_snapshot_free);
+    task->function.array_from_array_fn = function;
+    return tb_enqueue_array_worker(pool, task);
+}
+
+tb_future_int_array* tb_thread_pool_submit_bool_grid_scalars(tb_thread_pool* pool, void* (*function)(void*, void*), void* arg, void* scalars) {
+    void* snapshot = tb_thread_pool_bool_array_array_snapshot(arg);
+    tb_task* task = tb_array_worker_task(TB_TASK_KIND_GRID_FROM_GRID_SCALARS, snapshot, tb_thread_pool_bool_array_array_snapshot_free);
+    task->function.array_with_scalars_fn = function;
+    task->secondary_arg = tb_thread_pool_int_array_snapshot(scalars);
+    return tb_enqueue_array_worker(pool, task);
+}
+
+tb_future_int_array* tb_thread_pool_submit_string_grid(tb_thread_pool* pool, tb_int_array_task_fn function) {
+    tb_task* task = tb_array_worker_task(TB_TASK_KIND_INT_ARRAY, NULL, tb_thread_pool_string_array_array_snapshot_free);
+    task->function.int_array_fn = function;
+    return tb_enqueue_array_worker(pool, task);
+}
+
+tb_future_int_array* tb_thread_pool_submit_string_grid_input(tb_thread_pool* pool, tb_array_from_array_task_fn function, void* arg) {
+    void* snapshot = tb_thread_pool_string_array_array_snapshot(arg);
+    tb_task* task = tb_array_worker_task(TB_TASK_KIND_GRID_FROM_GRID, snapshot, tb_thread_pool_string_array_array_snapshot_free);
+    task->function.array_from_array_fn = function;
+    return tb_enqueue_array_worker(pool, task);
+}
+
+tb_future_int_array* tb_thread_pool_submit_string_grid_scalars(tb_thread_pool* pool, void* (*function)(void*, void*), void* arg, void* scalars) {
+    void* snapshot = tb_thread_pool_string_array_array_snapshot(arg);
+    tb_task* task = tb_array_worker_task(TB_TASK_KIND_GRID_FROM_GRID_SCALARS, snapshot, tb_thread_pool_string_array_array_snapshot_free);
+    task->function.array_with_scalars_fn = function;
+    task->secondary_arg = tb_thread_pool_int_array_snapshot(scalars);
+    return tb_enqueue_array_worker(pool, task);
+}
+
 tb_future_int_array* tb_thread_pool_submit_bool_array(tb_thread_pool* pool, tb_int_array_task_fn function) {
-    tb_task* task = tb_array_worker_task(TB_TASK_KIND_BOOL_ARRAY, NULL);
+    tb_task* task = tb_array_worker_task(TB_TASK_KIND_BOOL_ARRAY, NULL, tb_thread_pool_bool_array_snapshot_free);
     task->function.int_array_fn = function;
     return tb_enqueue_array_worker(pool, task);
 }
 
 tb_future_int_array* tb_thread_pool_submit_bool_array_bool_array(tb_thread_pool* pool, tb_array_from_array_task_fn function, void* arg) {
-    tb_task* task = tb_array_worker_task(TB_TASK_KIND_BOOL_ARRAY_FROM_ARRAY, tb_thread_pool_bool_array_snapshot(arg));
+    tb_task* task = tb_array_worker_task(TB_TASK_KIND_BOOL_ARRAY_FROM_ARRAY, tb_thread_pool_bool_array_snapshot(arg), tb_thread_pool_bool_array_snapshot_free);
     task->function.array_from_array_fn = function;
     return tb_enqueue_array_worker(pool, task);
 }
 
 tb_future_int_array* tb_thread_pool_submit_bool_array_bool_array_array(tb_thread_pool* pool, tb_array_from_array_task_fn function, void* arg) {
-    tb_task* task = tb_array_worker_task(TB_TASK_KIND_BOOL_ARRAY_FROM_GRID, tb_thread_pool_bool_array_array_snapshot(arg));
+    tb_task* task = tb_array_worker_task(TB_TASK_KIND_BOOL_ARRAY_FROM_GRID, tb_thread_pool_bool_array_array_snapshot(arg), tb_thread_pool_bool_array_snapshot_free);
     task->function.array_from_array_fn = function;
     return tb_enqueue_array_worker(pool, task);
 }
 
 tb_future_int_array* tb_thread_pool_submit_bool_array_bool_array_array_int_array(tb_thread_pool* pool, void* (*function)(void*, void*), void* arg, void* scalars) {
-    tb_task* task = tb_array_worker_task(TB_TASK_KIND_BOOL_ARRAY_FROM_GRID_SCALARS, tb_thread_pool_bool_array_array_snapshot(arg));
+    tb_task* task = tb_array_worker_task(TB_TASK_KIND_BOOL_ARRAY_FROM_GRID_SCALARS, tb_thread_pool_bool_array_array_snapshot(arg), tb_thread_pool_bool_array_snapshot_free);
     task->function.array_with_scalars_fn = function;
     task->secondary_arg = tb_thread_pool_int_array_snapshot(scalars);
     return tb_enqueue_array_worker(pool, task);
 }
 
 tb_future_string_array* tb_thread_pool_submit_string_array_string_array(tb_thread_pool* pool, tb_array_from_array_task_fn function, void* arg) {
-    tb_task* task = tb_array_worker_task(TB_TASK_KIND_STRING_ARRAY_FROM_STRING_ARRAY, tb_thread_pool_string_array_snapshot(arg));
+    tb_task* task = tb_array_worker_task(TB_TASK_KIND_STRING_ARRAY_FROM_STRING_ARRAY, tb_thread_pool_string_array_snapshot(arg), tb_thread_pool_string_array_snapshot_free);
     task->function.array_from_array_fn = function;
     return tb_enqueue_array_worker(pool, task);
 }
 
 tb_future_string_array* tb_thread_pool_submit_string_array_string_array_array(tb_thread_pool* pool, tb_array_from_array_task_fn function, void* arg) {
-    tb_task* task = tb_array_worker_task(TB_TASK_KIND_STRING_ARRAY_FROM_GRID, tb_thread_pool_string_array_array_snapshot(arg));
+    tb_task* task = tb_array_worker_task(TB_TASK_KIND_STRING_ARRAY_FROM_GRID, tb_thread_pool_string_array_array_snapshot(arg), tb_thread_pool_string_array_snapshot_free);
     task->function.array_from_array_fn = function;
     return tb_enqueue_array_worker(pool, task);
 }
 
 tb_future_string_array* tb_thread_pool_submit_string_array_string_array_int_array(tb_thread_pool* pool, void* (*function)(void*, void*), void* arg, void* scalars) {
-    tb_task* task = tb_array_worker_task(TB_TASK_KIND_STRING_ARRAY_FROM_ARRAY_SCALARS, tb_thread_pool_string_array_snapshot(arg));
+    tb_task* task = tb_array_worker_task(TB_TASK_KIND_STRING_ARRAY_FROM_ARRAY_SCALARS, tb_thread_pool_string_array_snapshot(arg), tb_thread_pool_string_array_snapshot_free);
     task->function.array_with_scalars_fn = function;
     task->secondary_arg = tb_thread_pool_int_array_snapshot(scalars);
     return tb_enqueue_array_worker(pool, task);
 }
 
 tb_future_string_array* tb_thread_pool_submit_string_array_string_array_array_int_array(tb_thread_pool* pool, void* (*function)(void*, void*), void* arg, void* scalars) {
-    tb_task* task = tb_array_worker_task(TB_TASK_KIND_STRING_ARRAY_FROM_GRID_SCALARS, tb_thread_pool_string_array_array_snapshot(arg));
+    tb_task* task = tb_array_worker_task(TB_TASK_KIND_STRING_ARRAY_FROM_GRID_SCALARS, tb_thread_pool_string_array_array_snapshot(arg), tb_thread_pool_string_array_snapshot_free);
     task->function.array_with_scalars_fn = function;
     task->secondary_arg = tb_thread_pool_int_array_snapshot(scalars);
     return tb_enqueue_array_worker(pool, task);
@@ -2725,4 +2775,12 @@ bool tb_future_string_array_wait_for(tb_future_string_array* future, int64_t tim
 
 void* tb_future_bool_array_await(tb_future_int_array* future) {
     return tb_future_array_await_snapshot(future, tb_thread_pool_bool_array_snapshot);
+}
+
+void* tb_future_bool_grid_await(tb_future_int_array* future) {
+    return tb_future_array_await_snapshot(future, tb_thread_pool_bool_array_array_snapshot);
+}
+
+void* tb_future_string_grid_await(tb_future_int_array* future) {
+    return tb_future_array_await_snapshot(future, tb_thread_pool_string_array_array_snapshot);
 }
