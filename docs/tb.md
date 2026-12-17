@@ -530,18 +530,11 @@ relative to that directory.
 - `int[]`, `bool[]`, `string[]`, `int[][]`, and `bool[][]` arguments cross the queue as snapshots. Named `int` and `bool` workers may accept `bool[]`; named `bool` workers may also accept `int[]` or `int[][]`. Nested integer and boolean grid snapshots copy the outer array and each row before the task is queued, so later caller mutation cannot change the worker input. Array task arguments are released after success or failure. For a `string[]` worker that returns its input, the future takes ownership of that exact snapshot. `int[]`, `int[][]`, and `string[]` results are retained by their futures and each `await()` returns a fresh snapshot. Records, maps, sets, priority queues, files, pools, futures, and closures cannot yet be returned or otherwise passed across a task boundary.
 - Multiple workers may await the same initialized, read-only future binding.
   Keep the binding alive and unchanged until all readers finish. For
-  `int[]`, `int[][]`, and `string[]`, the future keeps its completed result
+  array and grid results, the future keeps its completed result
   alive while each reader copies it. These copies can run concurrently.
   Mutating a returned array or grid row does not affect other readers or
   later awaits. Use a separate producer pool if waiting would occupy every
   worker needed to complete the task.
-- Named workers read globals directly. Unlike array arguments passed to
-  `submit`, global arrays and grid rows are shared. Finish initializing
-  everything a worker reads before submitting it. Submitting from `main`
-  lets all global initializers finish first.
-- Keep shared values alive and unchanged through every alias until all
-  readers finish. Await each reader before changing a binding, updating
-  a row, or closing a resource. Dropping a future does not wait for its task.
 - Releasing the last pool handle drains queued work and joins the workers
   before returning. Leaving a scope provides this guarantee only if no
   other pool handle remains. A retained future can still be awaited after
@@ -559,6 +552,65 @@ int main(string[] args):
 ```
 
 Submitted scalar lambda blocks also support `try` / `catch` with brace-delimited bodies. The try and catch branches start from the same outer scalar scope, so locals declared in one branch stay private. A catch binding must have type `exception` or `string`; its name is unique across the whole lambda but its message is not available as a scalar expression or assignment target. Either branch may update an outer mutable scalar local. `break` and `continue` inside try/catch keep targeting the nearest enclosing loop. A try guarantees termination only when both branches return or throw; a literal throw in a catch can propagate to an outer catch. Return types merge across both branches, including unreachable returns, and at least one scalar return is still required to infer the future result type. Scalar range loops inside either branch lower to loops with scalar bounds and do not allocate a range array.
+
+#### Global reads and nested lambdas
+
+Where a global name appears determines when a worker reads it.
+
+- **Inside a submitted lambda**, a supported global binding used by name
+  is captured when `submit` runs. The nearest local or parameter takes
+  precedence. Keep the source stable while the caller takes the snapshot.
+  After `submit` returns the caller may change the captured value or leave scope. The task
+  keeps its own inputs through return or exception. Captured bindings are
+  read-only in the lambda.
+- **Inside a named worker or a helper it calls**, a global read accesses
+  the shared binding when that code runs. This also applies to a helper
+  called from a submitted lambda. Capturing a global in the outer expression
+  does not redirect reads inside the helper to the snapshot. Pass a value
+  as a helper argument when it should come from the snapshot.
+
+```tb
+int limit = 3
+
+int read_limit():
+    return limit
+
+int main():
+    thread_pool pool = thread_pool(2)
+    future<int> copy = pool.submit(() -> limit)
+    limit = 5
+    future<int> shared = pool.submit(() -> read_limit())
+    print(copy.await())    # 3
+    print(shared.await())  # 5
+    limit = 7
+    return 0
+```
+
+Initialize shared state before submitting readers. Submitting from `main`
+lets all global initializers finish first. The pool synchronizes task
+delivery and future completion. It does not lock globals, their contents,
+or resources reached through aliases. Keep shared values alive and
+unchanged until all readers finish. Await every reader, including tasks in
+other pools, before replacing a binding, updating a row, or closing a
+resource. If a reader throws, handle that exception and still wait for
+the others. Neither a timeout nor dropping a future establishes completion.
+
+A submitted lambda cannot contain another lambda, including an array
+callback or another inline submission. No reference to a worker local can
+escape through a nested closure. For synchronous work, put the callback
+in a named helper and pass the inputs explicitly. For example,
+`pool.submit(() -> adjusted_total(weights, offset))` can call this helper.
+
+```tb
+int adjusted_total(int[] values, int extra):
+    return values.map(int value -> value + extra).sum()
+```
+
+A separate task submitted by a named helper has its own input snapshots
+and future. The outer task can finish while that separate task is
+still running. A helper that starts another task must arrange for any shared
+resources to remain valid until that task finishes too. Avoid waiting on
+a pool whose workers are all blocked on tasks queued to it.
 
 7. Statements and control flow
 
