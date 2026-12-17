@@ -677,13 +677,32 @@ string array_callback_block_expression_type(Node node, SubmitLambdaScope scope, 
         return ''
     return submit_lambda_expression_type_context(node, scope, functions, true, callback_name)
 
-private string submit_lambda_indexed_grid_row_type(Node iterable, SubmitLambdaScope scope, Node[] functions):
-    if (iterable.kind != 'Index' || iterable.children.length() != 2 || iterable.children[0].kind != 'Identifier'):
+private string submit_worker_iterable_type(Node node, SubmitLambdaScope scope, Node[] functions):
+    if (node.kind == 'Array' || node.kind == 'Set'):
+        string element = ''
+        for (Node item : node.children):
+            string item_type = ''
+            if (item.kind == 'Array'):
+                item_type = submit_worker_iterable_type(item, scope, functions)
+            else:
+                item_type = submit_lambda_expression_type(item, scope, functions)
+            if (item_type == '' || (element != '' && item_type != element)):
+                return ''
+            element = item_type
+        if (node.kind == 'Set'):
+            if (element == 'int' || element == 'string'):
+                return 'set<' + element + '>'
+            return ''
+        if (element == 'int' || element == 'bool' || element == 'string' || element == 'int[]' || element == 'bool[]' || element == 'string[]'):
+            return element + '[]'
         return ''
-    int grid_index = submit_lambda_name_index(scope.names, iterable.children[0].value)
-    if (grid_index < 0 || (scope.types[grid_index] != 'int[][]' && scope.types[grid_index] != 'bool[][]')):
-        return ''
-    return submit_lambda_expression_type(iterable, scope, functions)
+    if (node.kind == 'Call'):
+        string helper_type = submit_lambda_foreach_helper_type(node, scope, functions, true)
+        if (helper_type != ''):
+            return helper_type
+    if (node.kind == 'Identifier' || node.kind == 'Call'):
+        return submit_lambda_expression_type(node, scope, functions)
+    return ''
 
 private SubmitLambdaValidation validate_submit_lambda_foreach_statement(Node statement, SubmitLambdaScope scope, Node[] functions, int loop_depth, bool callback_context, string callback_name):
     if (statement.children.length() < 1):
@@ -691,7 +710,7 @@ private SubmitLambdaValidation validate_submit_lambda_foreach_statement(Node sta
     bool is_range = statement.children[0].kind == 'Call' && statement.children[0].value == 'range'
     bool is_iterable = false
     bool is_grid_row_binding = false
-    bool is_set_helper_result = false
+    bool is_set_iterable = false
     string iterator_element_type = ''
     if (is_range):
         Node range_call = statement.children[0]
@@ -701,81 +720,33 @@ private SubmitLambdaValidation validate_submit_lambda_foreach_statement(Node sta
             if (array_callback_block_expression_type(bound, scope, functions, callback_context, callback_name) != 'int'):
                 throw 'thread_pool.submit lambda range bounds must be int expressions using only in-scope scalar values and declared scalar helper calls'
     else:
-        if (statement.children[0].kind == 'Identifier'):
-            int iterable_index = submit_lambda_name_index(scope.names, statement.children[0].value)
-            if (iterable_index >= 0):
-                string iterable_type = scope.types[iterable_index]
-                if (iterable_type == 'int[]'):
-                    is_iterable = true
-                    iterator_element_type = 'int'
-                else if (iterable_type == 'bool[]'):
-                    is_iterable = true
-                    iterator_element_type = 'bool'
-                else if (iterable_type == 'string[]'):
-                    is_iterable = true
-                    iterator_element_type = 'string'
-                else if (iterable_type == 'int[][]'):
-                    is_iterable = true
-                    is_grid_row_binding = true
-                    iterator_element_type = 'int[]'
-                else if (iterable_type == 'bool[][]'):
-                    is_iterable = true
-                    is_grid_row_binding = true
-                    iterator_element_type = 'bool[]'
-                else if (iterable_type == 'string[][]' && !callback_context):
-                    is_iterable = true
-                    is_grid_row_binding = true
-                    iterator_element_type = 'string[]'
-        else if (statement.children[0].kind == 'Call'):
-            string helper_result_type = submit_lambda_foreach_helper_type(statement.children[0], scope, functions, !callback_context)
-            if (helper_result_type == 'bool[]'):
-                is_iterable = true
-                iterator_element_type = 'bool'
-            else if (helper_result_type == 'bool[][]'):
-                is_iterable = true
-                is_grid_row_binding = true
-                iterator_element_type = 'bool[]'
-            else if (helper_result_type == 'string[]'):
-                is_iterable = true
-                iterator_element_type = 'string'
-            else if (helper_result_type == 'string[][]'):
-                is_iterable = true
-                is_grid_row_binding = true
-                iterator_element_type = 'string[]'
-            else if (helper_result_type == 'set<int>'):
-                is_iterable = true
-                is_set_helper_result = true
-                iterator_element_type = 'int'
-            else if (helper_result_type == 'set<string>'):
-                is_iterable = true
-                is_set_helper_result = true
-                iterator_element_type = 'string'
-            else:
-                helper_result_type = submit_lambda_expression_type(statement.children[0], scope, functions)
-                if (helper_result_type == 'int[]'):
-                    is_iterable = true
-                    iterator_element_type = 'int'
-                else if (helper_result_type == 'int[][]'):
-                    is_iterable = true
-                    is_grid_row_binding = true
-                    iterator_element_type = 'int[]'
-        else if (statement.children[0].kind == 'Index' && !callback_context):
-            string indexed_row_type = submit_lambda_indexed_grid_row_type(statement.children[0], scope, functions)
-            if (indexed_row_type == 'int[]'):
-                is_iterable = true
-                iterator_element_type = 'int'
-            else if (indexed_row_type == 'bool[]'):
-                is_iterable = true
-                iterator_element_type = 'bool'
-        else if (statement.children[0].kind == 'Array' && !callback_context):
-            string literal_type = submit_lambda_expression_type(statement.children[0], scope, functions)
-            if (literal_type == 'int[]'):
-                is_iterable = true
-                iterator_element_type = 'int'
-        if (!is_iterable):
-            if (callback_context):
-                throw 'thread_pool.submit lambda foreach iterable must be an int[], bool[], string[], int[][], or bool[][] binding, a declared int[], bool[], string[], int[][], bool[][], set<int>, or set<string> helper call, or a direct range call'
-            throw 'thread_pool.submit lambda foreach iterable must be an int[], bool[], string[], int[][], bool[][], or string[][] binding, a declared int[], bool[], string[], int[][], bool[][], string[][], set<int>, or set<string> helper call, an int[] literal, or a direct range call'
+        Node source = statement.children[0]
+        string iterable_type = ''
+        if (callback_context || callback_name != ''):
+            if (source.kind == 'Identifier' || source.kind == 'Call'):
+                iterable_type = submit_lambda_foreach_helper_type(source, scope, functions, false)
+                if (iterable_type == ''):
+                    iterable_type = submit_lambda_expression_type(source, scope, functions)
+                if (iterable_type == 'string[][]' || (source.kind == 'Identifier' && iterable_type.starts_with('set<'))):
+                    iterable_type = ''
+        else if (source.kind == 'Index' && source.children.length() == 2):
+            string grid_type = submit_worker_iterable_type(source.children[0], scope, functions)
+            if (grid_type == 'int[][]' || grid_type == 'bool[][]' || grid_type == 'string[][]'):
+                if (submit_lambda_expression_type(source.children[1], scope, functions) != 'int'):
+                    throw 'thread_pool.submit lambda array index must have type int'
+                iterable_type = grid_type.substring(0, grid_type.length() - 2)
+        else:
+            iterable_type = submit_worker_iterable_type(source, scope, functions)
+        if (iterable_type == 'set<int>' || iterable_type == 'set<string>'):
+            is_iterable = true
+            is_set_iterable = true
+            iterator_element_type = iterable_type.substring(4, iterable_type.length() - 1)
+        else if (iterable_type.ends_with('[]')):
+            is_iterable = true
+            iterator_element_type = iterable_type.substring(0, iterable_type.length() - 2)
+            is_grid_row_binding = iterator_element_type.ends_with('[]')
+        else:
+            throw 'thread_pool.submit lambda foreach requires a supported array, grid, indexed row, set, or range'
     BindingIR iterator = ir_parse_binding_decl(statement.value)
     string iterator_type = iterator.type_name
     bool iterator_is_const = iterator_type.starts_with('const ')
@@ -783,9 +754,9 @@ private SubmitLambdaValidation validate_submit_lambda_foreach_statement(Node sta
         iterator_type = iterator_type.substring(6)
     if (is_range && iterator_type != 'int'):
         throw 'thread_pool.submit lambda range iterator must have type int'
-    if (is_set_helper_result && iterator_type != iterator_element_type):
-        throw 'thread_pool.submit lambda set iterator type must match the helper result element type'
-    if (is_iterable && !is_set_helper_result && iterator_type != iterator_element_type):
+    if (is_set_iterable && iterator_type != iterator_element_type):
+        throw 'thread_pool.submit lambda set iterator type must match the set element type'
+    if (is_iterable && !is_set_iterable && iterator_type != iterator_element_type):
         throw 'thread_pool.submit lambda array iterator type must match the iterable element type'
     if (is_grid_row_binding && (!iterator_is_const || iterator_type != iterator_element_type)):
         if (iterator_element_type == 'int[]'):
@@ -1017,11 +988,16 @@ private SubmitLambdaScope validate_submit_lambda_local_declaration(Node statemen
     bool is_scalar_local = local_type == 'int' || local_type == 'bool'
     # Match managed worker locals to existing task/capture value types.
     bool is_managed_worker_local = allow_managed_worker_local && !callback_context && submit_lambda_managed_task_parameter_type(local_type)
-    if (!is_scalar_local && !is_managed_worker_local):
+    bool is_set_local = allow_managed_worker_local && !callback_context && callback_name == '' && (local_type == 'set<int>' || local_type == 'set<string>')
+    if (!is_scalar_local && !is_managed_worker_local && !is_set_local):
         throw 'thread_pool.submit lambda locals must have type int or bool'
     if (contains_name(scope.declared_names, binding.name)):
         throw 'thread_pool.submit lambda local names must be unique, including the parameter'
-    string initializer_type = array_callback_block_expression_type(statement.children[0], scope, functions, callback_context, callback_name)
+    string initializer_type = ''
+    if (is_set_local):
+        initializer_type = submit_worker_iterable_type(statement.children[0], scope, functions)
+    else:
+        initializer_type = array_callback_block_expression_type(statement.children[0], scope, functions, callback_context, callback_name)
     if (initializer_type == ''):
         if (is_scalar_local):
             throw 'thread_pool.submit lambda local initializer must use only in-scope scalar values and declared scalar helper calls'
@@ -2151,7 +2127,17 @@ SubmitRangeListRewrite rewrite_submit_range_foreach_list(Node[] statements, stri
         if (statement.kind == 'ForEach'):
             Node iterable = statement.children[0]
             if (iterable.kind != 'Call' || iterable.value != 'range'):
-                if (iterable.kind == 'Index' && iterable.children.length() == 2 && iterable.children[0].kind == 'Identifier'):
+                if (iterable.kind == 'Index' && iterable.children.length() == 2):
+                    # Keep the owning grid in a managed slot while evaluating the index and copying the row.
+                    if (iterable.children[0].kind != 'Identifier'):
+                        string grid_name = submit_range_name(current_names, '__tb_foreach_grid_', current_index)
+                        current_names = add_unique_name(current_names, grid_name)
+                        current_index += 1
+                        string element = ir_parse_binding_decl(statement.value).type_name
+                        if (element.starts_with('const ')):
+                            element = element.substring(6)
+                        rewritten.push(Node('VarDecl', element + '[][] ' + grid_name, [iterable.children[0]]))
+                        iterable = Node('Index', '', [Node('Identifier', grid_name, []), iterable.children[1]])
                     iterable = Node('IndexedRowSnapshotCopy', '', [iterable])
                 SubmitRangeListRewrite body = rewrite_submit_range_foreach_list(tail_nodes(statement.children, 1), current_names, current_index)
                 Node[] children = [iterable]
