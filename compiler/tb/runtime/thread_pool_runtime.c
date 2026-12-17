@@ -2400,24 +2400,31 @@ void tb_future_int_array_release(tb_future_int_array* future) {
     tb_future_int_array_release_internal(future);
 }
 
-void* tb_future_int_array_await(tb_future_int_array* future) {
-    void* result = NULL;
-    bool failed = false;
-    char* error = NULL;
+static void* tb_future_array_await_snapshot(
+    tb_future_int_array* future, void* (*snapshot)(void*)) {
     pthread_mutex_lock(&future->mutex);
     while (!future->done) {
         pthread_cond_wait(&future->cond, &future->mutex);
     }
-    failed = future->failed;
-    error = future->error;
-    if (!failed) {
-        result = tb_thread_pool_int_array_snapshot(future->result);
-    }
-    pthread_mutex_unlock(&future->mutex);
-    if (failed) {
+    if (future->failed) {
+        char* error = future->error;
+        pthread_mutex_unlock(&future->mutex);
         tb_rethrow_async_error(error);
+        return NULL;
     }
-    return result;
+
+    /* Completion publishes an immutable result. Keep it alive while copying
+       without blocking other waiters or completion checks on this mutex. */
+    void* source = future->result;
+    future->refcount += 1;
+    pthread_mutex_unlock(&future->mutex);
+    void* copy = snapshot(source);
+    tb_future_int_array_release_internal(future);
+    return copy;
+}
+
+void* tb_future_int_array_await(tb_future_int_array* future) {
+    return tb_future_array_await_snapshot(future, tb_thread_pool_int_array_snapshot);
 }
 
 bool tb_future_int_array_is_done(tb_future_int_array* future) {
@@ -2444,23 +2451,7 @@ void tb_future_int_array_array_release(tb_future_int_array_array* future) {
 }
 
 void* tb_future_int_array_array_await(tb_future_int_array_array* future) {
-    void* result = NULL;
-    bool failed = false;
-    char* error = NULL;
-    pthread_mutex_lock(&future->mutex);
-    while (!future->done) {
-        pthread_cond_wait(&future->cond, &future->mutex);
-    }
-    failed = future->failed;
-    error = future->error;
-    if (!failed) {
-        result = tb_thread_pool_int_array_array_snapshot(future->result);
-    }
-    pthread_mutex_unlock(&future->mutex);
-    if (failed) {
-        tb_rethrow_async_error(error);
-    }
-    return result;
+    return tb_future_array_await_snapshot(future, tb_thread_pool_int_array_array_snapshot);
 }
 
 bool tb_future_int_array_array_is_done(tb_future_int_array_array* future) {
@@ -2480,23 +2471,7 @@ void tb_future_string_array_release(tb_future_string_array* future) {
 }
 
 void* tb_future_string_array_await(tb_future_string_array* future) {
-    void* result = NULL;
-    bool failed = false;
-    char* error = NULL;
-    pthread_mutex_lock(&future->mutex);
-    while (!future->done) {
-        pthread_cond_wait(&future->cond, &future->mutex);
-    }
-    failed = future->failed;
-    error = future->error;
-    if (!failed) {
-        result = tb_thread_pool_string_array_snapshot(future->result);
-    }
-    pthread_mutex_unlock(&future->mutex);
-    if (failed) {
-        tb_rethrow_async_error(error);
-    }
-    return result;
+    return tb_future_array_await_snapshot(future, tb_thread_pool_string_array_snapshot);
 }
 
 bool tb_future_string_array_is_done(tb_future_string_array* future) {
