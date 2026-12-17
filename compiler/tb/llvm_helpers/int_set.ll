@@ -337,9 +337,11 @@ absent:
 
 define private ptr @tb_bootstrap_int_set_union(ptr %left, ptr %right) {
 entry:
-  %result = call ptr @tb_bootstrap_int_set_clone(ptr %left)
+  ; Even with complete overlap the union needs room for the larger input.
   %len = call i32 @tb_bootstrap_int_set_length(ptr %right)
-  br label %loop.cond
+  %result = call ptr @tb_int_set_copy_with_min_capacity(ptr %left, i32 %len)
+  %same = icmp eq ptr %left, %right
+  br i1 %same, label %done, label %loop.cond
 loop.cond:
   %index = phi i32 [0, %entry], [%next.index, %loop.step]
   %keep.loop = icmp slt i32 %index, %len
@@ -428,8 +430,16 @@ entry:
 null:
   ret ptr null
 copy:
+  %clone = call ptr @tb_int_set_copy_with_min_capacity(ptr %set, i32 0)
+  ret ptr %clone
+}
+
+define private ptr @tb_int_set_copy_with_min_capacity(ptr %set, i32 %minimum) {
+copy:
   %len = call i32 @tb_bootstrap_int_set_length(ptr %set)
-  %clone = call ptr @tb_int_set_with_capacity(i32 %len)
+  %larger = icmp sgt i32 %minimum, %len
+  %capacity = select i1 %larger, i32 %minimum, i32 %len
+  %clone = call ptr @tb_int_set_with_capacity(i32 %capacity)
   %data.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %clone, i32 0, i32 2
   %data = load ptr, ptr %data.ptr
   br label %loop.cond
