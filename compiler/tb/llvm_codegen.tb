@@ -9845,6 +9845,17 @@ string emit_assign_local_instruction(ProgramIR program, ParsedFunction function_
         require_global_scalar_assignment_type(program, global_binding, lookup_temp_llvm_type(function_ir, op.args[0]), op.args.length() > 1 ? op.args[1].substring(0) : '')
         string global_type = normalize_llvm_type_name(normalize_enum_type_name(global_binding.type_name, collect_enum_types(program.enums)))
         string source_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.args[0]))
+        if (is_future_type_name(global_type)):
+            # Acquire borrowed handles before releasing the old one, including self-assignment.
+            string suffix = global_binding.name + '.' + temp_suffix
+            string[] lines = emit_thread_pool_or_future_materialize_if_needed(function_ir, op.args[0], global_type, suffix)
+            string replacement = thread_pool_or_future_owned_value(function_ir, op.args[0], global_type, suffix)
+            string previous = '%future.previous.' + suffix
+            string target = global_ref(global_binding.name)
+            lines.push('  ' + previous + ' = load ptr, ptr ' + target)
+            lines.push('  store ptr ' + replacement + ', ptr ' + target)
+            lines.push(emit_backend_release_ptr(global_type, previous))
+            return join_llvm_strings(lines, '\n')
         bool native_global_array = global_type == 'int[]' || global_type == 'bool[]' || global_type == 'string[]' || global_type == 'int[][]' || global_type == 'bool[][]' || global_type == 'string[][]'
         bool global_record_array = temp_is_record_array(function_ir, op.args[0])
         bool global_string = global_type == 'string' && temp_is_string(function_ir, op.args[0])
