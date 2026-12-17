@@ -1848,22 +1848,20 @@ BindingIR[] submit_lambda_captures(Node lambda_node, BindingIR[] bindings):
             int_array_capture_count += 1
     if (bool_array_capture_count > 0 && (lambda_node.kind != 'Lambda0' || captured.length() != 1)):
         throw 'thread_pool.submit zero-argument lambda can capture one bool[] value by itself'
-    if (lambda_node.kind == 'Lambda0' && string_array_capture_count > 0 && captured.length() != 1 && !submit_lambda_string_array_scalar_captures(captured) && string_array_capture_count != captured.length()):
-        throw 'thread_pool.submit zero-argument lambda can capture one string[] value with scalar captures only'
-    bool explicit_string_array_string_captures = lambda_node.kind == 'Lambda' && string_array_task && submit_lambda_string_captures(captured)
-    if (lambda_node.kind == 'Lambda' && string_array_task && string_capture_count > 0 && !explicit_string_array_string_captures):
-        throw 'thread_pool.submit lambda with a string[] task parameter may capture one or more string values when all captures are strings'
-    bool explicit_string_array_array_captures = lambda_node.kind == 'Lambda' && string_array_task && submit_lambda_string_array_captures(captured)
-    if (lambda_node.kind == 'Lambda' && string_array_task && string_array_capture_count > 0 && !explicit_string_array_array_captures):
-        throw 'thread_pool.submit lambda with a string[] task parameter may capture one or more string[] values when all captures are string[]'
+    bool text_only = string_capture_count + string_array_capture_count == captured.length()
+    bool mixed_text = text_only && string_capture_count > 0 && string_array_capture_count > 0
+    if (lambda_node.kind == 'Lambda0' && string_array_capture_count > 0 && !text_only && !submit_lambda_string_array_scalar_captures(captured)):
+        throw 'thread_pool.submit zero-argument lambda may capture string[] values with strings, or one string[] with int and bool captures'
+    if (string_array_task && !text_only && (string_capture_count > 0 || string_array_capture_count > 0)):
+        throw 'thread_pool.submit lambda with a string[] task parameter cannot mix string or string[] captures with scalar captures'
     if (managed_capture_count > 0):
         int array_capture_index = submit_lambda_array_capture_index(captured)
         bool supported_single_managed_capture = managed_capture_count == 1 && (captured.length() == 1 || array_capture_index >= 0)
         bool supported_string_scalar_captures = lambda_node.kind == 'Lambda0' && string_capture_count == 1 && managed_capture_count == 1 && submit_lambda_string_scalar_captures(captured)
-        bool supported_multiple_string_captures = lambda_node.kind == 'Lambda0' && submit_lambda_multiple_string_captures(captured)
+        bool supported_multiple_string_captures = lambda_node.kind == 'Lambda0' && (mixed_text || submit_lambda_multiple_string_captures(captured))
         bool multiple_array_captures = lambda_node.kind == 'Lambda0' && int_array_capture_count >= 2 && managed_capture_count == int_array_capture_count
         bool explicit_array_task_captures = lambda_node.kind == 'Lambda' && int_array_task && managed_capture_count == int_array_capture_count
-        bool explicit_string_array_task_capture = explicit_string_array_string_captures && managed_capture_count == string_capture_count
+        bool explicit_string_array_task_capture = string_array_task && text_only
         if ((lambda_node.kind != 'Lambda0' && !explicit_array_task_captures && !explicit_string_array_task_capture) || (lambda_node.kind == 'Lambda0' && !supported_single_managed_capture && !multiple_array_captures && !supported_string_scalar_captures && !supported_multiple_string_captures)):
             throw 'thread_pool.submit lambda managed captures require a zero-argument lambda with only int[] and scalar captures, one string with optional scalar captures, multiple strings only, or one int[][], bool[][], or string[][] capture'
     return captured
@@ -2408,9 +2406,9 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
                 throw 'thread_pool.submit zero-argument lambda does not accept a task argument'
             captured = submit_lambda_captures(lambda_node, submit_bindings)
             worker_return_type = validate_submit_lambda(lambda_node, functions, captured, '')
-            if (captured.length() > 1 && submit_lambda_string_array_captures(captured)):
+            if (captured.length() > 1 && submit_lambda_string_array_capture_index(captured) >= 0 && !submit_lambda_string_array_scalar_captures(captured)):
                 if (worker_return_type != 'int' && worker_return_type != 'bool' && worker_return_type != 'string'):
-                    throw 'thread_pool.submit zero-argument lambda with multiple string[] captures requires an int, bool, or string result'
+                    throw 'thread_pool.submit zero-argument lambda with multiple string[] or mixed string and string[] captures requires an int, bool, or string result'
             rewrite_worker = true
         else if (lambda_node.kind == 'Lambda' || lambda_node.kind == 'Lambda2'):
             if (node.children.length() != 3):
@@ -2709,7 +2707,7 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
             BindingIR lambda_parameter = ir_parse_binding_decl(lambda_node.value)
             array_task_parameter = lambda_parameter.type_name == 'int[]'
             string_array_task_parameter = lambda_parameter.type_name == 'string[]'
-            string_array_task_string_captures = string_array_task_parameter && submit_lambda_string_captures(captured)
+            string_array_task_string_captures = string_array_task_parameter && submit_lambda_string_capture_index(captured) >= 0
             string_array_task_array_captures = string_array_task_parameter && submit_lambda_string_array_captures(captured)
             array_task_array_captures = array_task_parameter && submit_lambda_array_capture_index(captured) >= 0
         bool packed_environment = !mixed_string_scalar_captures && ((lambda_node.kind == 'Lambda0' && captured.length() > 1) || (lambda_node.kind == 'Lambda' && !captured.is_empty()))
@@ -2778,8 +2776,12 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
                 function_children.push(Node('VarDecl', 'const string[] ' + parameter.name, [task_value]))
                 for (int capture_index = 0; capture_index < captured.length(); capture_index += 1):
                     Node capture_row = Node('Index', '', [Node('Identifier', environment_name, []), Node('Int', (capture_index + 1).to_string(), [])])
-                    Node capture_value = Node('Index', '', [capture_row, Node('Int', '0', [])])
-                    function_children.push(Node('VarDecl', 'const string ' + captured[capture_index].name, [capture_value]))
+                    BindingIR capture = captured[capture_index]
+                    if (capture.type_name.ends_with('[]')):
+                        function_children.push(Node('VarDecl', 'const string[] ' + capture.name, [capture_row]))
+                    else:
+                        Node capture_value = Node('Index', '', [capture_row, Node('Int', '0', [])])
+                        function_children.push(Node('VarDecl', 'const string ' + capture.name, [capture_value]))
             else if (!multiple_string_captures):
                 int environment_offset = 0
                 if (lambda_node.kind == 'Lambda'):
@@ -2852,6 +2854,10 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
             else if (string_array_task_string_captures):
                 Node[] environment_rows = [Node('Identifier', wrapper_task_name, [])]
                 for (int capture_index = 0; capture_index < captured.length(); capture_index += 1):
+                    # Arrays occupy a full row. Wrap each string in a singleton row.
+                    if (captured[capture_index].type_name.ends_with('[]')):
+                        environment_rows.push(Node('Identifier', captured[capture_index].name, []))
+                        continue
                     string wrapper_capture_row_name = submit_capture_name(current_names, '__tb_submit_captures_', current_index)
                     current_names = add_unique_name(current_names, wrapper_capture_row_name)
                     current_index += 1
