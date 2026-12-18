@@ -313,11 +313,11 @@ loop.step:
 loop.done:
   ret ptr %result
 }
-define private void @tb_bootstrap_record_array_free___RECORD__(ptr %array) {
+define private void @tb_bootstrap_record_array_clear___RECORD__(ptr %array) {
 entry:
   %is.null = icmp eq ptr %array, null
-  br i1 %is.null, label %done, label %free
-free:
+  br i1 %is.null, label %done, label %prepare
+prepare:
   %len.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 0
   %len = load i32, ptr %len.ptr
   %data.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 2
@@ -326,23 +326,41 @@ free:
   %owned = load ptr, ptr %owned.ptr
   br label %loop.cond
 loop.cond:
-  %index = phi i32 [0, %free], [%next.index, %loop.step]
+  %index = phi i32 [0, %prepare], [%next.index, %loop.step]
   %keep.loop = icmp slt i32 %index, %len
   br i1 %keep.loop, label %loop.body, label %loop.done
 loop.body:
+  %item.slot = getelementptr inbounds ptr, ptr %data, i32 %index
   %owned.slot = getelementptr inbounds i8, ptr %owned, i32 %index
   %owned.byte = load i8, ptr %owned.slot
   %item.owned = icmp ne i8 %owned.byte, 0
   br i1 %item.owned, label %loop.free.item, label %loop.step
 loop.free.item:
-  %item.slot = getelementptr inbounds ptr, ptr %data, i32 %index
   %item.value = load ptr, ptr %item.slot
   call void @tb_bootstrap_record_free___RECORD__(ptr %item.value)
   br label %loop.step
 loop.step:
+  store ptr null, ptr %item.slot
+  store i8 0, ptr %owned.slot
   %next.index = add i32 %index, 1
   br label %loop.cond
 loop.done:
+  store i32 0, ptr %len.ptr
+  br label %done
+done:
+  ret void
+}
+
+define private void @tb_bootstrap_record_array_free___RECORD__(ptr %array) {
+entry:
+  %is.null = icmp eq ptr %array, null
+  br i1 %is.null, label %done, label %free
+free:
+  call void @tb_bootstrap_record_array_clear___RECORD__(ptr %array)
+  %data.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 2
+  %data = load ptr, ptr %data.ptr
+  %owned.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 3
+  %owned = load ptr, ptr %owned.ptr
   call void @free(ptr %owned)
   call void @free(ptr %data)
   call void @free(ptr %array)
