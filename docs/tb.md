@@ -364,10 +364,14 @@ captures resolve to the nearest binding visible when submission occurs.
   parameter. Populated literals still need matching element types and nesting
   depth. The same empty-literal context is available for unambiguous UFCS calls
   to named tb functions, with the receiver checked as the first parameter,
-  including one-dimensional record arrays. For UFCS calls named `copy` or
-  `fill`, this context applies when a declared user function is selected and no
-  same-named record is declared. Other UFCS names that collide with builtins
-  remain excluded. Nested record-array ranks still do not receive
+  including one-dimensional record arrays.
+  When a named function shares a builtin name, a matching signature can
+  supply the array type before dispatch. For example, with a declared
+  `int last(string[] values)`, both `last([])` and `[].last()` infer
+  `string[]`. A typed `int[]` can still use the builtin `last()`.
+  The argument count and all other argument types must match. Multiple
+  matching overloads remain ambiguous. UFCS calls sharing a record name
+  are excluded from this inference. Nested record-array ranks still do not receive
   empty-literal argument context; builtin and record-constructor dispatch
   retain their existing behavior.
 

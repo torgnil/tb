@@ -350,7 +350,7 @@ RefineInstructionsResult contextualize_call_array_literal(LinearInstruction[] in
         temp_types = set_temp_type_slot(temp_types, array_name, normalized_expected_type)
     return RefineInstructionsResult(instructions, temp_types)
 
-private RefineInstructionsResult contextualize_direct_user_arrays(LinearInstruction op, LinearInstruction[] instructions, string[] temp_types, FunctionSigIR[] functions, EnumTypeIR[] enum_types, string[] record_names):
+private RefineInstructionsResult contextualize_user_call_arrays(LinearInstruction op, LinearInstruction[] instructions, string[] temp_types, FunctionSigIR[] functions, EnumTypeIR[] enum_types, string[] record_names):
     FunctionSigIR call_sig = lookup_function_sig(functions, op.args[0])
     if (call_sig.name == '' || op.args.length() != call_sig.param_types.length() + 1):
         return RefineInstructionsResult(instructions, temp_types)
@@ -374,11 +374,18 @@ private RefineInstructionsResult contextualize_direct_user_arrays(LinearInstruct
         index += 1
     return RefineInstructionsResult(instructions, temp_types)
 
-private bool is_direct_user_array_context_call(LinearInstruction op):
-    if (op.kind != 'value' || op.detail != 'call' || op.args.is_empty()):
+# Give a matching signature a chance to type empty arrays before builtin
+# dispatch. Keep the original operation so native precedence still applies.
+private bool needs_user_array_context(LinearInstruction op, string[] temps, string[] records):
+    if (op.kind != 'value' || (op.detail != 'call' && op.detail != 'method-call') || op.args.length() < 2):
         return false
-    string name = op.args[0]
-    return name == 'split' || name == 'join' || name == 'sqrt' || name == 'min' || name == 'max' || name == 'length' || name == 'is_empty' || name == 'sum' || name == 'abs'
+    for (int i = 1; i < op.args.length(); i++):
+        if (is_untyped_array_shape(lookup_temp_type_slot(temps, op.args[i]))):
+            string name = op.args[0]
+            if (name == 'print' || (op.detail == 'method-call' && record_type_exists(records, name))):
+                return false
+            return is_builtin_ufcs_array_context_name(name)
+    return false
 
 private bool is_supported_deep_grid_key_map_value_type(string value_type):
     return value_type == 'bool' || value_type == 'int' || value_type == 'string' || value_type == 'bool[]' || value_type == 'int[]' || value_type == 'string[]'
@@ -3632,8 +3639,8 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                 validate_range_bound_type(bound, temp_types, enum_types)
         if (!OVERLOAD_INDICES.is_empty() && op.kind == 'value' && (op.detail == 'call' || op.detail == 'method-call') && !op.args.is_empty() && OVERLOAD_INDICES.contains(op.args[0])):
             op = resolve_overload(op, functions, enum_types, temp_types, block_refined, prior_instructions, instructions, record_names)
-        if (is_direct_user_array_context_call(op)):
-            RefineInstructionsResult contextual_call = contextualize_direct_user_arrays(op, block_refined, temp_types, functions, enum_types, record_names)
+        if (needs_user_array_context(op, temp_types, record_names)):
+            RefineInstructionsResult contextual_call = contextualize_user_call_arrays(op, block_refined, temp_types, functions, enum_types, record_names)
             block_refined = contextual_call.instructions
             temp_types = contextual_call.temp_types
         if (op.kind == 'value' && op.detail == 'call'):
