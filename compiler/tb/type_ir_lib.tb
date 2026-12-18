@@ -3502,6 +3502,105 @@ private BindingIR[] combined_refine_bindings(BindingIR[] globals, BindingIR[] pa
         bindings.push(binding)
     return bindings
 
+# Only public names with multiple declarations need a dispatch table.
+map<string, int[]> OVERLOAD_INDICES = {}
+
+private void index_overloads(ParsedFunction[] declarations, EnumTypeIR[] enums):
+    OVERLOAD_INDICES = {}
+    map<string, int> first = {}
+    for (int i = 0; i < declarations.length(); i++):
+        if (declarations[i].is_private):
+            continue
+        string name = declarations[i].name
+        if (!first.contains(name)):
+            first[name] = i
+        else:
+            int[] indices = [first[name]]
+            if (OVERLOAD_INDICES.contains(name)):
+                indices = OVERLOAD_INDICES[name]
+            indices.push(i)
+            OVERLOAD_INDICES[name] = indices
+
+    for (string name : OVERLOAD_INDICES.keys()):
+        set<string> signatures = {}
+        for (int index : OVERLOAD_INDICES[name]):
+            ParsedFunction fn = declarations[index]
+            string[] types = []
+            string[] bindings = []
+            for (BindingIR param : fn.params):
+                types.push(normalize_enum_type_name(normalize_llvm_type_name(param.type_name), enums))
+                bindings.push(param.type_name + ' ' + param.name)
+            string signature = name + '(' + join_type_strings(types, ', ') + ')'
+            if (signatures.contains(signature) || name == 'main'):
+                string key = name + '(' + join_type_strings(bindings, ', ') + ')'
+                string location = ''
+                if (FUNCTION_DECLARATION_LOCATIONS.contains(key)):
+                    location = FUNCTION_DECLARATION_LOCATIONS[key]
+                if (name == 'main'):
+                    throw diagnostic_at(location, 'main cannot be overloaded')
+                throw diagnostic_at(location, 'duplicate function signature: ' + signature)
+            signatures.add(signature)
+            declarations[index].name = '__tb.overload.' + index.to_string()
+
+private bool overload_uses_native_call(LinearInstruction op, string[] temps, EnumTypeIR[] enums, string[] records):
+    string name = op.args[0]
+    if (name == 'print'):
+        return true
+    if (op.args.length() < 2):
+        return false
+    string receiver = normalize_enum_type_name(normalize_llvm_type_name(lookup_temp_type_slot(temps, op.args[1])), enums)
+    if (name == 'abs'):
+        return has_native_abs_signature(op, temps, enums)
+    if (name == 'sum' && (receiver == 'int[]' || receiver == 'bool[]')):
+        return !record_type_exists(records, name)
+    if ((name == 'min' || name == 'max') && op.args.length() == 3 && (receiver == 'int' || receiver == 'num')):
+        return receiver == normalize_llvm_type_name(lookup_temp_type_slot(temps, op.args[2]))
+    if (op.detail == 'method-call' && is_native_query_receiver_type(name, receiver)):
+        return !receiver.starts_with('queue<') && !(name == 'length' && is_native_prio_q_query_type(receiver))
+    return false
+
+private LinearInstruction resolve_overload(LinearInstruction op, FunctionSigIR[] functions, EnumTypeIR[] enums, string[] temps, LinearInstruction[] current, LinearInstruction[] prior, LinearInstruction[] original, string[] records):
+    string name = op.args[0]
+    if (overload_uses_native_call(op, temps, enums, records)):
+        return op
+    string selected = ''
+    bool ambiguous = false
+    for (int index : OVERLOAD_INDICES[name]):
+        FunctionSigIR candidate = functions[index]
+        if (candidate.param_types.length() + 1 != op.args.length()):
+            continue
+        bool matches = true
+        for (int i = 0; i < candidate.param_types.length(); i++):
+            string arg = op.args[i + 1]
+            string actual = normalize_enum_type_name(normalize_llvm_type_name(lookup_temp_type_slot(temps, arg)), enums)
+            string expected = normalize_enum_type_name(normalize_llvm_type_name(candidate.param_types[i]), enums)
+            if (actual != expected && !(is_untyped_array_shape(actual) && can_contextualize_call_array_literal(current, temps, arg, expected))):
+                matches = false
+                break
+        if (matches):
+            if (selected != ''):
+                ambiguous = true
+                break
+            selected = candidate.name
+    if (selected == '' || ambiguous):
+        if (!ambiguous && (is_builtin_named_function_reference(name) || is_builtin_named_method_reference(name) || record_type_exists(records, name))):
+            return op
+        string location = ''
+        string[] types = []
+        for (int i = 1; i < op.args.length(); i++):
+            string arg = op.args[i]
+            types.push(lookup_temp_type_slot(temps, arg))
+            if (location == ''):
+                location = value_diagnostic_location(current, prior, arg)
+                LinearInstruction literal = lookup_instruction(original, arg)
+                if (literal.result_type.starts_with('array@')):
+                    location = literal.result_type.substring(6)
+        string reason = ambiguous ? 'ambiguous call to ' : 'no matching overload for '
+        throw diagnostic_at(location, reason + name + '(' + join_type_strings(types, ', ') + ')')
+    string[] args = clone_instruction_args(op.args)
+    args[0] = selected
+    return LinearInstruction(op.kind, op.lhs, op.result_type, op.ownership_mode, 'call', args)
+
 RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, BindingIR[] bindings, FunctionSigIR[] functions, RecordFieldIR[] record_fields, map<string, string> field_types, string[] record_names, EnumTypeIR[] enum_types, LinearInstruction[] prior_instructions, string[] temp_types, bool regex_imported):
 
     bool has_integer_enum = false
@@ -3531,6 +3630,8 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
         if (op.kind == 'range_guard'):
             for (string bound in op.args):
                 validate_range_bound_type(bound, temp_types, enum_types)
+        if (!OVERLOAD_INDICES.is_empty() && op.kind == 'value' && (op.detail == 'call' || op.detail == 'method-call') && !op.args.is_empty() && OVERLOAD_INDICES.contains(op.args[0])):
+            op = resolve_overload(op, functions, enum_types, temp_types, block_refined, prior_instructions, instructions, record_names)
         if (is_direct_user_array_context_call(op)):
             RefineInstructionsResult contextual_call = contextualize_direct_user_arrays(op, block_refined, temp_types, functions, enum_types, record_names)
             block_refined = contextual_call.instructions
@@ -4444,6 +4545,7 @@ ProgramIR refine_program_ir_with_regex(ProgramIR program, bool regex_imported):
         record_fields = collect_record_fields(records)
         record_names = collect_declared_record_names(records)
     BindingIR[] globals = normalize_enum_bindings(collect_global_bindings(program.globals), enum_types)
+    index_overloads(program.functions, enum_types)
     FunctionSigIR[] functions = collect_function_sigs(program.functions, enum_types)
     map<string, string> field_types = index_record_field_types(record_fields)
 

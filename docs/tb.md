@@ -310,6 +310,35 @@ captures resolve to the nearest binding visible when submission occurs.
 
   `int add(int a, int b): return a + b`
 
+  Public top-level functions can share a name if their parameter types or
+  argument counts differ. Direct calls and UFCS use the same overloads.
+  The receiver is the first argument.
+
+  ```tb
+  record Pos(int r, int c)
+
+  int solve(Pos p, string[] rows):
+      return p.r + p.c + rows.length()
+
+  int solve(Pos[] points, string[] rows):
+      int total = 0
+      for (Pos p : points):
+          total += p.solve(rows)
+      return total
+  ```
+
+  For a `Pos[] points`, both `solve(points, rows)` and `points.solve(rows)`
+  select the second function. Parameter names, `const` and return types
+  do not distinguish overloads. Enum types use their underlying types.
+  An empty array literal can take its type from a unique matching signature.
+  If both `size(int[])` and `size(string[])` exist, `size([])` is ambiguous.
+  Declare a typed array first to select one.
+
+  Overloading applies to named calls. Use distinct names for callbacks,
+  private functions in one file, local functions and the program entry point.
+  Builtins retain their existing priority. For example, `text.length()`
+  uses the native string operation even when `length(string)` is declared.
+
   When an explicit return value has a known type, it must match the declared
   function return type after `const` and enum normalization. A mismatch reports
   the function name, expected type, and actual type before LLVM is emitted. For
