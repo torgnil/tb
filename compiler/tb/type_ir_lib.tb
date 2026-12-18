@@ -1694,7 +1694,7 @@ private bool is_native_direct_query_receiver_type(string query_name, string rece
     if (query_name == 'is_empty'):
         if (normalized_type.starts_with('queue<')):
             return true
-        if (normalized_type == 'string' || normalized_type == 'int[]' || normalized_type == 'bool[]' || normalized_type == 'string[]' || normalized_type == 'int[][]' || normalized_type == 'string[][]' || normalized_type.starts_with('map<')):
+        if (normalized_type == 'string' || is_supported_call_array_type(normalized_type) || normalized_type.starts_with('map<')):
             return true
         if (is_native_set_query_type(normalized_type)):
             string set_item = set_item_type(normalized_type)
@@ -2344,22 +2344,15 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                     return refined_value_op(op, 'int', 'plain')
             if (op.args[0] == 'sort'):
                 string sort_receiver_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
-                if (sort_receiver_type == 'int[]'):
-                    if (op.args.length() == 2):
-                        return refined_value_op(op, 'int[]', 'borrowed')
+                bool user_bool_sort = sort_receiver_type == 'bool[]' && (lookup_function_return_type(functions, 'sort') != 'unknown' || record_type_exists(record_names, 'sort'))
+                if (!user_bool_sort && (sort_receiver_type == 'int[]' || sort_receiver_type == 'string[]' || sort_receiver_type == 'bool[]')):
+                    if (op.args.length() > 3):
+                        throw sort_receiver_type + ' sort accepts zero or one comparator'
+                    return refined_value_op(op, sort_receiver_type, 'borrowed')
+                if (sort_receiver_type.ends_with('[][]') && is_array_copy_type(sort_receiver_type, record_names) && !has_matching_ufcs_signature(op, 'sort', functions, enum_types, temp_types)):
                     if (op.args.length() != 3):
-                        throw 'int[] sort accepts zero or one comparator'
-                    return refined_value_op(op, 'int[]', 'borrowed')
-                if (sort_receiver_type == 'string[]'):
-                    if (op.args.length() != 2):
-                        throw 'string[] sort takes no arguments'
-                    return refined_value_op(op, 'string[]', 'borrowed')
-                if (sort_receiver_type == 'bool[]'):
-                    bool has_user_sort = lookup_function_return_type(functions, 'sort') != 'unknown' || record_type_exists(record_names, 'sort')
-                    if (!has_user_sort):
-                        if (op.args.length() != 2):
-                            throw 'bool[] sort takes no arguments'
-                        return refined_value_op(op, 'bool[]', 'borrowed')
+                        throw 'row sort requires exactly one comparator'
+                    return refined_value_op(op, sort_receiver_type, 'borrowed')
     if (op.detail == 'method-call' && op.args.length() >= 2):
         string query_method_name = op.args[0]
         if (query_method_name == 'length' || query_method_name == 'is_empty' || query_method_name == 'index_of' || query_method_name == 'hash'):
@@ -2689,14 +2682,13 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                     if (peek_result_type == 'int'):
                         return refined_value_op(op, peek_result_type, 'plain')
                     return refined_value_op(op, peek_result_type, 'owned')
-        if (result_type == 'unknown' && op.args[0] == 'clear' && lookup_function_return_type(functions, 'clear') == 'unknown' && !record_type_exists(record_names, 'clear')):
+        if ((op.args[0] == 'clear' || op.args[0] == 'reverse') && lookup_function_return_type(functions, op.args[0]) == 'unknown' && !record_type_exists(record_names, op.args[0])):
             if (op.args.length() != 2):
-                throw 'clear requires exactly one array argument'
-            string clear_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
-            if (clear_type == 'bool[]' || clear_type == 'string[]' || clear_type == 'int[][]' || clear_type == 'bool[][]' || clear_type == 'string[][]' || is_native_record_array_query_type(clear_type)):
-                result_type = 'void'
-            else:
-                throw 'clear requires bool[], string[], int[][], bool[][], string[][], or a record array; got ' + clear_type
+                throw op.args[0] + ' requires exactly one array argument'
+            string array_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
+            if (!is_array_copy_type(array_type, record_names)):
+                throw op.args[0] + ' requires an array; got ' + array_type
+            return refined_value_op(op, 'void', 'plain')
         if (op.args[0] == 'pop' && lookup_function_return_type(functions, 'pop') == 'unknown' && !record_type_exists(record_names, 'pop')):
             if (op.args.length() != 2):
                 throw 'pop requires exactly one array argument'

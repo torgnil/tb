@@ -370,6 +370,21 @@ done:
   ret void
 }
 
+define private ptr @tb_bootstrap_bool_array_sort_by(ptr %array, ptr %cmp) {
+entry:
+  %len = load i32, ptr %array
+  %sortable = icmp ugt i32 %len, 1
+  br i1 %sortable, label %sort, label %done
+sort:
+  %len64 = zext i32 %len to i64
+  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 2
+  %data = load ptr, ptr %data.ptr
+  call void @qsort(ptr %data, i64 %len64, i64 1, ptr %cmp)
+  br label %done
+done:
+  ret ptr %array
+}
+
 define private ptr @tb_bootstrap_bool_array_sort_asc(ptr %array) {
 entry:
   %len.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 0

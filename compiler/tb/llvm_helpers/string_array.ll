@@ -77,7 +77,7 @@ entry:
   ret i32 %order
 }
 declare i32 @memcmp(ptr, ptr, i64)
-define private ptr @tb_bootstrap_string_array_sort_lexicographic(ptr %array) {
+define private ptr @tb_bootstrap_string_array_sort_by(ptr %array, ptr %cmp) {
 entry:
   %len.ptr = getelementptr inbounds %tb_bootstrap_string_array, ptr %array, i32 0, i32 0
   %len = load i32, ptr %len.ptr
@@ -96,7 +96,7 @@ check.flags:
   %uniform = icmp eq i32 %difference, 0
   br i1 %uniform, label %sort.pointers, label %allocate.entries
 sort.pointers:
-  call void @qsort(ptr %data, i64 %len64, i64 8, ptr @tb_bootstrap_string_array_sort_compare)
+  call void @qsort(ptr %data, i64 %len64, i64 8, ptr %cmp)
   br label %done
 allocate.entries:
   %bytes = mul i64 %len64, 16
@@ -126,7 +126,7 @@ copy.in.body:
   %in.next = add i32 %in.index, 1
   br label %copy.in.cond
 sort.entries:
-  call void @qsort(ptr %entries, i64 %len64, i64 16, ptr @tb_bootstrap_string_array_sort_compare)
+  call void @qsort(ptr %entries, i64 %len64, i64 16, ptr %cmp)
   br label %copy.out.cond
 copy.out.cond:
   %out.index = phi i32 [ 0, %sort.entries ], [ %out.next, %copy.out.body ]
