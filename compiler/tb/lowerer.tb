@@ -391,8 +391,6 @@ private string submit_lambda_expression_type_context(Node node, SubmitLambdaScop
         return 'string'
     if (node.kind == 'Array'):
         if (node.children.is_empty()):
-            if (array_callback_context && callback_name == 'flat_map'):
-                return 'int[]'
             return ''
         string element_type = ''
         int index = 0
@@ -609,11 +607,7 @@ private string submit_lambda_call_type(Node node, SubmitLambdaScope scope, Node[
         bool supported_return = signature.type_name == 'int' || signature.type_name == 'bool'
         if (int_transform_context(array_callback_context, callback_name) && int_transform_managed_type(signature.type_name, functions)):
             supported_return = true
-        if (callback_name == 'flat_map' && signature.type_name == 'int[]'):
-            supported_return = true
         if (!supported_return):
-            if (callback_name == 'flat_map'):
-                throw 'int[] flat_map callback helper ' + node.value + ' must return int[]; got ' + signature.type_name
             throw 'int[] ' + callback_name + ' callback helper ' + node.value + ' must return int or bool; got ' + signature.type_name
         if (invalid_callback_parameter):
             if (int_transform_context(array_callback_context, callback_name)):
@@ -683,7 +677,7 @@ private bool int_array_callback_helper_parameter(BindingIR parameter):
         return false
     return parameter_type == 'int[]' || parameter_type == 'bool[]' || parameter_type == 'string[]' || parameter_type == 'int[][]' || parameter_type == 'bool[][]' || parameter_type == 'string[][]'
 
-string merge_submit_return_types(string left, string right):
+string merge_submit_return_types(string left, string right, string callback_name):
     if (left == ''):
         return right
     if (right == ''):
@@ -694,34 +688,19 @@ string merge_submit_return_types(string left, string right):
     if (right == '__tb_flat_map_empty_array__'):
         return left
     if (left != right):
+        if (callback_name == 'int_flat_map' || callback_name == 'string_flat_map'):
+            throw 'flat_map block returns must have the same type; got ' + left + ' and ' + right
         throw 'thread_pool.submit lambda block returns must all have the same type'
     return left
 
 string array_callback_block_expression_type(Node node, SubmitLambdaScope scope, Node[] functions, bool callback_context, string callback_name):
-    if (callback_name == 'string_flat_map'):
-        if (node.kind == 'Array'):
-            if (node.children.is_empty()):
-                return '__tb_flat_map_empty_array__'
-            string array_type = string_array_flat_map_expression_type(node, scope, functions)
-            if (array_type != ''):
-                return array_type
-        else if (node.kind == 'Call'):
-            Node helper = submit_lambda_helper(functions, node.value)
-            if (helper.kind != ''):
-                BindingIR signature = ir_parse_binding_decl(helper.value)
-                if (normalize_llvm_type_name(signature.type_name) == 'string[]'):
-                    return string_array_flat_map_expression_type(node, scope, functions)
-    if (callback_name == 'int_flat_map'):
-        if (node.kind == 'Array'):
-            string array_type = submit_lambda_expression_type_context(node, scope, functions, true, 'flat_map')
-            if (array_type != ''):
-                return array_type
-        else if (node.kind == 'Call'):
-            Node helper = submit_lambda_helper(functions, node.value)
-            if (helper.kind != ''):
-                BindingIR signature = ir_parse_binding_decl(helper.value)
-                if (normalize_llvm_type_name(signature.type_name) == 'int[]'):
-                    return submit_lambda_expression_type_context(node, scope, functions, true, 'flat_map')
+    if (callback_name == 'string_flat_map' || callback_name == 'int_flat_map'):
+        if (node.kind == 'Array' && node.children.is_empty()):
+            return '__tb_flat_map_empty_array__'
+        if (node.kind == 'Array' || (node.kind == 'Call' && submit_lambda_helper(functions, node.value).kind != '')):
+            if (callback_name == 'string_flat_map'):
+                return string_array_flat_map_expression_type(node, scope, functions)
+            return int_array_flat_map_expression_type(node, scope, functions)
     if (!callback_context):
         return submit_lambda_expression_type_context(node, scope, functions, false, callback_name)
     if (!int_array_scalar_expression(node, scope.names, functions)):
@@ -873,9 +852,9 @@ private SubmitLambdaValidation validate_submit_lambda_block_statements(Node[] st
                     throw 'int[] map callback return must use scalar int, bool, or string expressions and declared helper calls'
                 throw 'int[] ' + callback_name + ' callback return must use scalar int or bool expressions and declared scalar helper calls'
             bool valid_result_type = submit_lambda_result_type(current.return_type)
-            if (callback_name == 'string_flat_map' && current.return_type == '__tb_flat_map_empty_array__'):
+            if ((callback_name == 'string_flat_map' || callback_name == 'int_flat_map') && current.return_type == '__tb_flat_map_empty_array__'):
                 valid_result_type = true
-            if (callback_name == 'string_flat_map' && current.return_type.ends_with('[]')):
+            if ((callback_name == 'string_flat_map' || callback_name == 'int_flat_map') && current.return_type.ends_with('[]')):
                 valid_result_type = true
             if (!valid_result_type):
                 throw 'thread_pool.submit lambda return must be an int, bool, num, string, int[], bool[], string[], int[][], bool[][], or string[][] expression using only in-scope values and declared helper calls'
@@ -914,14 +893,14 @@ private SubmitLambdaValidation validate_submit_lambda_block_statements(Node[] st
                 child_index += 1
             SubmitLambdaValidation then_validation = validate_submit_lambda_block_statements(then_statements, copy_submit_lambda_scope(scope), functions, loop_depth, callback_context, callback_name)
             SubmitLambdaBlockCheck then_check = then_validation.check
-            return_type = merge_submit_return_types(return_type, then_check.return_type)
+            return_type = merge_submit_return_types(return_type, then_check.return_type, callback_name)
             current.returns_all_paths = false
             if (has_else):
                 SubmitLambdaScope else_scope = copy_submit_lambda_scope(scope)
                 else_scope.declared_names = then_validation.scope.declared_names
                 SubmitLambdaValidation else_validation = validate_submit_lambda_block_statements(else_statements, else_scope, functions, loop_depth, callback_context, callback_name)
                 SubmitLambdaBlockCheck else_check = else_validation.check
-                return_type = merge_submit_return_types(return_type, else_check.return_type)
+                return_type = merge_submit_return_types(return_type, else_check.return_type, callback_name)
                 current.returns_all_paths = then_check.returns_all_paths && else_check.returns_all_paths
                 scope.declared_names = else_validation.scope.declared_names
             else:
@@ -989,7 +968,7 @@ private SubmitLambdaValidation validate_submit_lambda_block_statements(Node[] st
                 SubmitLambdaScope branch_scope = copy_submit_lambda_scope(scope)
                 branch_scope.declared_names = declared_names
                 SubmitLambdaValidation branch_validation = validate_submit_lambda_block_statements(branch_statements, branch_scope, functions, loop_depth, callback_context, callback_name)
-                return_type = merge_submit_return_types(return_type, branch_validation.check.return_type)
+                return_type = merge_submit_return_types(return_type, branch_validation.check.return_type, callback_name)
                 declared_names = branch_validation.scope.declared_names
                 child_index += 1
             scope.declared_names = declared_names
@@ -1010,8 +989,8 @@ private SubmitLambdaValidation validate_submit_lambda_block_statements(Node[] st
                 catch_scope.types.push('string')
                 catch_scope.const_names.push(catch_binding.name)
             SubmitLambdaValidation catch_validation = validate_submit_lambda_block_statements(catch_clause.children, catch_scope, functions, loop_depth, callback_context, callback_name)
-            return_type = merge_submit_return_types(return_type, try_validation.check.return_type)
-            return_type = merge_submit_return_types(return_type, catch_validation.check.return_type)
+            return_type = merge_submit_return_types(return_type, try_validation.check.return_type, callback_name)
+            return_type = merge_submit_return_types(return_type, catch_validation.check.return_type, callback_name)
             scope.declared_names = catch_validation.scope.declared_names
             current.return_type = return_type
             current.returns_all_paths = try_validation.check.returns_all_paths && catch_validation.check.returns_all_paths
@@ -1023,7 +1002,7 @@ private SubmitLambdaValidation validate_submit_lambda_block_statements(Node[] st
                 throw 'thread_pool.submit lambda continue is only supported inside a while or for loop'
         else:
             throw 'thread_pool.submit lambda block supports only scalar locals, assignments, void helper calls, return, throw, if/else, while, for, range or array foreach, switch and try/catch statements with break/continue'
-        return_type = merge_submit_return_types(return_type, current.return_type)
+        return_type = merge_submit_return_types(return_type, current.return_type, callback_name)
         if (!previous_paths_return):
             previous_paths_return = current.returns_all_paths
     return SubmitLambdaValidation(SubmitLambdaBlockCheck(return_type, previous_paths_return), scope)
@@ -1293,6 +1272,9 @@ bool array_flat_map_expression(Node node, string[] allowed_names, Node[] functio
         return true
     return false
 
+private bool flat_map_chunk_type(string type_name):
+    return type_name == 'int[]' || type_name == 'string[]' || type_name == 'bool[]'
+
 private string flat_map_expression_array_type(Node node, SubmitLambdaScope scope, Node[] functions, string receiver_type, string empty_type):
     if (node.kind == 'Array'):
         if (node.children.is_empty()):
@@ -1327,11 +1309,8 @@ private string flat_map_expression_array_type(Node node, SubmitLambdaScope scope
     if (node.children.length() != parameter_count):
         throw receiver_type + ' flat_map callback helper ' + node.value + ' expects ' + parameter_count.to_string() + ' arguments but received ' + node.children.length().to_string()
     string return_type = normalize_llvm_type_name(signature.type_name)
-    if (!(return_type == 'string[]' || return_type == 'int[]')):
-        string expected_return_types = 'string[] or int[]'
-        if (receiver_type == 'int[]'):
-            expected_return_types = 'int[] or string[]'
-        throw receiver_type + ' flat_map callback helper ' + node.value + ' must return ' + expected_return_types + '; got ' + signature.type_name
+    if (!flat_map_chunk_type(return_type)):
+        throw receiver_type + ' flat_map callback helper ' + node.value + ' must return int[], string[] or bool[]; got ' + signature.type_name
     int index = 0
     while (index < parameter_count):
         BindingIR parameter = ir_parse_binding_decl(helper.children[index].value)
@@ -1407,11 +1386,11 @@ string validate_string_array_flat_map_block(Node lambda_node, BindingIR[] captur
     SubmitLambdaValidation validation = validate_submit_lambda_block_statements(lambda_node.children[0].children, scope, functions, 0, false, 'string_flat_map')
     SubmitLambdaBlockCheck check = validation.check
     if (!check.returns_all_paths || check.return_type == ''):
-        throw 'string[] flat_map block must return string[] or int[] on every path'
+        throw 'string[] flat_map block must return int[], string[] or bool[] on every path'
     if (check.return_type == '__tb_flat_map_empty_array__'):
         return 'string[]'
-    if (!(check.return_type == 'string[]' || check.return_type == 'int[]')):
-        throw 'string[] flat_map block must return string[] or int[]; got ' + check.return_type
+    if (!flat_map_chunk_type(check.return_type)):
+        throw 'string[] flat_map block must return int[], string[] or bool[]; got ' + check.return_type
     return check.return_type
 
 string validate_int_array_flat_map_block(Node lambda_node, BindingIR[] captured, Node[] functions):
@@ -1442,13 +1421,15 @@ string validate_int_array_flat_map_block(Node lambda_node, BindingIR[] captured,
     SubmitLambdaValidation validation = validate_submit_lambda_block_statements(lambda_node.children[0].children, scope, functions, 0, false, 'int_flat_map')
     SubmitLambdaBlockCheck check = validation.check
     if (!check.returns_all_paths || check.return_type == ''):
-        throw 'int[] flat_map block must return an int[] on every path'
-    if (check.return_type != 'int[]'):
-        throw 'int[] flat_map block must return int[]; got ' + check.return_type
+        throw 'int[] flat_map block must return int[], string[] or bool[] on every path'
+    if (check.return_type == '__tb_flat_map_empty_array__'):
+        return 'int[]'
+    if (!flat_map_chunk_type(check.return_type)):
+        throw 'int[] flat_map block must return int[], string[] or bool[]; got ' + check.return_type
     return check.return_type
 
 SubmitLambdaRewrite rewrite_int_array_flat_map_block(Node lambda_node, BindingIR[] captured, string[] used_names, int next_index, Node[] functions):
-    validate_int_array_flat_map_block(lambda_node, captured, functions)
+    string result_type = validate_int_array_flat_map_block(lambda_node, captured, functions)
     BindingIR parameter = ir_parse_binding_decl(lambda_node.value)
     string helper_name = int_array_flat_map_expression_helper_name(used_names, next_index)
     string[] current_names = add_unique_name(used_names, helper_name)
@@ -1462,7 +1443,7 @@ SubmitLambdaRewrite rewrite_int_array_flat_map_block(Node lambda_node, BindingIR
         helper_children.push(Node('Param', 'const ' + capture_type + ' ' + binding.name, []))
         callback_values.push(Node('Identifier', binding.name, []))
     helper_children = append_nodes(helper_children, lambda_node.children[0].children)
-    Node helper = Node('Function', 'int[] ' + helper_name, helper_children)
+    Node helper = Node('Function', result_type + ' ' + helper_name, helper_children)
     Node rewritten = Node('FlatMapIntExpression', lambda_node.value, callback_values)
     return SubmitLambdaRewrite(rewritten, [helper], current_names, current_index)
 
@@ -1483,7 +1464,7 @@ SubmitLambdaRewrite rewrite_string_array_flat_map_block(Node lambda_node, Bindin
     helper_children = append_nodes(helper_children, lambda_node.children[0].children)
     Node helper = Node('Function', result_type + ' ' + helper_name, helper_children)
     string callback_kind = 'FlatMapStringExpression'
-    if (result_type == 'int[]'):
+    if (result_type != 'string[]'):
         callback_kind = 'FlatMapStringIntExpression'
     Node rewritten = Node(callback_kind, lambda_node.value, callback_values)
     return SubmitLambdaRewrite(rewritten, [helper], current_names, current_index)
@@ -1772,26 +1753,26 @@ SubmitLambdaRewrite rewrite_array_map_expression(Node node, string[] used_names,
             if (string_array_callback):
                 SubmitLambdaScope string_scope = SubmitLambdaScope([parameter.name], ['string'], [], [parameter.name], [parameter.name], [], parameter.name)
                 string callback_return_type = string_array_flat_map_expression_type(lambda_node.children[0], string_scope, functions)
-                if (!(callback_return_type == 'string[]' || callback_return_type == 'int[]')):
+                if (!flat_map_chunk_type(callback_return_type)):
                     if (callback_return_type == ''):
                         throw 'string[] flat_map expression has invalid string array elements'
-                    throw 'string[] flat_map expression must return string[] or int[]; got ' + callback_return_type
+                    throw 'string[] flat_map expression must return int[], string[] or bool[]; got ' + callback_return_type
                 string string_helper_name = string_array_flat_map_expression_helper_name(current_names, current_index)
                 current_names = add_unique_name(current_names, string_helper_name)
                 current_index += 1
                 generated.push(Node('Function', callback_return_type + ' ' + string_helper_name, [Node('Param', 'string ' + parameter.name, []), Node('Return', '', [lambda_node.children[0]])]))
                 string flat_map_node_kind = 'FlatMapStringExpression'
-                if (callback_return_type == 'int[]'):
+                if (callback_return_type != 'string[]'):
                     flat_map_node_kind = 'FlatMapStringIntExpression'
                 children[1] = Node(flat_map_node_kind, lambda_node.value, [Node('Identifier', string_helper_name, [])])
                 rewritten = Node(node.kind, node.value, children)
             else:
                 SubmitLambdaScope scope = SubmitLambdaScope([parameter.name], ['int'], [], [parameter.name], [parameter.name], [], parameter.name)
                 string callback_return_type = int_array_flat_map_expression_type(lambda_node.children[0], scope, functions)
-                if (!(callback_return_type == 'int[]' || callback_return_type == 'string[]')):
+                if (!flat_map_chunk_type(callback_return_type)):
                     if (callback_return_type == ''):
                         throw 'int[] flat_map expression has invalid array element types'
-                    throw 'int[] flat_map expression must return int[] or string[]; got ' + callback_return_type
+                    throw 'int[] flat_map expression must return int[], string[] or bool[]; got ' + callback_return_type
                 string helper_name = int_array_flat_map_expression_helper_name(current_names, current_index)
                 current_names = add_unique_name(current_names, helper_name)
                 current_index += 1
@@ -2780,10 +2761,10 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
                 if (array_flat_map_expression(lambda_node.children[0], allowed_names, functions)):
                     SubmitLambdaScope scope = SubmitLambdaScope(scope_names, scope_types, const_names, scope_names, scope_names, [], parameter.name)
                     string callback_return_type = string_array_flat_map_expression_type(lambda_node.children[0], scope, functions)
-                    if (!(callback_return_type == 'string[]' || callback_return_type == 'int[]')):
+                    if (!flat_map_chunk_type(callback_return_type)):
                         if (callback_return_type == ''):
                             throw 'string[] flat_map expression has invalid string array elements'
-                        throw 'string[] flat_map expression must return string[] or int[]; got ' + callback_return_type
+                        throw 'string[] flat_map expression must return int[], string[] or bool[]; got ' + callback_return_type
                     string helper_name = string_array_flat_map_expression_helper_name(current_names, current_index)
                     current_names = add_unique_name(current_names, helper_name)
                     current_index += 1
@@ -2798,7 +2779,7 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
                     helper_children = append_nodes(helper_children, [Node('Return', '', [lambda_node.children[0]])])
                     generated.push(Node('Function', callback_return_type + ' ' + helper_name, helper_children))
                     string flat_map_node_kind = 'FlatMapStringExpression'
-                    if (callback_return_type == 'int[]'):
+                    if (callback_return_type != 'string[]'):
                         flat_map_node_kind = 'FlatMapStringIntExpression'
                     rewritten_children[1] = Node(flat_map_node_kind, lambda_node.value, captured_values)
                     rewritten = Node(node.kind, node.value, rewritten_children)
@@ -2836,10 +2817,10 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
                 if (array_flat_map_expression(lambda_node.children[0], allowed_names, functions)):
                     SubmitLambdaScope scope = SubmitLambdaScope(scope_names, scope_types, const_names, scope_names, scope_names, [], parameter.name)
                     string callback_return_type = int_array_flat_map_expression_type(lambda_node.children[0], scope, functions)
-                    if (!(callback_return_type == 'int[]' || callback_return_type == 'string[]')):
+                    if (!flat_map_chunk_type(callback_return_type)):
                         if (callback_return_type == ''):
                             throw 'int[] flat_map expression has invalid array element types'
-                        throw 'int[] flat_map expression must return int[] or string[]; got ' + callback_return_type
+                        throw 'int[] flat_map expression must return int[], string[] or bool[]; got ' + callback_return_type
                     string helper_name = int_array_flat_map_expression_helper_name(current_names, current_index)
                     current_names = add_unique_name(current_names, helper_name)
                     current_index += 1

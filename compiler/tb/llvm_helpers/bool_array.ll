@@ -419,3 +419,10 @@ write.body:
 done:
   ret ptr %array
 }
+
+define private void @tb_bool_array_consume_chunk(ptr %result, ptr %chunk) {
+entry:
+  call void @tb_bool_array_extend(ptr %result, ptr %chunk)
+  call void @tb_bootstrap_bool_array_free(ptr %chunk)
+  ret void
+}

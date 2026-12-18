@@ -1,7 +1,7 @@
-define private ptr @tb_bootstrap_string_array_flat_map_int_expr(ptr %array, ptr %callback, i1 %release.array.on.exception) {
+define private ptr @tb_bootstrap_string_array_flat_map_int_expr(ptr %array, ptr %callback, i1 %release.array.on.exception, ptr %new.result, ptr %consume.chunk, ptr %free.result) {
 entry:
   %len = call i32 @tb_bootstrap_string_array_length(ptr %array)
-  %result = call ptr @tb_bootstrap_int_array_new(i32 0)
+  %result = call ptr %new.result(i32 0)
   %env = alloca [192 x i8]
   %env.ptr = getelementptr [192 x i8], ptr %env, i32 0, i32 0
   %prior.handler = load ptr, ptr @__tb_exception_handler
@@ -19,14 +19,14 @@ outer.cond:
 outer.body:
   %item = call ptr @tb_bootstrap_string_array_get(ptr %array, i32 %outer.index)
   %chunk = call ptr %callback(ptr %item)
-  call void @tb_int_array_consume_chunk(ptr %result, ptr %chunk)
+  call void %consume.chunk(ptr %result, ptr %chunk)
   br label %outer.step
 outer.step:
   %outer.next = add i32 %outer.index, 1
   br label %outer.cond
 callback.exception:
   store ptr %prior.handler, ptr @__tb_exception_handler
-  call void @tb_bootstrap_int_array_free(ptr %result)
+  call void %free.result(ptr %result)
   br i1 %release.array.on.exception, label %callback.exception.free.array, label %callback.exception.rethrow
 callback.exception.free.array:
   call void @tb_bootstrap_string_array_free(ptr %array)
@@ -39,10 +39,10 @@ done:
   ret ptr %result
 }
 
-define private ptr @tb_bootstrap_string_array_flat_map_int_expr_captured(ptr %array, ptr %callback, ptr %context, ptr %cleanup, i1 %release.array.on.exception) {
+define private ptr @tb_bootstrap_string_array_flat_map_int_expr_captured(ptr %array, ptr %callback, ptr %context, ptr %cleanup, i1 %release.array.on.exception, ptr %new.result, ptr %consume.chunk, ptr %free.result) {
 entry:
   %len = call i32 @tb_bootstrap_string_array_length(ptr %array)
-  %result = call ptr @tb_bootstrap_int_array_new(i32 0)
+  %result = call ptr %new.result(i32 0)
   %env = alloca [192 x i8]
   %env.ptr = getelementptr [192 x i8], ptr %env, i32 0, i32 0
   %prior.handler = load ptr, ptr @__tb_exception_handler
@@ -60,14 +60,14 @@ outer.cond:
 outer.body:
   %item = call ptr @tb_bootstrap_string_array_get(ptr %array, i32 %outer.index)
   %chunk = call ptr %callback(ptr %item, ptr %context)
-  call void @tb_int_array_consume_chunk(ptr %result, ptr %chunk)
+  call void %consume.chunk(ptr %result, ptr %chunk)
   br label %outer.step
 outer.step:
   %outer.next = add i32 %outer.index, 1
   br label %outer.cond
 callback.exception:
   store ptr %prior.handler, ptr @__tb_exception_handler
-  call void @tb_bootstrap_int_array_free(ptr %result)
+  call void %free.result(ptr %result)
   br i1 %release.array.on.exception, label %callback.exception.free.array, label %callback.exception.cleanup
 callback.exception.free.array:
   call void @tb_bootstrap_string_array_free(ptr %array)

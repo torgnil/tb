@@ -6335,6 +6335,18 @@ string emit_int_array_filter_expression_instruction(ParsedFunction function_ir, 
     string call_line = '  ' + lhs + ' = call ptr @tb_bootstrap_int_array_filter_expr(ptr ' + temp_ref(op.args[1]) + ', ptr @' + op.args[3] + ')'
     return emit_array_scalar_query_with_release(function_ir, op.args[1], op.lhs, call_line)
 
+# String chunks have dedicated loops. Integer and boolean chunks share
+# the traversal and exception handling, with type-specific array operations.
+private string flat_map_chunk_arguments(string result_type):
+    string chunk_type = normalize_llvm_type_name(result_type)
+    if (chunk_type == 'string[]'):
+        return ''
+    if (chunk_type == 'bool[]'):
+        return ', ptr @tb_bootstrap_bool_array_new, ptr @tb_bool_array_consume_chunk, ptr @tb_bootstrap_bool_array_free'
+    if (chunk_type == 'int[]'):
+        return ', ptr @tb_bootstrap_int_array_new, ptr @tb_int_array_consume_chunk, ptr @tb_bootstrap_int_array_free'
+    throw 'unsupported flat_map result type: ' + result_type
+
 string emit_bootstrap_fixture_lambda_instruction(ProgramIR program, ParsedFunction function_ir, LinearInstruction op):
     string lhs = temp_ref(op.lhs)
     if (op.args[0] == 'filter_string_expr'):
@@ -6449,13 +6461,11 @@ string emit_bootstrap_fixture_lambda_instruction(ProgramIR program, ParsedFuncti
         string helper_name = 'tb_bootstrap_int_array_flat_map_expr'
         if (normalize_llvm_type_name(op.result_type) == 'string[]'):
             helper_name = 'tb_bootstrap_int_array_flat_map_string_expr'
-        else if (normalize_llvm_type_name(op.result_type) != 'int[]'):
-            throw 'unsupported int[] flat_map result type: ' + op.result_type
         bool release_receiver = array_scalar_query_releases_receiver(function_ir, op.args[1], op.lhs)
         string release_flag = 'false'
         if (release_receiver):
             release_flag = 'true'
-        string call_line = '  ' + lhs + ' = call ptr @' + helper_name + '(ptr ' + temp_ref(op.args[1]) + ', ptr @' + op.args[3] + ', i1 ' + release_flag + ')'
+        string call_line = '  ' + lhs + ' = call ptr @' + helper_name + '(ptr ' + temp_ref(op.args[1]) + ', ptr @' + op.args[3] + ', i1 ' + release_flag + flat_map_chunk_arguments(op.result_type) + ')'
         return emit_array_scalar_query_with_release(function_ir, op.args[1], op.lhs, call_line)
     if (op.args[0] == 'flat_map_int_expr_captured'):
         if (op.args.length() < 5):
@@ -6463,8 +6473,6 @@ string emit_bootstrap_fixture_lambda_instruction(ProgramIR program, ParsedFuncti
         string helper_name = 'tb_bootstrap_int_array_flat_map_expr_captured'
         if (normalize_llvm_type_name(op.result_type) == 'string[]'):
             helper_name = 'tb_bootstrap_int_array_flat_map_string_expr_captured'
-        else if (normalize_llvm_type_name(op.result_type) != 'int[]'):
-            throw 'unsupported int[] flat_map result type: ' + op.result_type
         string[] capture_types = []
         for (int index = 4; index < op.args.length(); index += 1):
             string source_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.args[index]))
@@ -6483,7 +6491,7 @@ string emit_bootstrap_fixture_lambda_instruction(ProgramIR program, ParsedFuncti
         if (release_receiver):
             release_flag = 'true'
         string callback_name = 'tb_bootstrap_int_array_flat_map_capture_' + op.args[3]
-        string call_line = '  ' + lhs + ' = call ptr @' + helper_name + '(ptr ' + temp_ref(op.args[1]) + ', ptr @' + callback_name + ', ptr ' + context_ref + ', i1 ' + release_flag + ')'
+        string call_line = '  ' + lhs + ' = call ptr @' + helper_name + '(ptr ' + temp_ref(op.args[1]) + ', ptr @' + callback_name + ', ptr ' + context_ref + ', i1 ' + release_flag + flat_map_chunk_arguments(op.result_type) + ')'
         lines += '\n' + call_line
         return emit_array_scalar_query_with_release(function_ir, op.args[1], op.lhs, lines)
     if (op.args[0] == 'flat_map_string_expr'):
@@ -6529,7 +6537,7 @@ string emit_bootstrap_fixture_lambda_instruction(ProgramIR program, ParsedFuncti
         string release_flag = 'false'
         if (release_receiver):
             release_flag = 'true'
-        string call_line = '  ' + lhs + ' = call ptr @tb_bootstrap_string_array_flat_map_int_expr(ptr ' + temp_ref(op.args[1]) + ', ptr @' + op.args[3] + ', i1 ' + release_flag + ')'
+        string call_line = '  ' + lhs + ' = call ptr @tb_bootstrap_string_array_flat_map_int_expr(ptr ' + temp_ref(op.args[1]) + ', ptr @' + op.args[3] + ', i1 ' + release_flag + flat_map_chunk_arguments(op.result_type) + ')'
         return emit_array_scalar_query_with_release(function_ir, op.args[1], op.lhs, call_line)
     if (op.args[0] == 'flat_map_string_int_expr_captured'):
         if (op.args.length() < 5):
@@ -6553,7 +6561,7 @@ string emit_bootstrap_fixture_lambda_instruction(ProgramIR program, ParsedFuncti
             release_flag = 'true'
         string callback_name = 'tb_bootstrap_string_array_flat_map_capture_' + op.args[3]
         string cleanup_name = 'tb_bootstrap_string_array_flat_map_capture_cleanup_' + op.args[3]
-        string call_line = '  ' + lhs + ' = call ptr @tb_bootstrap_string_array_flat_map_int_expr_captured(ptr ' + temp_ref(op.args[1]) + ', ptr @' + callback_name + ', ptr ' + context_ref + ', ptr @' + cleanup_name + ', i1 ' + release_flag + ')'
+        string call_line = '  ' + lhs + ' = call ptr @tb_bootstrap_string_array_flat_map_int_expr_captured(ptr ' + temp_ref(op.args[1]) + ', ptr @' + callback_name + ', ptr ' + context_ref + ', ptr @' + cleanup_name + ', i1 ' + release_flag + flat_map_chunk_arguments(op.result_type) + ')'
         lines += '\n' + call_line
         return emit_array_scalar_query_with_release(function_ir, op.args[1], op.lhs, lines)
     throw 'unsupported llvm fixture lambda op: ' + join_llvm_strings(op.args, ' ')
