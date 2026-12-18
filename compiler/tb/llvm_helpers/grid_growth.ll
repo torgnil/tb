@@ -112,3 +112,42 @@ commit:
 done:
   ret void
 }
+
+; The caller has checked the index. Transfer owned rows and copy borrowed rows
+; before moving the remaining pointers and ownership flags together.
+define private ptr @tb_grid_take_at(ptr %grid, i32 %index, ptr %clone.row) {
+entry:
+  %len = load i32, ptr %grid
+  %last = sub i32 %len, 1
+  %data.ptr = getelementptr inbounds %tb_grid, ptr %grid, i32 0, i32 2
+  %data = load ptr, ptr %data.ptr
+  %owned.ptr = getelementptr inbounds %tb_grid, ptr %grid, i32 0, i32 3
+  %owned = load ptr, ptr %owned.ptr
+  %slot = getelementptr inbounds ptr, ptr %data, i32 %index
+  %row = load ptr, ptr %slot
+  %flag.ptr = getelementptr inbounds i8, ptr %owned, i32 %index
+  %flag = load i8, ptr %flag.ptr
+  %borrowed = icmp eq i8 %flag, 0
+  br i1 %borrowed, label %clone, label %remove
+clone:
+  %copy = call ptr %clone.row(ptr %row)
+  br label %remove
+remove:
+  %result = phi ptr [%row, %entry], [%copy, %clone]
+  %tail = sub i32 %last, %index
+  %at.end = icmp eq i32 %tail, 0
+  br i1 %at.end, label %finish, label %shift
+shift:
+  %to = zext i32 %index to i64
+  %from = add i64 %to, 1
+  %count = zext i32 %tail to i64
+  call void @tb_array_move_owned_slots(ptr %data, ptr %owned, i64 %from, i64 %to, i64 %count)
+  br label %finish
+finish:
+  %last.slot = getelementptr inbounds ptr, ptr %data, i32 %last
+  %last.flag = getelementptr inbounds i8, ptr %owned, i32 %last
+  store ptr null, ptr %last.slot
+  store i8 0, ptr %last.flag
+  store i32 %last, ptr %grid
+  ret ptr %result
+}

@@ -1326,6 +1326,12 @@ Array helpers
   - A recognized owned `int[]` or `bool[]` temporary used only as the direct or UFCS receiver is released after the scalar result is read; named, borrowed, global, record-field, or reused arrays remain with their owners. Empty arrays and invalid indices keep their existing default results.
   - A direct user-defined `remove_at` function takes precedence over the builtin; a record named `remove_at` remains a direct-call constructor. For UFCS, `int[]` uses the builtin ahead of a same-named function, while `bool[]` and `string[]` preserve user-function precedence.
   - For `string[]`, removal returns the selected string. The index must be an `int`; negative and out-of-range indices, including on an empty array, return an owned empty string without changing the array. The returned string remains valid after the source is cleared or reused. Owned slots transfer their string; borrowed slots return an independent copy. A recognized owned array temporary used only as the direct or UFCS receiver is released after the string has been detached, including on invalid or empty calls. Named, borrowed, global, record-field, or reused arrays remain with their owners.
+  - For `int[][]`, `bool[][]`, `string[][]`, and record grids, `rows.remove_at(index)`
+    and `remove_at(rows, index)` remove one row and shift later rows left.
+    Negative indices count from the end. An out-of-range index fails the
+    bounds check, including on an empty grid. The caller takes ownership of
+    the removed row, copying it first if borrowed. The result remains valid
+    after clearing or reusing the grid.
   - For declared record arrays, `remove_at(items, index)` and `items.remove_at(index)` remove and return the selected record, shifting later elements left. The result owns the removed record. Negative indices count from the end, and an out-of-range index fails the bounds check.
 
 - fill(arr, value) -> void for matching pairs: `int[]`/`int`, `bool[]`/`bool`, `string[]`/`string`, `int[][]`/`int[]`, `bool[][]`/`bool[]`, or `string[][]`/`string[]`.

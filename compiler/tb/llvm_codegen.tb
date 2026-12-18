@@ -2145,7 +2145,7 @@ bool temp_is_moved(ParsedFunction function_ir, string temp_name):
 bool temp_is_owned_managed_method_result(ParsedFunction function_ir, LinearInstruction op, string result_type):
     if (op.kind != 'value' || op.detail != 'method-call' || op.args.length() < 2):
         return false
-    if (op.args[0] == 'remove_at' && result_type.ends_with('[]') && record_array_leaf(result_type) != ''):
+    if (op.args[0] == 'remove_at' && result_type.ends_with('[]') && (record_array_leaf(result_type) != '' || is_primitive_grid(normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.args[1]))))):
         return true
     if (op.args[0] == 'keys' && is_record_key_int_map_type(lookup_temp_llvm_type(function_ir, op.args[1]))):
         return true
@@ -3683,11 +3683,14 @@ string emit_nested_array_write_index_materialize(string base_type, string array_
         return emit_array_index_materialize_with_guard(base_type, array_temp, index_temp, temp_suffix, 'tb_nested_array_write_index')
     return emit_array_index_materialize(base_type, array_temp, index_temp, temp_suffix)
 
-private string emit_record_array_take_at(ParsedFunction function_ir, LinearInstruction op, string array_type):
+private string emit_array_take_at(ParsedFunction function_ir, LinearInstruction op, string array_type):
     string receiver = op.args[1]
-    string record_name = record_array_suffix(array_type)
     string line = emit_array_index_materialize(array_type, receiver, op.args[2], op.lhs)
-    line += '\n  ' + temp_ref(op.lhs) + ' = call ptr @tb_bootstrap_record_array_take_at_' + record_name + '(ptr ' + temp_ref(receiver) + ', i32 ' + llvm_i32_index_temp(op.lhs) + ')'
+    string args = '(ptr ' + temp_ref(receiver) + ', i32 ' + llvm_i32_index_temp(op.lhs)
+    if (is_primitive_grid(array_type)):
+        line += '\n  ' + temp_ref(op.lhs) + ' = call ptr @tb_grid_take_at' + args + ', ptr ' + llvm_value_clone_name(array_item_type(array_type)) + ')'
+    else:
+        line += '\n  ' + temp_ref(op.lhs) + ' = call ptr @tb_bootstrap_record_array_take_at_' + record_array_suffix(array_type) + args + ')'
     return emit_array_scalar_query_with_release(function_ir, receiver, op.lhs, line)
 
 string[] emit_i32_index_materialize(string temp_name, string temp_suffix):
@@ -7484,8 +7487,8 @@ string emit_call_value_instruction_core(ProgramIR program, ParsedFunction functi
         string string_insert = emit_tracked_builtin_call_line('  call void ' + insert_helper + '(ptr ' + temp_ref(op.args[1]) + ', i64 ' + temp_ref(op.args[2]) + ', ptr ' + stored_insert_value + ', i1 ' + insert_owned_flag + ')')
         string_insert_lines.push(string_insert)
         return emit_array_scalar_query_with_release(function_ir, op.args[1], op.lhs, join_llvm_strings(string_insert_lines, '\n'))
-    if (call_name == 'remove_at' && call_arg1_type.ends_with('[]') && record_array_leaf(call_arg1_type) != '' && lookup_call_meta_index(call_name) < 0 && lookup_record_decl(program, call_name).header == ''):
-        return emit_record_array_take_at(function_ir, op, call_arg1_type)
+    if (call_name == 'remove_at' && (is_native_record_array_query_type(call_arg1_type) || is_primitive_grid(call_arg1_type)) && lookup_call_meta_index(call_name) < 0 && lookup_record_decl(program, call_name).header == ''):
+        return emit_array_take_at(function_ir, op, call_arg1_type)
     if (call_name == 'remove_at' && lookup_call_meta_index(call_name) < 0 && lookup_record_decl(program, call_name).header == ''):
         if (op.args.length() != 3):
             throw 'unsupported llvm remove_at arity'
@@ -8632,8 +8635,8 @@ string emit_method_call_value_instruction_core(ProgramIR program, ParsedFunction
         if (op.args.length() != 2):
             throw 'unsupported llvm nested array pop arity'
         return emit_nested_array_pop(function_ir, op, method_base_type)
-    if (method_name == 'remove_at' && method_base_type.ends_with('[]') && record_array_leaf(method_base_type) != '' && lookup_call_meta_index(method_name) < 0):
-        return emit_record_array_take_at(function_ir, op, method_base_type)
+    if (method_name == 'remove_at' && (is_native_record_array_query_type(method_base_type) || is_primitive_grid(method_base_type)) && lookup_call_meta_index(method_name) < 0):
+        return emit_array_take_at(function_ir, op, method_base_type)
     if (method_name == 'remove_at' && method_base_type == 'string[]' && lookup_call_meta_index(method_name) < 0):
         if (op.args.length() != 3):
             throw 'unsupported llvm string[] remove_at arity'
@@ -13942,7 +13945,7 @@ string[] llvm_codegen_ir_borrowed(ProgramIR program):
         lines.push(emit_map_type(map_type))
     for (RecordDeclIR record_decl in record_decls):
         lines.push(emit_record_type(record_decl))
-    bool needs_owned_slot_moves = needs_string_array_helpers || needs_record_array || !record_set_types.is_empty()
+    bool needs_owned_slot_moves = needs_string_array_helpers || needs_record_array || needs_int_array_array || needs_bool_array_array || needs_string_array_array || !record_set_types.is_empty()
     if (needs_fifo || needs_string_array_helpers || needs_string_array_array || needs_bool_array || needs_int_array || needs_int_array_array || needs_record_array || needs_runtime_string_copy || needs_records || needs_maps || needs_read_lines || needs_read_file || needs_path_write):
         lines.push('declare ptr @malloc(i64)')
         lines.push('declare ptr @realloc(ptr, i64)')
@@ -14387,7 +14390,7 @@ void llvm_print_ir(ProgramIR program):
     for (RecordDeclIR record_decl in record_decls):
         print(emit_record_type(record_decl))
         emitted_any_header = true
-    bool needs_owned_slot_moves = needs_string_array_helpers || needs_record_array || !record_set_types.is_empty()
+    bool needs_owned_slot_moves = needs_string_array_helpers || needs_record_array || needs_int_array_array || needs_bool_array_array || needs_string_array_array || !record_set_types.is_empty()
     if (needs_fifo || needs_string_array_helpers || needs_string_array_array || needs_bool_array || needs_int_array || needs_int_array_array || needs_record_array || needs_runtime_string_copy || needs_records || needs_maps || needs_read_lines || needs_read_file || needs_path_write):
         print('declare ptr @malloc(i64)')
         print('declare ptr @realloc(ptr, i64)')
