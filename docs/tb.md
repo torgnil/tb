@@ -433,8 +433,10 @@ The compiler reports the source file, line, and column for undeclared names,
 type mismatches in declarations and assignments, indexed writes to strings,
 and non-boolean loop and branch conditions. It also locates common index type
 errors, invalid receivers for `to_int()` and `to_num()`, and incorrect
-argument types in `substring` calls and string `char_at`, `replace`,
-`contains`, and `index_of` methods. Lexer and parser
+argument types in `substring` and `split` calls and the string methods
+`char_at`, `replace`, `contains`, `index_of`, `starts_with`, `starts_with_at`,
+and `ends_with`. When the compiler can identify a single-line argument
+token, it marks its first character with `^` and the rest with `~`. Lexer and parser
 errors on source tokens use the original file and position, including in
 imported modules. When source text is available, the diagnostic shows the line
 and a caret. File paths within the entry file's directory are displayed
