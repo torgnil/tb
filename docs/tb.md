@@ -965,7 +965,17 @@ a pool whose workers are all blocked on tasks queued to it.
 - Native string concatenation and in-place append terminate the program if the
   required allocation size is out of range or storage cannot be allocated.
 - Integer printing uses `printf` with `%lld\n` via an emitted LLVM format string.
-- Runtime string concatenation with `int` and `num` values is supported; the compiler automatically converts numeric values to strings when concatenating or printing. Explicit `to_string()` is also available for supported types.
+- `print(value)`, `value.to_string()`, and `to_string(value)` use the same
+  representation. Only `print` adds a newline. With a string on either side,
+  `+` converts the other operand automatically. For example, `'Graph: ' + graph`
+  and `graph + '!'` both use the map representation above.
+- Arrays use brackets. Sets and maps use braces. Records show their type and
+  named fields in declaration order. Nested strings use single quotes.
+  Formatting a collection leaves it intact and follows its iteration order.
+  A FIFO queue displays front first. A priority queue displays its heap array
+  with the next item first. The remaining items need not be sorted.
+- Resource handles display their type, such as `<file>`, `<thread_pool>`, or
+  `<future<int>>`. Formatting a future does not wait for its result.
 - A runtime string concatenation produces an owned string value. The compiler releases owned string operands after copying their text into the independent result; borrowed operands remain available to their owners. Returning the result transfers it to the caller, while an unused result is released when its expression is dropped.
 - When both operands refer to the same string, as in `text = text + text`, the original contents are duplicated.
 - `print` releases a recognized owned string temporary after writing it when the print is its only use in the producing block. Named, borrowed, const, global, record-field, moved, or reused strings remain with their owners.
@@ -1049,7 +1059,7 @@ Process execution
 Core IO and string helpers
 
 - print(value) -> void
-  - Print representation of `value` followed by newline. Works with `int`, `num`, `string`, `bool`, arrays and records (stringified).
+  - Print the same text as `value.to_string()` followed by a newline.
   - Native `num` printing and `num.hash()` format decimal scales from zero through 2,147,483,647. Negative scales or scales above that limit abort before formatting. Large scales produce proportionally long output; the general runtime allocation-failure behavior is unchanged.
   - For `int[]`, `string[]`, and `set<int>`, a recognized owned temporary used only by `print` is released after the full container is printed. Named, borrowed, const, global, field, moved, reused, sort-result aliases, and borrowed future-array results remain with their owners.
 
@@ -1175,7 +1185,8 @@ Conversion and numeric helpers
 
 - `to_hex(value)` and `to_oct(value)` convert an `int` to a string in base 16 or base 8. They also work as `value.to_hex()` and `value.to_oct()`. Results use lowercase digits, omit base prefixes, and put a minus sign before negative magnitudes. Zero returns `'0'`.
 - to_string(value) -> string
-  - Convert supported values to strings. Current overloads cover `string`, `int`, `num`, `bool`, `int[]`, `string[]`, `bool[]`, and `set<int>`.
+  - Convert a scalar, record, collection, or resource handle to a string. The result is a snapshot, so later mutations do not change it.
+  - A matching user-defined `to_string` for a record takes precedence in both direct and method calls. Printing and concatenation still use the built-in representation.
   - `to_string(n)` and `n.to_string()` accept `num` values and preserve their decimal scale, including trailing zeroes. Numeric UFCS forms `int_value.to_string()` and `num_value.to_string()` take no explicit arguments.
 
 - popcount(value: int) -> int
@@ -1340,7 +1351,7 @@ Array helpers
   `int[]`, `bool[]`, `string[]`, their two-dimensional forms, and declared
   record arrays. For two-dimensional arrays, it reverses the order of the rows.
   Empty and single-element arrays keep their order.
-- `print(records)` displays records with their field names in declaration order. Supported field types are `string`, `int`, and `bool`. For example, an array containing `Entry('x', 2)` prints `[Entry(key='x', value=2)]`.
+- `print(records)` displays records with their field names in declaration order. Fields use the same formatting recursively, including arrays and other records. For example, an array containing `Entry('x', 2)` prints `[Entry(key='x', value=2)]`.
 - sort(arr: T[], compare: (T, T) -> int) -> void
   - Sort the array in place using the provided comparator.
   - `string[]` also supports `values.sort()` with no comparator. It sorts in place by ascending bytewise lexicographic order and returns a borrowed reference to the receiver.
