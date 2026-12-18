@@ -413,11 +413,16 @@ captures resolve to the nearest binding visible when submission occurs.
 
   `cached int fib(int n): ...`
 
-  The native compiler memoizes functions returning `int` or `set<int>` with
-  one `int` parameter or one record parameter with one to three `int` fields.
-  Record keys compare all 64 bits of every field. Unsupported signatures are
-  rejected at compile time. Cached sets are private snapshots retained for
-  the lifetime of the program. Each call returns an independent mutable set.
+  A cached function can return `int`, `bool` or `set<int>`. Its arguments
+  can be one or more integers, a single string, or a single nonempty
+  record whose fields are all integers. For example, `cached int paths(int
+  row, int column)` stores a separate result for each ordered pair.
+
+  Each function uses a native map with room for up to 65,536 entries.
+  String keys compare by content. Multiple integers and record fields
+  form an ordered key that compares all 64 bits of every component.
+  Cached sets are private snapshots retained for the lifetime of the
+  program. Each call returns an independent mutable set.
 
   Cache tables are synchronized across workers. The function body runs outside
   the cache lock, so recursive calls and exceptions remain supported.

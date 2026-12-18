@@ -4042,6 +4042,10 @@ string[] collect_used_map_types(ProgramIR program):
         if (type_name.starts_with('map<') && !(type_name in result)):
             result.push(type_name)
     for (ParsedFunction function_ir in program.functions):
+        if (is_cached_function_header(function_ir.header)):
+            string cache_type = cached_map_type(function_ir)
+            if (!(cache_type in result)):
+                result.push(cache_type)
         string return_type = llvm_collection_storage_type(function_ir.return_type)
         if (return_type.starts_with('map<') && !(return_type in result)):
             result.push(return_type)
@@ -11597,14 +11601,8 @@ void append_plain_function_lines(string[] lines, ProgramIR program, ParsedFuncti
             append_function_terminator_lines(lines, function_ir, block, has_exception_frame)
         block_index += 1
     lines.push('}')
-string cached_len_symbol(string function_name):
-    return '@__tb_cached_len_' + function_name
-
 string cached_keys_symbol(string function_name):
     return '@__tb_cached_keys_' + function_name
-
-string cached_used_symbol(string function_name):
-    return '@__tb_cached_used_' + function_name
 
 string cached_values_symbol(string function_name):
     return '@__tb_cached_values_' + function_name
@@ -11697,160 +11695,152 @@ bool supports_cached_record_param_backend(ProgramIR program, string type_name):
     if (record_decl.header == ''):
         return false
     BindingIR[] fields = record_field_bindings(record_decl)
-    if (fields.is_empty() || fields.length() > 3):
+    if (fields.is_empty()):
         return false
     for (BindingIR field in fields):
         if (normalize_llvm_type_name(field.type_name) != 'int'):
             return false
     return true
 
-bool supports_cached_function_backend(ProgramIR program, ParsedFunction function_ir):
-    string result_type = normalize_llvm_type_name(function_ir.return_type)
-    if (result_type != 'int' && result_type != 'set<int>'):
-        return false
-    if (function_ir.params.length() != 1):
-        return false
-    string param_type = normalize_llvm_type_name(function_ir.params[0].type_name)
-    if (param_type == 'int'):
-        return true
-    return supports_cached_record_param_backend(program, param_type)
+private string cached_map_type(ParsedFunction fn):
+    string key = 'int[]'
+    if (fn.params.length() == 1):
+        string param = normalize_llvm_type_name(fn.params[0].type_name)
+        if (param == 'int' || param == 'string'):
+            key = param
+    # Sets use stable indices into an immutable snapshot table.
+    string value = fn.return_type == 'bool' ? 'bool' : 'int'
+    return 'map<' + key + ', ' + value + '>'
 
-private int cached_key_field_count(ProgramIR program, ParsedFunction function_ir):
-    string param_type = normalize_llvm_type_name(function_ir.params[0].type_name)
-    if (param_type == 'int'):
-        return 1
-    return record_field_bindings(lookup_record_decl(program, record_name_from_type(param_type))).length()
+bool supports_cached_function_backend(ProgramIR program, ParsedFunction fn):
+    string result = normalize_llvm_type_name(fn.return_type)
+    if (fn.params.is_empty() || (result != 'int' && result != 'bool' && result != 'set<int>')):
+        return false
+    if (fn.params.length() == 1):
+        string param = normalize_llvm_type_name(fn.params[0].type_name)
+        return param == 'int' || param == 'string' || supports_cached_record_param_backend(program, param)
+    for (BindingIR param : fn.params):
+        if (normalize_llvm_type_name(param.type_name) != 'int'):
+            return false
+    return true
 
-string[] emit_cached_function_globals(ProgramIR program, ParsedFunction function_ir):
-    string function_name = function_ir.name
-    return [
-        cached_lock_symbol(function_name) + ' = internal global i8 0, align 1',
-        cached_used_symbol(function_name) + ' = internal global [' + cached_capacity() + ' x i8] zeroinitializer',
-        cached_keys_symbol(function_name) + ' = internal global [' + cached_capacity() + ' x i' + (64 * cached_key_field_count(program, function_ir)) + '] zeroinitializer',
-        cached_values_symbol(function_name) + ' = internal global [' + cached_capacity() + ' x ' + llvm_type(function_ir.return_type) + '] zeroinitializer'
+string[] emit_cached_function_globals(ParsedFunction fn):
+    string[] lines = [
+        cached_lock_symbol(fn.name) + ' = internal global i8 0, align 1',
+        cached_keys_symbol(fn.name) + ' = internal global ptr null'
     ]
-
-string[] emit_cached_record_key_lines(ProgramIR program, ParsedFunction function_ir, string base_ptr, string key_name):
-    string param_type = normalize_llvm_type_name(function_ir.params[0].type_name)
-    string record_name = record_name_from_type(param_type)
-    RecordDeclIR record_decl = lookup_record_decl(program, record_name)
-    string record_type = llvm_record_type_name(record_name)
-    int count = cached_key_field_count(program, function_ir)
-    string key_type = 'i' + (64 * count)
-    string[] lines = []
-    string packed = '0'
-    string hash = '0'
-    for (int index : range(count)):
-        string field = '%' + key_name + '.field' + index
-        lines.push('  ' + field + '.ptr = getelementptr inbounds ' + record_type + ', ptr ' + base_ptr + ', i32 0, i32 ' + index)
-        lines.push('  ' + field + ' = load i64, ptr ' + field + '.ptr')
-        if (count > 1):
-            lines.push('  ' + field + '.wide = zext i64 ' + field + ' to ' + key_type)
-            lines.push('  ' + field + '.shift = shl ' + key_type + ' ' + field + '.wide, ' + (64 * index))
-            lines.push('  ' + field + '.packed = or ' + key_type + ' ' + packed + ', ' + field + '.shift')
-            packed = field + '.packed'
-        else:
-            packed = field
-        lines.push('  ' + field + '.seed = mul i64 ' + hash + ', 1099511628211')
-        lines.push('  ' + field + '.hash = xor i64 ' + field + '.seed, ' + field)
-        hash = field + '.hash'
-    lines.push('  %' + key_name + ' = or ' + key_type + ' ' + packed + ', 0')
-    lines.push('  %cache.hash.high = lshr i64 ' + hash + ', 32')
-    lines.push('  %cache.hash = xor i64 ' + hash + ', %cache.hash.high')
+    if (fn.return_type == 'set<int>'):
+        lines.push(cached_values_symbol(fn.name) + ' = internal global [' + cached_capacity() + ' x ptr] zeroinitializer')
     return lines
 
-void append_cached_function_lines(string[] lines, ProgramIR program, ParsedFunction function_ir, bool needs_runtime_global_init):
-    string function_name = function_ir.name
-    string result_type = normalize_llvm_type_name(function_ir.return_type)
-    if (!supports_cached_function_backend(program, function_ir)):
-        throw 'cached function ' + source_function_display_name(function_ir) + ' requires an int or set<int> result and one int or one record with one to three int fields as parameter'
-    string value_type = llvm_type(result_type)
-    string value_table_type = '[' + cached_capacity() + ' x ' + value_type + ']'
-    bool set_result = result_type == 'set<int>'
+# Native array maps borrow the probe and copy the full key on insertion.
+# Keep the probe on the stack, including across recursive calls and throws.
+private string emit_cached_key(string[] lines, ProgramIR program, ParsedFunction fn, string map_type):
+    string key_type = map_key_type(map_type)
+    if (key_type != 'int[]'):
+        return llvm_type(key_type) + ' ' + param_ref(fn.params[0].name)
+    int count = fn.params.length()
+    string record_name = ''
+    if (count == 1):
+        record_name = record_name_from_type(normalize_llvm_type_name(fn.params[0].type_name))
+        count = record_field_bindings(lookup_record_decl(program, record_name)).length()
+    lines.push('  %key.data = alloca i64, i32 ' + count)
+    for (int i : range(count)):
+        string field = '%key.field.' + i
+        string value = ''
+        if (record_name != ''):
+            lines.push('  ' + field + '.src = getelementptr inbounds ' + llvm_record_type_name(record_name) + ', ptr ' + param_ref(fn.params[0].name) + ', i32 0, i32 ' + i)
+            lines.push('  ' + field + ' = load i64, ptr ' + field + '.src')
+            value = field
+        else:
+            value = param_ref(fn.params[i].name)
+        lines.push('  ' + field + '.dst = getelementptr inbounds i64, ptr %key.data, i32 ' + i)
+        lines.push('  store i64 ' + value + ', ptr ' + field + '.dst')
+    lines.push('  %key = alloca %tb_bootstrap_int_array')
+    lines.push('  store i32 ' + count + ', ptr %key')
+    lines.push('  %key.cap = getelementptr inbounds %tb_bootstrap_int_array, ptr %key, i32 0, i32 1')
+    lines.push('  store i32 ' + count + ', ptr %key.cap')
+    lines.push('  %key.items = getelementptr inbounds %tb_bootstrap_int_array, ptr %key, i32 0, i32 2')
+    lines.push('  store ptr %key.data, ptr %key.items')
+    return 'ptr %key'
 
-    append_plain_function_lines(lines, program, function_ir, strip_prefix(cached_impl_symbol_local(function_name), '@'), needs_runtime_global_init)
+private void emit_cache_lock(string[] lines, string lock, string label, string next):
+    lines.push('  br label %' + label)
+    lines.push(label + ':')
+    lines.push('  %' + label + '.lock = cmpxchg ptr ' + lock + ', i8 0, i8 1 acquire monotonic, align 1')
+    lines.push('  %' + label + '.ok = extractvalue { i8, i1 } %' + label + '.lock, 1')
+    lines.push('  br i1 %' + label + '.ok, label %' + next + ', label %' + label)
+
+void append_cached_function_lines(string[] lines, ProgramIR program, ParsedFunction fn, bool needs_runtime_global_init):
+    if (!supports_cached_function_backend(program, fn)):
+        throw 'cached function ' + source_function_display_name(fn) + ' requires an int, bool or set<int> result and one or more ints, one string or one record with int fields as arguments'
+    string impl = cached_impl_symbol_local(fn.name)
+    append_plain_function_lines(lines, program, fn, strip_prefix(impl, '@'), needs_runtime_global_init)
+    string[] params = []
+    for (BindingIR param : fn.params):
+        params.push(llvm_type(param.type_name) + ' ' + param_ref(param.name))
+    string args = '(' + join_llvm_strings(params, ', ') + ')'
+    string result = llvm_type(fn.return_type)
+    string map_type = cached_map_type(fn)
+    string stored = llvm_type(map_value_type(map_type))
+    string table = cached_keys_symbol(fn.name)
+    string lock = cached_lock_symbol(fn.name)
+    string unlock = '  store atomic i8 0, ptr ' + lock + ' release, align 1'
+    string snapshots = '[' + cached_capacity() + ' x ptr], ptr ' + cached_values_symbol(fn.name)
+    bool sets = fn.return_type == 'set<int>'
     lines.push('')
-    string arg_name = function_ir.params[0].name
-    string param_type = normalize_llvm_type_name(function_ir.params[0].type_name)
-    string key_type = 'i' + (64 * cached_key_field_count(program, function_ir))
-    string key_table_type = '[' + cached_capacity() + ' x ' + key_type + ']'
-    string param_llvm_type = llvm_type(param_type)
-    lines.push('define ' + value_type + ' @' + function_name + '(' + param_llvm_type + ' ' + param_ref(arg_name) + ') {')
+    lines.push('define ' + result + ' @' + fn.name + args + ' {')
     lines.push('entry:')
-    if (param_type != 'int'):
-        for (string line in emit_cached_record_key_lines(program, function_ir, param_ref(arg_name), 'cache.arg.key')):
-            lines.push(line)
+    string key = emit_cached_key(lines, program, fn, map_type)
+    emit_cache_lock(lines, lock, 'acquire', 'lookup')
+    lines.push('lookup:')
+    lines.push('  %existing = load ptr, ptr ' + table)
+    lines.push('  %empty = icmp eq ptr %existing, null')
+    lines.push('  br i1 %empty, label %init, label %probe')
+    lines.push('init:')
+    lines.push('  %new = call ptr ' + llvm_map_new_name(map_type) + '(i32 0)')
+    lines.push('  store ptr %new, ptr ' + table)
+    lines.push('  br label %probe')
+    lines.push('probe:')
+    lines.push('  %map = phi ptr [ %existing, %lookup ], [ %new, %init ]')
+    string lookup = '(ptr %map, ' + key + ')'
+    lines.push('  %hit = call i1 ' + llvm_map_contains_name(map_type) + lookup)
+    lines.push('  br i1 %hit, label %found, label %miss')
+    lines.push('found:')
+    lines.push('  %value = call ' + stored + ' ' + llvm_map_get_name(map_type) + lookup)
+    if (sets):
+        lines.push('  %slot = getelementptr inbounds ' + snapshots + ', i32 0, i64 %value')
+        lines.push('  %snapshot = load ptr, ptr %slot')
+    lines.push(unlock)
+    if (sets):
+        lines.push('  %copy = call ptr @tb_bootstrap_int_set_clone(ptr %snapshot)')
+        lines.push('  ret ptr %copy')
     else:
-        lines.push('  %cache.arg.key = add i64 ' + param_ref(arg_name) + ', 0')
-        lines.push('  %cache.hash = add i64 %cache.arg.key, 0')
-    lines.push('  %cache.start = urem i64 %cache.hash, ' + cached_capacity())
-    lines.push('  br label %cache.acquire')
-    lines.push('cache.acquire:')
-    lines.push('  %cache.lock = cmpxchg ptr ' + cached_lock_symbol(function_name) + ', i8 0, i8 1 acquire monotonic, align 1')
-    lines.push('  %cache.locked = extractvalue { i8, i1 } %cache.lock, 1')
-    lines.push('  br i1 %cache.locked, label %cache.loop, label %cache.acquire')
-    lines.push('cache.loop:')
-    lines.push('  %cache.index = phi i64 [%cache.start, %cache.acquire], [%cache.next, %cache.advance]')
-    lines.push('  %cache.probes = phi i64 [0, %cache.acquire], [%cache.probes.next, %cache.advance]')
-    lines.push('  %cache.used.ptr = getelementptr inbounds [' + cached_capacity() + ' x i8], ptr ' + cached_used_symbol(function_name) + ', i32 0, i64 %cache.index')
-    lines.push('  %cache.used.byte = load i8, ptr %cache.used.ptr')
-    lines.push('  %cache.used = icmp ne i8 %cache.used.byte, 0')
-    lines.push('  br i1 %cache.used, label %cache.body, label %cache.miss')
-    lines.push('cache.body:')
-    lines.push('  %cache.key.ptr = getelementptr inbounds ' + key_table_type + ', ptr ' + cached_keys_symbol(function_name) + ', i32 0, i64 %cache.index')
-    lines.push('  %cache.key = load ' + key_type + ', ptr %cache.key.ptr')
-    lines.push('  %cache.hit = icmp eq ' + key_type + ' %cache.key, %cache.arg.key')
-    lines.push('  br i1 %cache.hit, label %cache.found, label %cache.step')
-    lines.push('cache.step:')
-    lines.push('  %cache.probes.next = add i64 %cache.probes, 1')
-    lines.push('  %cache.full = icmp eq i64 %cache.probes.next, ' + cached_capacity())
-    lines.push('  br i1 %cache.full, label %cache.uncached, label %cache.advance')
-    lines.push('cache.advance:')
-    lines.push('  %cache.wrap = icmp eq i64 %cache.index, ' + (cached_capacity() - 1) + '')
-    lines.push('  %cache.next.raw = add i64 %cache.index, 1')
-    lines.push('  %cache.next = select i1 %cache.wrap, i64 0, i64 %cache.next.raw')
-    lines.push('  br label %cache.loop')
-    lines.push('cache.found:')
-    lines.push('  %cache.value.ptr = getelementptr inbounds ' + value_table_type + ', ptr ' + cached_values_symbol(function_name) + ', i32 0, i64 %cache.index')
-    lines.push('  %cache.value = load ' + value_type + ', ptr %cache.value.ptr')
-    lines.push('  store atomic i8 0, ptr ' + cached_lock_symbol(function_name) + ' release, align 1')
-    if (set_result):
-        lines.push('  %cache.copy = call ptr @tb_bootstrap_int_set_clone(ptr %cache.value)')
-        lines.push('  ret ptr %cache.copy')
-    else:
-        lines.push('  ret i64 %cache.value')
-    lines.push('cache.uncached:')
-    lines.push('  store atomic i8 0, ptr ' + cached_lock_symbol(function_name) + ' release, align 1')
-    lines.push('  %cache.uncached.result = call ' + value_type + ' ' + cached_impl_symbol_local(function_name) + '(' + param_llvm_type + ' ' + param_ref(arg_name) + ')')
-    lines.push('  ret ' + value_type + ' %cache.uncached.result')
-    lines.push('cache.miss:')
-    lines.push('  store atomic i8 0, ptr ' + cached_lock_symbol(function_name) + ' release, align 1')
-    lines.push('  %cache.result = call ' + value_type + ' ' + cached_impl_symbol_local(function_name) + '(' + param_llvm_type + ' ' + param_ref(arg_name) + ')')
-    lines.push('  br label %cache.store')
-    lines.push('cache.store:')
-    lines.push('  %cache.store.lock = cmpxchg ptr ' + cached_lock_symbol(function_name) + ', i8 0, i8 1 acquire monotonic, align 1')
-    lines.push('  %cache.store.locked = extractvalue { i8, i1 } %cache.store.lock, 1')
-    lines.push('  br i1 %cache.store.locked, label %cache.publish, label %cache.store')
-    lines.push('cache.publish:')
-    lines.push('  %cache.store.used = load i8, ptr %cache.used.ptr')
-    lines.push('  %cache.slot.claimed = icmp ne i8 %cache.store.used, 0')
-    lines.push('  br i1 %cache.slot.claimed, label %cache.release, label %cache.write')
-    lines.push('cache.write:')
-    lines.push('  store i8 1, ptr %cache.used.ptr')
-    lines.push('  %cache.store.key.ptr = getelementptr inbounds ' + key_table_type + ', ptr ' + cached_keys_symbol(function_name) + ', i32 0, i64 %cache.index')
-    lines.push('  store ' + key_type + ' %cache.arg.key, ptr %cache.store.key.ptr')
-    lines.push('  %cache.store.value.ptr = getelementptr inbounds ' + value_table_type + ', ptr ' + cached_values_symbol(function_name) + ', i32 0, i64 %cache.index')
-    if (set_result):
-        lines.push('  %cache.snapshot = call ptr @tb_bootstrap_int_set_clone(ptr %cache.result)')
-        lines.push('  store ptr %cache.snapshot, ptr %cache.store.value.ptr')
-    else:
-        lines.push('  store i64 %cache.result, ptr %cache.store.value.ptr')
-    lines.push('  br label %cache.release')
-    lines.push('cache.release:')
-    lines.push('  store atomic i8 0, ptr ' + cached_lock_symbol(function_name) + ' release, align 1')
-    lines.push('  br label %cache.return')
-    lines.push('cache.return:')
-    lines.push('  ret ' + value_type + ' %cache.result')
+        lines.push('  ret ' + result + ' %value')
+    lines.push('miss:')
+    lines.push(unlock)
+    lines.push('  %result = call ' + result + ' ' + impl + args)
+    # A recursive call or another worker may have filled the table or published this key.
+    emit_cache_lock(lines, lock, 'reacquire', 'check')
+    lines.push('check:')
+    lines.push('  %size = call i32 ' + llvm_map_length_name(map_type) + '(ptr %map)')
+    lines.push('  %full = icmp uge i32 %size, ' + cached_capacity())
+    lines.push('  %published = call i1 ' + llvm_map_contains_name(map_type) + lookup)
+    lines.push('  %skip = or i1 %full, %published')
+    lines.push('  br i1 %skip, label %release, label %write')
+    lines.push('write:')
+    string value = '%result'
+    if (sets):
+        lines.push('  %index = zext i32 %size to i64')
+        lines.push('  %dest = getelementptr inbounds ' + snapshots + ', i32 0, i64 %index')
+        lines.push('  %saved = call ptr @tb_bootstrap_int_set_clone(ptr %result)')
+        lines.push('  store ptr %saved, ptr %dest')
+        value = '%index'
+    lines.push('  call void ' + llvm_map_set_by_key_name(map_type) + '(ptr %map, ' + key + ', ' + stored + ' ' + value + ', i1 false)')
+    lines.push('  br label %release')
+    lines.push('release:')
+    lines.push(unlock)
+    lines.push('  ret ' + result + ' %result')
     lines.push('}')
 
 void append_function_lines(string[] lines, ProgramIR program, ParsedFunction function_ir, bool needs_runtime_global_init):
@@ -14107,7 +14097,7 @@ string[] llvm_codegen_ir_borrowed(ProgramIR program):
             int cached_global_start_ms = 0
             if (LLVM_BACKEND_PROFILE_ACTIVE != 0):
                 cached_global_start_ms = time_ms()
-            for (string line in emit_cached_function_globals(program, function_ir)):
+            for (string line in emit_cached_function_globals(function_ir)):
                 lines.push(line)
             if (LLVM_BACKEND_PROFILE_ACTIVE != 0):
                 LLVM_PHASE_CACHED_GLOBAL_MS += time_ms() - cached_global_start_ms
@@ -14597,7 +14587,7 @@ void llvm_print_ir(ProgramIR program):
             print(line)
     for (ParsedFunction function_ir in program.functions):
         if (is_cached_function_header(function_ir.header) && supports_cached_function_backend(program, function_ir)):
-            string[] cached_function_global_lines = emit_cached_function_globals(program, function_ir)
+            string[] cached_function_global_lines = emit_cached_function_globals(function_ir)
             for (string line in cached_function_global_lines):
                 print(line)
     if (needs_runtime_global_init):
