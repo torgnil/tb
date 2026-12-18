@@ -834,6 +834,15 @@ a pool whose workers are all blocked on tasks queued to it.
 8. Arrays and slices
 
 - Array literal: `['a', 'b', 'c']`.
+- Declared records support two-dimensional arrays. For example, with
+  `record Pos(int r, int c)`, a queue of configurations can use
+  `Pos[][] pending = [[Pos(1, 2)], []]`. Read a field with
+  `pending[0][0].r`. The outer `length()` counts rows, including empty ones.
+  Array literals, row assignment, and `pending.push(row)` copy borrowed rows
+  and take ownership of temporary rows. `Pos[] first = pending.remove_at(0)`
+  transfers the removed row to the caller. It remains valid after clearing
+  the grid. Indexing borrows a row. Use `pending[0].copy()` for an independent
+  snapshot. Arrays of records support up to two dimensions.
 - Local and module-level `bool[][]` variables can be initialized with nested boolean-array literals, for example `bool[][] grid = [[true, false], [], [false]];`. Empty outer grids and empty rows use the declared type context. Borrowed rows are snapshotted independently; owned row literals transfer into the new grid. Globals keep their process-lifetime storage behavior. Boolean grids can be returned from functions and stored in record fields; record construction, copying and replacement keep independent snapshots of borrowed grids. Thread-pool submissions and awaits copy each boolean grid and its rows. Boolean-grid local declarations and reassignment of locals or mutable parameters deep-copy borrowed grids and transfer owned grid results; direct self-assignment preserves the value. Assigning a borrowed grid to a global also snapshots it, and global replacements retain the previous process-lifetime storage.
 - When an array, set, or map literal infers its type, const and mutable members with the same underlying type share one inferred type. For example, `[n, fixed]` infers `int[]` when `fixed` is `const int`, and `{key: fixed}` infers `map<string, int>` when `key` is `const string` and `fixed` is `const int`.
 - Const still prevents writes through the source binding. A newly constructed container has its normal mutability and ownership behavior.

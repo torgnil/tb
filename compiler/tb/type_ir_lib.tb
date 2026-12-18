@@ -289,7 +289,7 @@ bool is_supported_call_array_type(string type_name):
 
 bool is_supported_call_array_context_type(string type_name):
     string normalized_type = normalize_llvm_type_name(type_name)
-    return is_supported_call_array_type(normalized_type) || (normalized_type.ends_with('[]') && record_name_from_type(array_item_type(normalized_type)) != '')
+    return is_supported_call_array_type(normalized_type) || (normalized_type.ends_with('[]') && record_array_leaf(normalized_type) != '')
 
 private RefineInstructionsResult contextualize_bool_grid_literal(LinearInstruction[] instructions, string[] temp_types, string array_name):
     string actual_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, array_name))
@@ -1630,10 +1630,17 @@ private void validate_native_set_binary_method(LinearInstruction op, string meth
     if (expected_type != 'unknown' && actual_type != 'unknown' && actual_type != expected_type):
         throw 'set ' + method_name + ' requires argument type ' + expected_type + '; got ' + actual_type
 
+string record_array_leaf(string t):
+    if (!t.ends_with('[]')):
+        return ''
+    if (t.ends_with('[][]')):
+        t = array_item_type(t)
+    return record_name_from_type(array_item_type(t))
+
 bool is_native_record_array_query_type(string base_type):
     if (!base_type.ends_with('[]')):
         return false
-    return record_name_from_type(array_item_type(base_type)) != ''
+    return record_array_leaf(base_type) != ''
 
 bool is_native_set_query_type(string base_type):
     if (base_type == 'set<int>' || base_type == 'set<string>' || base_type == 'set<int[]>'):
@@ -1682,7 +1689,7 @@ private bool is_native_direct_query_receiver_type(string query_name, string rece
     string normalized_type = normalize_llvm_type_name(receiver_type)
     if (query_name == 'length'):
         if (is_native_record_array_query_type(normalized_type)):
-            return record_type_exists(record_names, record_name_from_type(array_item_type(normalized_type)))
+            return record_type_exists(record_names, record_array_leaf(normalized_type))
         return is_native_query_receiver_type(query_name, normalized_type)
     if (query_name == 'is_empty'):
         if (normalized_type.starts_with('queue<')):
@@ -1695,7 +1702,7 @@ private bool is_native_direct_query_receiver_type(string query_name, string rece
         if (is_native_prio_q_query_type(normalized_type)):
             string queue_item = prio_q_item_type(normalized_type)
             return queue_item == 'int' || record_type_exists(record_names, record_name_from_type(queue_item))
-        return is_native_record_array_query_type(normalized_type) && record_type_exists(record_names, record_name_from_type(array_item_type(normalized_type)))
+        return is_native_record_array_query_type(normalized_type) && record_type_exists(record_names, record_array_leaf(normalized_type))
     return false
 
 private void validate_direct_native_query_receiver(LinearInstruction op, string query_name, FunctionSigIR[] functions, RecordFieldIR[] record_fields, EnumTypeIR[] enum_types, string[] temp_types, string[] record_names):
@@ -1843,7 +1850,7 @@ private bool is_array_copy_type(string type_name, string[] record_names):
     type_name = normalize_llvm_type_name(type_name)
     if (type_name == 'int[]' || type_name == 'bool[]' || type_name == 'string[]' || type_name == 'int[][]' || type_name == 'bool[][]' || type_name == 'string[][]'):
         return true
-    return type_name.ends_with('[]') && record_type_exists(record_names, array_item_type(type_name))
+    return type_name.ends_with('[]') && record_type_exists(record_names, record_array_leaf(type_name))
 
 string refine_ownership_mode(LinearInstruction op, string result_type):
     if (result_type == 'int' || result_type == 'bool' || result_type == 'num'):
@@ -2713,7 +2720,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             string push_array_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
             bool supported_push_array = push_array_type == 'int[]' || push_array_type == 'bool[]' || push_array_type == 'string[]' || push_array_type == 'int[][]' || push_array_type == 'bool[][]' || push_array_type == 'string[][]'
             if (!supported_push_array && push_array_type.ends_with('[]')):
-                string record_item_type = array_item_type(push_array_type)
+                string record_item_type = record_array_leaf(push_array_type)
                 if (record_type_exists(record_names, record_item_type)):
                     supported_push_array = true
             if (!supported_push_array):
@@ -2743,7 +2750,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             if (op.args.length() != 3):
                 throw 'remove_at requires an array and exactly one index'
             string remove_array_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
-            bool record_array = remove_array_type.ends_with('[]') && record_type_exists(record_names, array_item_type(remove_array_type))
+            bool record_array = remove_array_type.ends_with('[]') && record_type_exists(record_names, record_array_leaf(remove_array_type))
             if (!record_array && remove_array_type != 'int[]' && remove_array_type != 'bool[]' && remove_array_type != 'string[]'):
                 throw 'remove_at requires int[], bool[], string[], or Record[]; got ' + remove_array_type
             string remove_index_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
@@ -2935,7 +2942,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             return refined_value_op(op, peek_result_type, 'owned')
         if (method_name == 'slice' && (normalized_base_type == 'bool[]' || normalized_base_type == 'int[]' || normalized_base_type == 'string[]') && lookup_function_return_type(functions, method_name) == 'unknown'):
             throw 'array slice methods are not supported; use values[start:end]'
-        if (method_name == 'reverse' && (is_supported_call_array_type(normalized_base_type) || (normalized_base_type.ends_with('[]') && record_type_exists(record_names, array_item_type(normalized_base_type)))) && lookup_function_return_type(functions, method_name) == 'unknown'):
+        if (method_name == 'reverse' && (is_supported_call_array_type(normalized_base_type) || (normalized_base_type.ends_with('[]') && record_type_exists(record_names, record_array_leaf(normalized_base_type)))) && lookup_function_return_type(functions, method_name) == 'unknown'):
             if (op.args.length() != 2):
                 throw 'array reverse takes no arguments'
             return refined_value_op(op, 'void', 'plain')
@@ -2956,8 +2963,8 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
         if (method_name == 'push' && normalized_base_type.ends_with('[]')):
             string push_item_type = array_item_type(normalized_base_type)
             bool supported_push_type = push_item_type == 'int' || push_item_type == 'bool' || push_item_type == 'string' || push_item_type == 'int[]' || push_item_type == 'bool[]' || push_item_type == 'string[]'
-            if (!supported_push_type && record_name_from_type(push_item_type) != ''):
-                supported_push_type = record_type_exists(record_names, push_item_type)
+            if (!supported_push_type):
+                supported_push_type = record_type_exists(record_names, record_array_leaf(normalized_base_type))
             if (supported_push_type):
                 if (op.args.length() != 3):
                     throw 'array push requires exactly one value'
@@ -2980,7 +2987,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             if (remove_index_type != 'int'):
                 throw 'int[] remove_at requires an int index; got ' + remove_index_type
             return refined_value_op(op, 'int', 'plain')
-        if (method_name == 'remove_at' && normalized_base_type.ends_with('[]') && record_type_exists(record_names, array_item_type(normalized_base_type)) && lookup_function_return_type(functions, method_name) == 'unknown'):
+        if (method_name == 'remove_at' && normalized_base_type.ends_with('[]') && record_type_exists(record_names, record_array_leaf(normalized_base_type)) && lookup_function_return_type(functions, method_name) == 'unknown'):
             if (op.args.length() != 3):
                 throw 'record array remove_at requires exactly one index'
             string index_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
@@ -3477,12 +3484,12 @@ private void validate_record_container_binding_type(string type_name, string[] r
         if (record_type_exists(record_names, key_type) && map_value_type(normalized) != 'int'):
             throw diagnostic_at(location, 'record-key maps require int values')
         validate_record_container_binding_type(map_value_type(normalized), record_names, location)
-    if (normalized.ends_with('[][]')):
+    if (normalized.ends_with('[][][]')):
         string item_type = array_item_type(normalized)
         while (item_type.ends_with('[]')):
             item_type = array_item_type(item_type)
         if (record_type_exists(record_names, item_type)):
-            throw diagnostic_at(location, 'nested record array type ' + normalized + ' is unsupported; record arrays support one dimension')
+            throw diagnostic_at(location, 'nested record array type ' + normalized + ' is unsupported; record arrays support up to two dimensions')
 
 void validate_map_or_array_set_binding_type(string binding_name, string expected_type, string actual_type, string location):
     string normalized_expected_type = normalize_llvm_type_name(expected_type)
@@ -3503,7 +3510,7 @@ private void validate_native_array_binding_type(string binding_name, string expe
     # Scalar destinations retain their existing scalar-binding diagnostics.
     if (expected == 'int' || expected == 'bool' || expected == 'num' || expected == 'string'):
         return
-    if (is_supported_call_array_type(expected) || is_supported_call_array_type(actual)):
+    if (is_supported_call_array_type(expected) || is_supported_call_array_type(actual) || expected.ends_with('[][]') || actual.ends_with('[][]')):
         if (actual != expected):
             throw diagnostic_at(location, 'array binding ' + ir_source_binding_name(binding_name) + ' requires ' + expected + '; got ' + actual)
 
@@ -3647,6 +3654,12 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                 validate_range_bound_type(bound, temp_types, enum_types)
         if (!OVERLOAD_INDICES.is_empty() && op.kind == 'value' && (op.detail == 'call' || op.detail == 'method-call') && !op.args.is_empty() && OVERLOAD_INDICES.contains(op.args[0])):
             op = resolve_overload(op, functions, enum_types, temp_types, block_refined, prior_instructions, instructions, record_names)
+        if (op.kind == 'value' && (op.detail == 'call' || op.detail == 'method-call') && op.args.length() == 3 && op.args[0] == 'push' && lookup_temp_type_slot(temp_types, op.args[2]) == '[]'):
+            string grid = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
+            if (grid.ends_with('[][]') && record_type_exists(record_names, record_array_leaf(grid)) && lookup_function_return_type(functions, 'push') == 'unknown'):
+                RefineInstructionsResult row = contextualize_call_array_literal(block_refined, temp_types, op.args[2], array_item_type(grid))
+                block_refined = row.instructions
+                temp_types = row.temp_types
         if (needs_user_array_context(op, temp_types, record_names)):
             RefineInstructionsResult contextual_call = contextualize_user_call_arrays(op, block_refined, temp_types, functions, enum_types, record_names)
             block_refined = contextual_call.instructions
@@ -3959,7 +3972,7 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
         if (current.kind == 'assign_index'):
             if (current.args.length() >= 3):
                 string base_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, current.args[0]))
-                if (base_type == 'int[][]' || base_type == 'string[][]'):
+                if (base_type == 'int[][]' || base_type == 'string[][]' || (base_type.ends_with('[][]') && record_array_leaf(base_type) != '')):
                     string item_type = array_item_type(base_type)
                     string value_name = current.args[2]
                     if (lookup_temp_type_slot(temp_types, value_name) == '[]'):
