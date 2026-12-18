@@ -38,3 +38,30 @@ shift:
 done:
   ret void
 }
+
+; Grids and record arrays have a length followed by capacity and pointer slots.
+define private i64 @tb_array_find_ptr(ptr %array, ptr %needle, ptr %equals) {
+entry:
+  %null = icmp eq ptr %array, null
+  br i1 %null, label %miss, label %start
+start:
+  %len = load i32, ptr %array
+  %data.ptr = getelementptr inbounds { i32, i32, ptr, ptr }, ptr %array, i32 0, i32 2
+  %data = load ptr, ptr %data.ptr
+  br label %check
+check:
+  %index = phi i32 [ 0, %start ], [ %next, %compare ]
+  %more = icmp slt i32 %index, %len
+  br i1 %more, label %compare, label %miss
+compare:
+  %slot = getelementptr inbounds ptr, ptr %data, i32 %index
+  %item = load ptr, ptr %slot
+  %same = call i1 %equals(ptr %item, ptr %needle)
+  %next = add i32 %index, 1
+  br i1 %same, label %found, label %check
+found:
+  %result = zext i32 %index to i64
+  ret i64 %result
+miss:
+  ret i64 -1
+}

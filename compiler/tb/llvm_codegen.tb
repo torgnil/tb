@@ -202,6 +202,7 @@ int LLVM_SCAN_NEEDS_MAIN_ARGS = 0;
 int LLVM_SCAN_NEEDS_NUM = 0;
 string[] LLVM_FORMAT_TYPES = [];
 string[] LLVM_RECORD_GRIDS = [];
+string[] LLVM_SEARCH_RECORDS = [];
 int LLVM_SCAN_NEEDS_PRINT_INT = 0;
 int LLVM_SCAN_NEEDS_PRINT_STRING_ARRAY = 0;
 int LLVM_SCAN_NEEDS_PRINT_INT_ARRAY = 0;
@@ -801,6 +802,7 @@ void reset_llvm_backend_helper_stats():
     LLVM_SCAN_NEEDS_NUM = 0
     LLVM_FORMAT_TYPES = []
     LLVM_RECORD_GRIDS = []
+    LLVM_SEARCH_RECORDS = []
     LLVM_SCAN_NEEDS_PRINT_INT = 0
     LLVM_SCAN_NEEDS_PRINT_STRING_ARRAY = 0
     LLVM_SCAN_NEEDS_PRINT_INT_ARRAY = 0
@@ -4149,6 +4151,7 @@ void analyze_program_features(ProgramIR program, string[] map_types):
     LLVM_SCAN_NEEDS_NUM = 0
     LLVM_FORMAT_TYPES = []
     LLVM_RECORD_GRIDS = []
+    LLVM_SEARCH_RECORDS = []
     LLVM_SCAN_NEEDS_PRINT_INT = 0
     LLVM_SCAN_NEEDS_PRINT_STRING_ARRAY = 0
     LLVM_SCAN_NEEDS_PRINT_INT_ARRAY = 0
@@ -4537,6 +4540,12 @@ void analyze_program_features(ProgramIR program, string[] map_types):
                     needs_backend_free = true
                 if (op.kind != 'value'):
                     continue
+                if (op.args.length() == 3 && (((op.detail == 'call' || op.detail == 'method-call') && (op.args[0] == 'contains' || op.args[0] == 'index_of')) || (op.detail == 'binary' && (op.args[0] == 'in' || op.args[0] == 'not in')))):
+                    int receiver_index = op.detail == 'binary' ? 2 : 1
+                    string leaf = record_array_leaf(normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.args[receiver_index])))
+                    if (leaf != '' && !(leaf in LLVM_SEARCH_RECORDS)):
+                        LLVM_SEARCH_RECORDS.push(leaf)
+                        needs_strcmp = true
                 if ((op.detail == 'call' || op.detail == 'method-call') && op.args.length() == 2 && (op.args[0] == 'print' || op.args[0] == 'to_string')):
                     string display_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.args[1]))
                     bool streaming_print = op.args[0] == 'print' && (display_type == 'int[]' || display_type == 'string[]' || display_type == 'set<int>')
@@ -7973,7 +7982,7 @@ string emit_builtin_query_call_value_instruction(ProgramIR program, ParsedFuncti
             if (op.args.length() != 3):
                 throw 'unsupported llvm map contains arity'
             return emit_map_contains_value(function_ir, op.lhs, call_arg1_type, op.args[1], op.args[2], op.lhs)
-        if (call_arg1_type == 'int[]' || call_arg1_type == 'bool[]' || call_arg1_type == 'string[]'):
+        if (is_supported_call_array_context_type(call_arg1_type)):
             if (op.args.length() != 3):
                 throw 'unsupported llvm array contains arity'
             return emit_array_contains_value(function_ir, op.lhs, call_arg1_type, op.args[1], op.args[2])
@@ -7983,7 +7992,7 @@ string emit_builtin_query_call_value_instruction(ProgramIR program, ParsedFuncti
         int index_of_meta_index = lookup_call_meta_index(call_name)
         RecordDeclIR index_of_record = lookup_record_decl(program, call_name)
         if (index_of_meta_index < 0 && index_of_record.header == ''):
-            if (call_arg1_type == 'int[]' || call_arg1_type == 'bool[]' || call_arg1_type == 'string[]'):
+            if (is_supported_call_array_context_type(call_arg1_type)):
                 if (op.args.length() != 3):
                     throw 'unsupported llvm array index_of arity'
                 return emit_array_index_of_value(function_ir, op.lhs, call_arg1_type, op.args[1], op.args[2])
@@ -8156,11 +8165,33 @@ string emit_map_contains_value(ParsedFunction function_ir, string result_name, s
         lines.push(receiver_release)
     return join_llvm_strings(lines, '\n')
 
+private string emit_pointer_array_search(ParsedFunction caller, string result, string array_type, string receiver, string needle, string operation):
+    string leaf = record_array_leaf(array_type)
+    string equal = '@tb_record_equal_' + leaf
+    if (array_type == 'int[][]'):
+        equal = '@tb_bootstrap_int_array_equals'
+    else if (is_primitive_grid(array_type)):
+        equal = '@tb_row_equal_' + array_item_type(array_item_type(array_type))
+    else if (array_type.ends_with('[][]')):
+        equal = '@tb_row_equal_record_' + leaf
+    string index = temp_ref(result)
+    if (operation != 'index_of'):
+        index += '.index'
+    string line = '  ' + index + ' = call i64 @tb_array_find_ptr(ptr ' + temp_ref(receiver) + ', ptr ' + temp_ref(needle) + ', ptr ' + equal + ')'
+    if (operation != 'index_of'):
+        string predicate = operation == 'not in' ? 'eq' : 'ne'
+        line += '\n  ' + temp_ref(result) + ' = icmp ' + predicate + ' i64 ' + index + ', -1'
+    if (temp_needs_backend_free(caller, needle) && !temp_is_moved(caller, needle) && temp_is_query_only_use_in_producing_block(caller, needle, result)):
+        line += '\n' + emit_backend_release_ptr(array_item_type(array_type), temp_ref(needle))
+    return emit_array_scalar_query_with_release(caller, receiver, result, line)
+
 string emit_array_contains_value(ParsedFunction function_ir, string result_name, string array_type, string array_name, string item_name):
     string expected_item_type = array_item_type(array_type)
     string actual_item_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, item_name))
     if (actual_item_type != expected_item_type):
         throw 'unsupported llvm array contains item type: ' + actual_item_type + '; expected ' + expected_item_type
+    if (is_primitive_grid(array_type) || is_native_record_array_query_type(array_type)):
+        return emit_pointer_array_search(function_ir, result_name, array_type, array_name, item_name, 'contains')
     string helper_name = ''
     if (array_type == 'int[]'):
         helper_name = '@tb_bootstrap_int_array_contains'
@@ -8178,6 +8209,8 @@ string emit_array_index_of_value(ParsedFunction function_ir, string result_name,
     string actual_item_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, item_name))
     if (actual_item_type != expected_item_type):
         throw 'unsupported llvm array index_of item type: ' + actual_item_type + '; expected ' + expected_item_type
+    if (is_primitive_grid(array_type) || is_native_record_array_query_type(array_type)):
+        return emit_pointer_array_search(function_ir, result_name, array_type, array_name, item_name, 'index_of')
     string helper_name = ''
     if (array_type == 'int[]'):
         helper_name = '@tb_bootstrap_int_array_index_of'
@@ -8627,7 +8660,7 @@ string emit_method_call_value_instruction_core(ProgramIR program, ParsedFunction
                         throw 'unsupported llvm to_num method arity'
                     string to_num_line = '  ' + lhs + ' = call %tb_bootstrap_num @tb_bootstrap_to_num(ptr ' + temp_ref(op.args[1]) + ')'
                     return emit_tracked_builtin_call_line(emit_owned_string_receiver_release(function_ir, op.args[1], op.lhs, to_num_line))
-    if (method_name == 'index_of' && lookup_call_meta_index(method_name) < 0 && (method_base_type == 'int[]' || method_base_type == 'bool[]' || method_base_type == 'string[]')):
+    if (method_name == 'index_of' && lookup_call_meta_index(method_name) < 0 && is_supported_call_array_context_type(method_base_type)):
         RecordDeclIR index_of_record = lookup_record_decl(program, method_name)
         if (index_of_record.header != ''):
             string[] index_of_call_args = [method_name]
@@ -8750,13 +8783,13 @@ string emit_method_call_value_instruction_core(ProgramIR program, ParsedFunction
     string map_result = emit_map_method_call_value_instruction(function_ir, op, method_name, method_base_type)
     if (map_result != ''):
         return map_result
-    if (method_name == 'contains' && (method_base_type == 'int[]' || method_base_type == 'bool[]' || method_base_type == 'string[]')):
+    if (method_name == 'contains' && is_supported_call_array_context_type(method_base_type)):
         if (op.args.length() != 3):
             throw 'unsupported llvm array contains arity'
         return emit_array_contains_value(function_ir, op.lhs, method_base_type, op.args[1], op.args[2])
     if (method_name == 'index_of' && lookup_call_meta_index(method_name) < 0):
         RecordDeclIR index_of_record = lookup_record_decl(program, method_name)
-        if (index_of_record.header == '' && (method_base_type == 'int[]' || method_base_type == 'bool[]' || method_base_type == 'string[]')):
+        if (index_of_record.header == '' && is_supported_call_array_context_type(method_base_type)):
             if (op.args.length() != 3):
                 throw 'unsupported llvm array index_of arity'
             return emit_array_index_of_value(function_ir, op.lhs, method_base_type, op.args[1], op.args[2])
@@ -9602,6 +9635,8 @@ string emit_value_instruction(ProgramIR program, ParsedFunction function_ir, Lin
             return track_scalar_binary('  ' + lhs + ' = and i1 ' + temp_ref(op.args[1]) + ', ' + temp_ref(op.args[2]))
         if (op_name == '||' || op_name == 'or'):
             return track_scalar_binary('  ' + lhs + ' = or i1 ' + temp_ref(op.args[1]) + ', ' + temp_ref(op.args[2]))
+        if ((op_name == 'in' || op_name == 'not in') && (is_primitive_grid(right_type_normalized) || is_native_record_array_query_type(right_type_normalized))):
+            return emit_pointer_array_search(function_ir, op.lhs, right_type_normalized, op.args[2], op.args[1], op_name)
         if ((op_name == 'in' || op_name == 'not in') && right_type_normalized.starts_with('set<')):
             string record_name = record_name_from_type(set_item_type(right_type_normalized))
             if (record_name != '' && left_type_normalized == record_name):
@@ -12590,7 +12625,7 @@ string[] emit_string_array_helpers():
     return emit_array_helpers_with_reverse('string_array', 2, 'ptr')
 
 string[] emit_string_array_array_helpers():
-    return emit_array_helpers_with_reverse('string_array_array', 2, 'ptr')
+    return append_lines(emit_array_helpers_with_reverse('string_array_array', 2, 'ptr'), emit_row_equal('string'))
 
 string[] emit_int_array_helpers():
     string[] lines = llvm_embedded_helper_text('int_array_base.ll').split_lines()
@@ -12667,9 +12702,7 @@ string[] emit_inline_record_field_comparator_helper(string record_name, string f
         '}'
     ]
 
-string[] emit_record_set_helpers(ProgramIR program, string record_name):
-    RecordDeclIR record_decl = lookup_record_decl(program, record_name)
-    BindingIR[] fields = record_field_bindings(record_decl)
+private string[] emit_record_field_comparisons(string record_name, BindingIR[] fields):
     string[] contains_field_lines = []
     int field_index = 0
     while (field_index < fields.length()):
@@ -12693,6 +12726,68 @@ string[] emit_record_set_helpers(ProgramIR program, string record_name):
         else:
             throw 'unsupported record set field type: ' + field.type_name
         field_index += 1
+    return contains_field_lines
+
+private string[] emit_row_equal(string name):
+    string length = '@tb_bootstrap_record_array_length_' + name
+    string getter = '@tb_bootstrap_record_array_get_' + name
+    string symbol = 'record_' + name
+    string item_type = 'ptr'
+    string[] compare = ['  %same = call i1 @tb_record_equal_' + name + '(ptr %x, ptr %y)']
+    if (name == 'bool' || name == 'string'):
+        symbol = name
+        length = '@tb_bootstrap_' + name + '_array_length'
+        getter = '@tb_bootstrap_' + name + '_array_get'
+        if (name == 'bool'):
+            item_type = 'i1'
+            compare = ['  %same = icmp eq i1 %x, %y']
+        else:
+            compare = ['  %order = call i32 @strcmp(ptr %x, ptr %y)', '  %same = icmp eq i32 %order, 0']
+    string[] lines = llvm_embedded_helper_text('array_row_equal.ll').split_lines()
+    lines = replace_llvm_template_lines(lines, '__NAME__', symbol)
+    lines = replace_llvm_template_lines(lines, '__LENGTH__', length)
+    lines = replace_llvm_template_lines(lines, '__GET__', getter)
+    lines = replace_llvm_template_lines(lines, '__TYPE__', item_type)
+    return replace_llvm_template_block_lines(lines, '__COMPARE__', compare)
+
+private string[] emit_record_search_helpers(ProgramIR program, string name):
+    BindingIR[] fields = record_field_bindings(lookup_record_decl(program, name))
+    # A same-named user function can also appear in the query scan.
+    for (BindingIR field in fields):
+        string t = normalize_llvm_type_name(field.type_name)
+        if (t != 'int' && t != 'bool' && t != 'string'):
+            return []
+    string[] lines = [
+        'define private i1 @tb_record_equal_' + name + '(ptr %item, ptr %value) {',
+        'entry:',
+        '  %identical = icmp eq ptr %item, %value',
+        '  br i1 %identical, label %equal, label %check',
+        'equal:',
+        '  ret i1 true',
+        'check:',
+        '  %left.null = icmp eq ptr %item, null',
+        '  %right.null = icmp eq ptr %value, null',
+        '  %missing = or i1 %left.null, %right.null',
+        '  br i1 %missing, label %different, label %compare',
+        'different:',
+        '  ret i1 false',
+        'compare:'
+    ]
+    lines = append_lines(lines, emit_record_field_comparisons(name, fields))
+    string result = 'true'
+    for (BindingIR field in fields):
+        lines.push('  %all.' + field.name + ' = and i1 ' + result + ', %field.eq.' + field.name)
+        result = '%all.' + field.name
+    lines.push('  ret i1 ' + result)
+    lines.push('}')
+    if (name in LLVM_RECORD_GRIDS):
+        lines = append_lines(lines, emit_row_equal(name))
+    return lines
+
+string[] emit_record_set_helpers(ProgramIR program, string record_name):
+    RecordDeclIR record_decl = lookup_record_decl(program, record_name)
+    BindingIR[] fields = record_field_bindings(record_decl)
+    string[] contains_field_lines = emit_record_field_comparisons(record_name, fields)
     string[] contains_decision_lines = []
     string[] remove_decision_lines = []
     if (fields.is_empty()):
@@ -12726,7 +12821,7 @@ string[] emit_bool_array_map_int_expr_helpers():
     return llvm_embedded_helper_text('bool_array_map_int_expr.ll').split_lines()
 
 string[] emit_bool_array_array_helpers():
-    return emit_array_helpers_with_reverse('bool_array_array', 2, 'ptr')
+    return append_lines(emit_array_helpers_with_reverse('bool_array_array', 2, 'ptr'), emit_row_equal('bool'))
 
 
 string[] emit_int_array_array_helpers():
@@ -14245,6 +14340,9 @@ string[] llvm_codegen_ir_borrowed(ProgramIR program):
         for (string helper in emit_map_helpers(program, map_type)):
             lines.push(helper)
     for (RecordDeclIR record_decl in record_decls):
+        string search_name = strip_prefix(record_decl.header, 'record ')
+        if (search_name in LLVM_SEARCH_RECORDS):
+            lines = append_lines(lines, emit_record_search_helpers(program, search_name))
         for (string helper in emit_record_helpers(record_decl)):
             lines.push(helper)
     if (LLVM_BACKEND_PROFILE_ACTIVE != 0):
@@ -14747,6 +14845,9 @@ void llvm_print_ir(ProgramIR program):
         for (string line in map_helper_lines):
             print(line)
     for (RecordDeclIR record_decl in record_decls):
+        string search_name = strip_prefix(record_decl.header, 'record ')
+        if (search_name in LLVM_SEARCH_RECORDS):
+            print_llvm_lines(emit_record_search_helpers(program, search_name))
         string[] record_helper_lines = emit_record_helpers(record_decl)
         for (string line in record_helper_lines):
             print(line)

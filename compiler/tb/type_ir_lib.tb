@@ -1568,13 +1568,17 @@ private void validate_direct_substring_call(LinearInstruction op, EnumTypeIR[] e
 
 bool is_native_contains_receiver_type(string base_type):
     string normalized_type = normalize_llvm_type_name(base_type)
-    if (normalized_type == 'string' || normalized_type == 'int[]' || normalized_type == 'bool[]' || normalized_type == 'string[]'):
-        return true
-    return normalized_type.starts_with('map<') || normalized_type.starts_with('set<')
+    return normalized_type == 'string' || is_supported_call_array_context_type(normalized_type) || normalized_type.starts_with('map<') || normalized_type.starts_with('set<')
 
-private bool is_native_array_contains_receiver_type(string base_type):
-    string normalized_type = normalize_llvm_type_name(base_type)
-    return normalized_type == 'int[]' || normalized_type == 'bool[]' || normalized_type == 'string[]'
+private void validate_array_search_fields(string receiver, RecordFieldIR[] fields):
+    string name = record_array_leaf(receiver)
+    if (name == ''):
+        return
+    for (RecordFieldIR field in fields):
+        if (field.record_name == name):
+            string t = normalize_llvm_type_name(field.field_type)
+            if (t != 'int' && t != 'bool' && t != 'string'):
+                throw 'array search requires int, bool or string fields; got ' + name + '.' + field.field_name + ' of type ' + t
 
 private void validate_array_contains_needle_type(string receiver_type, string needle_type, EnumTypeIR[] enum_types):
     string normalized_receiver_type = normalize_llvm_type_name(receiver_type)
@@ -2333,13 +2337,13 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             if (op.args[0] == 'index_of'):
                 string unsupported_index_of_receiver_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
                 if (unsupported_index_of_receiver_type.ends_with('[]')):
-                    if (unsupported_index_of_receiver_type != 'int[]' && unsupported_index_of_receiver_type != 'bool[]' && unsupported_index_of_receiver_type != 'string[]'):
+                    if (!is_supported_call_array_context_type(unsupported_index_of_receiver_type)):
                         if (lookup_function_return_type(functions, 'index_of') == 'unknown'):
                             if (!record_type_exists(record_names, 'index_of')):
-                                throw 'array index_of requires int[], bool[], or string[]; got ' + unsupported_index_of_receiver_type
+                                throw 'array index_of requires a supported array or grid; got ' + unsupported_index_of_receiver_type
             if (op.args[0] == 'index_of'):
                 string index_of_receiver_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
-                if (index_of_receiver_type == 'int[]' || index_of_receiver_type == 'bool[]' || index_of_receiver_type == 'string[]'):
+                if (is_supported_call_array_context_type(index_of_receiver_type)):
                     string index_of_user_result = lookup_function_return_type(functions, 'index_of')
                     if (index_of_user_result != 'unknown'):
                         return refined_value_op(op, index_of_user_result, refine_ownership_mode(op, index_of_user_result))
@@ -2347,6 +2351,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                         return refined_value_op(op, 'index_of', refine_ownership_mode(op, 'index_of'))
                     if (op.args.length() != 3):
                         throw 'array index_of requires exactly one needle argument'
+                    validate_array_search_fields(index_of_receiver_type, record_fields)
                     string index_of_expected_type = array_item_type(index_of_receiver_type)
                     string index_of_actual_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
                     if (index_of_actual_type != index_of_expected_type):
@@ -2800,9 +2805,10 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                     if (receiver_type.starts_with('map<')):
                         validate_native_map_contains(op, receiver_type, enum_types, temp_types)
                         result_type = 'bool'
-                    if (is_native_array_contains_receiver_type(receiver_type)):
+                    if (is_supported_call_array_context_type(receiver_type)):
                         validate_native_array_contains_arity(op)
                         validate_array_contains_needle_type(receiver_type, lookup_temp_type_slot(temp_types, op.args[2]), enum_types)
+                        validate_array_search_fields(receiver_type, record_fields)
                         result_type = 'bool'
                     if (is_native_set_query_type(receiver_type)):
                         validate_native_set_contains(op, receiver_type, enum_types, temp_types)
@@ -2812,14 +2818,15 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                 if (op.args.length() != 3):
                     throw 'array index_of requires an array and exactly one needle argument'
                 string index_of_array_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
-                if (index_of_array_type == 'int[]' || index_of_array_type == 'bool[]' || index_of_array_type == 'string[]'):
+                if (is_supported_call_array_context_type(index_of_array_type)):
+                    validate_array_search_fields(index_of_array_type, record_fields)
                     string index_of_expected_type = array_item_type(index_of_array_type)
                     string index_of_actual_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
                     if (index_of_actual_type != index_of_expected_type):
                         throw 'array index_of requires ' + index_of_expected_type + '; got ' + index_of_actual_type
                     result_type = 'int'
                 else:
-                    throw 'array index_of requires int[], bool[], or string[]; got ' + index_of_array_type
+                    throw 'array index_of requires a supported array or grid; got ' + index_of_array_type
         if (op.args[0] == 'min' || op.args[0] == 'max'):
             bool direct_builtin_minmax = result_type == 'unknown' && lookup_function_return_type(functions, op.args[0]) == 'unknown' && !record_type_exists(record_names, op.args[0])
             if (op.args.length() == 3):
@@ -3108,9 +3115,10 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             if (has_matching_ufcs_signature(op, method_name, functions, enum_types, temp_types)):
                 FunctionSigIR contains_method_sig = lookup_function_sig(functions, method_name)
                 return refined_value_op(op, contains_method_sig.return_type, refine_ownership_mode(op, contains_method_sig.return_type))
-            if (is_native_array_contains_receiver_type(contains_receiver_type)):
+            if (is_supported_call_array_context_type(contains_receiver_type)):
                 validate_native_array_contains_arity(op)
                 validate_array_contains_needle_type(contains_receiver_type, lookup_temp_type_slot(temp_types, op.args[2]), enum_types)
+                validate_array_search_fields(contains_receiver_type, record_fields)
                 return refined_value_op(op, 'bool', 'plain')
             if (contains_receiver_type.starts_with('map<')):
                 validate_native_map_contains(op, contains_receiver_type, enum_types, temp_types)
@@ -3663,6 +3671,12 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                 validate_range_bound_type(bound, temp_types, enum_types)
         if (!OVERLOAD_INDICES.is_empty() && op.kind == 'value' && (op.detail == 'call' || op.detail == 'method-call') && !op.args.is_empty() && OVERLOAD_INDICES.contains(op.args[0])):
             op = resolve_overload(op, functions, enum_types, temp_types, block_refined, prior_instructions, instructions, record_names)
+        if (op.kind == 'value' && op.args.length() == 3 && (op.detail == 'call' || op.detail == 'method-call') && (op.args[0] == 'contains' || op.args[0] == 'index_of') && lookup_temp_type_slot(temp_types, op.args[2]) == '[]'):
+            string receiver = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
+            if (receiver.ends_with('[][]') && is_supported_call_array_context_type(receiver) && lookup_function_return_type(functions, op.args[0]) == 'unknown' && !record_type_exists(record_names, op.args[0])):
+                RefineInstructionsResult needle = contextualize_call_array_literal(block_refined, temp_types, op.args[2], array_item_type(receiver))
+                block_refined = needle.instructions
+                temp_types = needle.temp_types
         if (op.kind == 'value' && (op.detail == 'call' || op.detail == 'method-call') && ((op.args.length() == 3 && (op.args[0] == 'push' || op.args[0] == 'fill')) || (op.args.length() == 4 && op.args[0] == 'insert')) && lookup_temp_type_slot(temp_types, op.args[op.args.length() - 1]) == '[]'):
             string grid = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
             bool row_supported = (grid.ends_with('[][]') && record_type_exists(record_names, record_array_leaf(grid))) || (op.args[0] == 'insert' && is_primitive_grid(grid))
@@ -3745,6 +3759,13 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                     block_refined = contextual_key.instructions
                     temp_types = contextual_key.temp_types
                     string set_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
+                    if (is_primitive_grid(set_type) || is_native_record_array_query_type(set_type)):
+                        if (set_type.ends_with('[][]') && lookup_temp_type_slot(temp_types, op.args[1]) == '[]'):
+                            RefineInstructionsResult needle = contextualize_call_array_literal(block_refined, temp_types, op.args[1], array_item_type(set_type))
+                            block_refined = needle.instructions
+                            temp_types = needle.temp_types
+                        validate_array_contains_needle_type(set_type, lookup_temp_type_slot(temp_types, op.args[1]), enum_types)
+                        validate_array_search_fields(set_type, record_fields)
                     if (set_type.starts_with('set<')):
                         string expected = set_item_type(set_type)
                         if (expected == 'int[]' || record_type_exists(record_names, expected)):
