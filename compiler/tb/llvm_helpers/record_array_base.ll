@@ -402,3 +402,12 @@ swap:
 done:
   ret void
 }
+
+define private ptr @tb_bootstrap_record_array_last___RECORD__(ptr %array) {
+entry:
+  %len = call i32 @tb_bootstrap_record_array_length___RECORD__(ptr %array)
+  %index = call i32 @tb_checked_array_index(i64 -1, i32 %len)
+  %item = call ptr @tb_bootstrap_record_array_get___RECORD__(ptr %array, i32 %index)
+  %copy = call ptr @tb_bootstrap_record_clone___RECORD__(ptr %item)
+  ret ptr %copy
+}

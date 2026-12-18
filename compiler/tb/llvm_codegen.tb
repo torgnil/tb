@@ -2145,6 +2145,10 @@ bool temp_is_moved(ParsedFunction function_ir, string temp_name):
 bool temp_is_owned_managed_method_result(ParsedFunction function_ir, LinearInstruction op, string result_type):
     if (op.kind != 'value' || op.detail != 'method-call' || op.args.length() < 2):
         return false
+    if (op.args[0] == 'last' || op.args[0] == 'pop'):
+        string end_receiver = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.args[1]))
+        if (is_native_record_array_query_type(end_receiver) && result_type == array_item_type(end_receiver)):
+            return true
     if (op.args[0] == 'remove_at' && result_type.ends_with('[]') && (record_array_leaf(result_type) != '' || is_primitive_grid(normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.args[1]))))):
         return true
     if (op.args[0] == 'keys' && is_record_key_int_map_type(lookup_temp_llvm_type(function_ir, op.args[1]))):
@@ -3682,6 +3686,11 @@ string emit_nested_array_write_index_materialize(string base_type, string array_
     if (normalized_type == 'int[][]' || normalized_type == 'string[][]'):
         return emit_array_index_materialize_with_guard(base_type, array_temp, index_temp, temp_suffix, 'tb_nested_array_write_index')
     return emit_array_index_materialize(base_type, array_temp, index_temp, temp_suffix)
+
+private string emit_record_array_end(ParsedFunction function_ir, LinearInstruction op, string array_type):
+    string helper = '@tb_bootstrap_record_array_' + op.args[0] + '_' + record_array_suffix(array_type)
+    string line = '  ' + temp_ref(op.lhs) + ' = call ptr ' + helper + '(ptr ' + temp_ref(op.args[1]) + ')'
+    return emit_array_scalar_query_with_release(function_ir, op.args[1], op.lhs, line)
 
 private string emit_array_take_at(ParsedFunction function_ir, LinearInstruction op, string array_type):
     string receiver = op.args[1]
@@ -7505,6 +7514,8 @@ string emit_call_value_instruction_core(ProgramIR program, ParsedFunction functi
         if (call_arg1_type == 'string[]'):
             remove_call = emit_tracked_builtin_call_line(remove_call)
         return emit_array_scalar_query_with_release(function_ir, op.args[1], op.lhs, remove_call)
+    if (call_name == 'pop' && is_native_record_array_query_type(call_arg1_type) && no_named_override):
+        return emit_record_array_end(function_ir, op, call_arg1_type)
     if (call_name == 'pop' && call_arg1_type == 'bool[]'):
         int pop_meta_index = lookup_call_meta_index(call_name)
         if (pop_meta_index < 0):
@@ -7954,6 +7965,8 @@ string emit_builtin_query_call_value_instruction(ProgramIR program, ParsedFuncti
                 return emit_array_index_of_value(function_ir, op.lhs, call_arg1_type, op.args[1], op.args[2])
     if (call_name == 'last'):
         if (!direct_call_matches_named_function(program, function_ir, op, call_name) && !direct_call_matches_record_constructor(program, function_ir, op, call_name)):
+            if (is_native_record_array_query_type(call_arg1_type)):
+                return emit_record_array_end(function_ir, op, call_arg1_type)
             if (call_arg1_type == 'string'):
                 if (op.args.length() != 2):
                     throw 'unsupported llvm string last arity'
@@ -8608,6 +8621,11 @@ string emit_method_call_value_instruction_core(ProgramIR program, ParsedFunction
             last_arg += 1
         LinearInstruction last_call = LinearInstruction('value', op.lhs, op.result_type, op.ownership_mode, 'call', last_call_args)
         return emit_call_value_instruction_core(program, function_ir, last_call, guarded)
+    if ((method_name == 'last' || method_name == 'pop') && is_native_record_array_query_type(method_base_type)):
+        if (method_name == 'last' && !direct_call_matches_named_function(program, function_ir, op, method_name)):
+            return emit_record_array_end(function_ir, op, method_base_type)
+        if (method_name == 'pop' && lookup_call_meta_index(method_name) < 0):
+            return emit_record_array_end(function_ir, op, method_base_type)
     if (method_name == 'last' && !direct_call_matches_named_function(program, function_ir, op, method_name) && !direct_call_matches_record_constructor(program, function_ir, op, method_name) && (method_base_type == 'string' || method_base_type == 'int[]' || method_base_type == 'bool[]' || method_base_type == 'string[]' || method_base_type == 'int[][]' || method_base_type == 'bool[][]' || method_base_type == 'string[][]')):
         if (op.args.length() != 2):
             throw 'unsupported llvm last arity'
@@ -12912,6 +12930,20 @@ string[] emit_value_formatters(ProgramIR program):
 
 private string[] emit_record_array_storage(string record_name):
     string[] lines = replace_llvm_template_lines(llvm_embedded_helper_text('record_array_base.ll').split_lines(), '__RECORD__', record_name)
+    lines.push('define private ptr @tb_bootstrap_record_array_pop_' + record_name + '(ptr %array) {')
+    lines.push('entry:')
+    lines.push('  %len = call i32 @tb_bootstrap_record_array_length_' + record_name + '(ptr %array)')
+    if (record_name.starts_with('grid.')):
+        lines.push('  %empty = icmp eq i32 %len, 0')
+        lines.push('  br i1 %empty, label %empty.row, label %take')
+        lines.push('empty.row:')
+        lines.push('  %row = call ptr @tb_bootstrap_record_array_new_' + record_name.substring(5) + '(i32 0)')
+        lines.push('  ret ptr %row')
+        lines.push('take:')
+    lines.push('  %index = call i32 @tb_checked_array_index(i64 -1, i32 %len)')
+    lines.push('  %item = call ptr @tb_bootstrap_record_array_take_at_' + record_name + '(ptr %array, i32 %index)')
+    lines.push('  ret ptr %item')
+    lines.push('}')
     lines.push('define private ptr @tb_bootstrap_record_array_prepare_return_' + record_name + '(ptr %array, i1 %owned) {')
     lines.push('entry:')
     lines.push('  br i1 %owned, label %transfer, label %clone')
@@ -13854,7 +13886,7 @@ string[] llvm_codegen_ir_borrowed(ProgramIR program):
     bool needs_string_array_map_expression = LLVM_SCAN_NEEDS_STRING_ARRAY_MAP_EXPR != 0
     bool needs_string_array_filter_expression = LLVM_SCAN_NEEDS_STRING_ARRAY_FILTER_EXPR != 0
     bool needs_map_to_edge_distance = LLVM_SCAN_NEEDS_MAP_TO_EDGE_DISTANCE != 0
-    bool needs_checked_array_index = needs_int_array || needs_bool_array || needs_string_array || needs_string_array_array || needs_int_array_array || needs_bool_array_array || needs_record_array || needs_map_to_edge_distance
+    bool needs_checked_array_index = needs_int_array || needs_bool_array || needs_string_array || needs_string_array_array || needs_int_array_array || needs_bool_array_array || needs_record_array || !record_set_types.is_empty() || needs_map_to_edge_distance
     bool needs_flat_map_edges_for_point = LLVM_SCAN_NEEDS_FLAT_MAP_EDGES_FOR_POINT != 0
     bool needs_runtime_string_copy = LLVM_SCAN_NEEDS_RUNTIME_STRING_COPY != 0
     bool needs_backend_free = LLVM_SCAN_NEEDS_BACKEND_FREE != 0
@@ -14296,7 +14328,7 @@ void llvm_print_ir(ProgramIR program):
     bool needs_string_array_map_expression = LLVM_SCAN_NEEDS_STRING_ARRAY_MAP_EXPR != 0
     bool needs_string_array_filter_expression = LLVM_SCAN_NEEDS_STRING_ARRAY_FILTER_EXPR != 0
     bool needs_map_to_edge_distance = LLVM_SCAN_NEEDS_MAP_TO_EDGE_DISTANCE != 0
-    bool needs_checked_array_index = needs_int_array || needs_bool_array || needs_string_array || needs_string_array_array || needs_int_array_array || needs_bool_array_array || needs_record_array || needs_map_to_edge_distance
+    bool needs_checked_array_index = needs_int_array || needs_bool_array || needs_string_array || needs_string_array_array || needs_int_array_array || needs_bool_array_array || needs_record_array || !record_set_types.is_empty() || needs_map_to_edge_distance
     bool needs_flat_map_edges_for_point = LLVM_SCAN_NEEDS_FLAT_MAP_EDGES_FOR_POINT != 0
     RecordDeclIR[] record_decls = effective_record_decls_for_scan(program, needs_map_to_parse_point, needs_map_to_edge_distance, needs_flat_map_edges_for_point)
     bool needs_records = !record_decls.is_empty()
