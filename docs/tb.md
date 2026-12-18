@@ -380,6 +380,12 @@ captures resolve to the nearest binding visible when submission occurs.
   A mismatch is reported before argument type checks, for example
   `call combine expects 2 arguments, got 1`.
 
+  For an argument type mismatch, the compiler points to the source token
+  when available. A UFCS receiver is argument 1, so a mismatch in
+  `value.scale(factor)` at argument 2 highlights `factor`. For an indexed
+  binding or field the diagnostic points to its base name. For a populated
+  array literal it can point to the first element.
+
   At those same resolved direct and UFCS calls, when both an argument and its
   parameter normalize to primitive scalar types (`int`, `bool`, `num`, or
   `string`), their types must match exactly. Const qualifiers are ignored.
