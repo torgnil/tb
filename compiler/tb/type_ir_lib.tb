@@ -1640,6 +1640,13 @@ string record_array_leaf(string t):
         t = array_item_type(t)
     return record_name_from_type(array_item_type(t))
 
+private void validate_array_fill(string receiver, string value_type):
+    if (!is_supported_call_array_context_type(receiver)):
+        throw 'fill requires an array or grid; got ' + receiver
+    string expected = array_item_type(receiver)
+    if (expected != value_type):
+        throw 'fill on ' + receiver + ' requires ' + expected + ' value; got ' + value_type
+
 bool is_native_record_array_query_type(string base_type):
     if (!base_type.ends_with('[]')):
         return false
@@ -2766,8 +2773,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                     throw 'fill requires exactly an array and a value'
                 string fill_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
                 string value_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
-                if (!((fill_type == 'int[]' && value_type == 'int') || (fill_type == 'bool[]' && value_type == 'bool') || (fill_type == 'string[]' && value_type == 'string') || (fill_type == 'int[][]' && value_type == 'int[]') || (fill_type == 'bool[][]' && value_type == 'bool[]') || (fill_type == 'string[][]' && value_type == 'string[]'))):
-                    throw 'fill requires int[] with int, bool[] with bool, string[] with string, int[][] with int[], bool[][] with bool[], or string[][] with string[]; got ' + fill_type + ' and ' + value_type
+                validate_array_fill(fill_type, value_type)
                 result_type = 'void'
         if (op.args[0] == 'sum' && op.args.length() >= 2):
             string sum_arg_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
@@ -3053,8 +3059,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                     throw 'fill requires exactly one value'
                 string fill_type = normalize_llvm_type_name(base_type)
                 string value_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
-                if (!((fill_type == 'int[]' && value_type == 'int') || (fill_type == 'bool[]' && value_type == 'bool') || (fill_type == 'string[]' && value_type == 'string') || (fill_type == 'int[][]' && value_type == 'int[]') || (fill_type == 'bool[][]' && value_type == 'bool[]') || (fill_type == 'string[][]' && value_type == 'string[]'))):
-                    throw 'fill requires int[] with int, bool[] with bool, string[] with string, int[][] with int[], bool[][] with bool[], or string[][] with string[]; got ' + fill_type + ' and ' + value_type
+                validate_array_fill(fill_type, value_type)
                 return LinearInstruction(op.kind.substring(0), op.lhs.substring(0), 'void', 'plain', 'call', ['fill', op.args[1], op.args[2]])
         if (method_name == 'copy'):
             if (lookup_function_return_type(functions, 'copy') == 'unknown' && !record_type_exists(record_names, 'copy')):
@@ -3658,7 +3663,7 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                 validate_range_bound_type(bound, temp_types, enum_types)
         if (!OVERLOAD_INDICES.is_empty() && op.kind == 'value' && (op.detail == 'call' || op.detail == 'method-call') && !op.args.is_empty() && OVERLOAD_INDICES.contains(op.args[0])):
             op = resolve_overload(op, functions, enum_types, temp_types, block_refined, prior_instructions, instructions, record_names)
-        if (op.kind == 'value' && (op.detail == 'call' || op.detail == 'method-call') && ((op.args.length() == 3 && op.args[0] == 'push') || (op.args.length() == 4 && op.args[0] == 'insert')) && lookup_temp_type_slot(temp_types, op.args[op.args.length() - 1]) == '[]'):
+        if (op.kind == 'value' && (op.detail == 'call' || op.detail == 'method-call') && ((op.args.length() == 3 && (op.args[0] == 'push' || op.args[0] == 'fill')) || (op.args.length() == 4 && op.args[0] == 'insert')) && lookup_temp_type_slot(temp_types, op.args[op.args.length() - 1]) == '[]'):
             string grid = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
             bool row_supported = (grid.ends_with('[][]') && record_type_exists(record_names, record_array_leaf(grid))) || (op.args[0] == 'insert' && is_primitive_grid(grid))
             if (row_supported && lookup_function_return_type(functions, op.args[0]) == 'unknown' && (op.detail == 'method-call' || !record_type_exists(record_names, op.args[0]))):

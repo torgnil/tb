@@ -411,3 +411,28 @@ entry:
   %copy = call ptr @tb_bootstrap_record_clone___RECORD__(ptr %item)
   ret ptr %copy
 }
+
+define private void @tb_bootstrap_record_array_fill___RECORD__(ptr %array, ptr %value) {
+entry:
+  %len = call i32 @tb_bootstrap_record_array_length___RECORD__(ptr %array)
+  %empty = icmp eq i32 %len, 0
+  br i1 %empty, label %done, label %first
+first:
+  ; The source may be any slot in this array. Keep the first copy as the template.
+  %snapshot = call ptr @tb_bootstrap_record_clone___RECORD__(ptr %value)
+  call void @tb_bootstrap_record_array_release_slot___RECORD__(ptr %array, i32 0)
+  call void @tb_bootstrap_record_array_set_owned___RECORD__(ptr %array, i32 0, ptr %snapshot, i1 true)
+  br label %check
+check:
+  %index = phi i32 [ 1, %first ], [ %next, %replace ]
+  %more = icmp slt i32 %index, %len
+  br i1 %more, label %replace, label %done
+replace:
+  %copy = call ptr @tb_bootstrap_record_clone___RECORD__(ptr %snapshot)
+  call void @tb_bootstrap_record_array_release_slot___RECORD__(ptr %array, i32 %index)
+  call void @tb_bootstrap_record_array_set_owned___RECORD__(ptr %array, i32 %index, ptr %copy, i1 true)
+  %next = add i32 %index, 1
+  br label %check
+done:
+  ret void
+}
