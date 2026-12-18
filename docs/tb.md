@@ -883,11 +883,17 @@ a pool whose workers are all blocked on tasks queued to it.
 - Returning `int[][]` or `string[][]` snapshots a borrowed parameter, global, or record field before local cleanup. Returning an owned local transfers it to the caller; nested array structure is independent while immutable strings are shared.
 - `copy(array)` and `array.copy()` return an independent mutable snapshot for `int[]`, `bool[]`, `string[]`, `int[][]`, `bool[][]`, and `string[][]`. For one-dimensional arrays of a declared record type, they return a new owned array, clone owned record elements, and preserve borrowed record elements as borrowed aliases; higher-rank record arrays are unsupported. Nested array copies clone both array structure levels, and record fields follow the existing record-clone ownership rules. Const sources are accepted.
 - A copied array can be queried or copied again in the same expression. For example, `make_values(seed).copy().sum()` sums a snapshot of an `int[]` result, and `flags.copy().sum()` counts the `true` values in a `bool[]` snapshot.
-- `values.all(predicate)` and `values.any(predicate)` accept a single-expression
-  boolean lambda on `int[]`, `bool[]`, and `string[]`. The item parameter can
-  be inferred, and the lambda can capture visible `int`, `bool`, and `string`
-  values. String predicates can use `contains`. For example,
-  `distances.all(d -> d == first)` checks that every distance matches `first`.
+- `values.all(predicate)` and `values.any(predicate)` accept a named function,
+  an expression lambda, or a block lambda on `int[]`, `bool[]`, `string[]`,
+  record arrays, and grids of those types. The predicate takes one element
+  (a whole row for a grid) and returns `bool`. A block must return on every
+  path. Lambda parameter types can be inferred, and lambdas can capture
+  visible `int`, `bool`, and `string` values.
+  For example, `distances.all(d -> d == first)` checks that every distance
+  matches `first`, `items.any(item -> item.active)` tests a record field,
+  and `rows.all(nonempty)` can call `bool nonempty(const int[] row)`.
+  Use a distinct name for each named predicate. Predicates can nest, as in
+  `rows.any(row -> row.all(x -> x > 0))`.
   Predicates run in array order. `all` stops at the first false result, and
   `any` stops at the first true result. An empty array yields true for `all`
   and false for `any` without calling the predicate.
