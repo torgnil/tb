@@ -2729,8 +2729,8 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             if (op.args.length() != 4):
                 throw 'insert requires an array, index, and value'
             string insert_array_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
-            if (insert_array_type != 'int[]' && insert_array_type != 'bool[]' && insert_array_type != 'string[]'):
-                throw 'insert requires int[], bool[], or string[]; got ' + insert_array_type
+            if (insert_array_type != 'int[]' && insert_array_type != 'bool[]' && insert_array_type != 'string[]' && !is_primitive_grid(insert_array_type) && !is_native_record_array_query_type(insert_array_type)):
+                throw 'insert requires a supported array or grid; got ' + insert_array_type
             string insert_index_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
             string insert_value_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[3]))
             string insert_item_type = array_item_type(insert_array_type)
@@ -2981,6 +2981,16 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             if (remove_index_type != 'int'):
                 throw 'int[] remove_at requires an int index; got ' + remove_index_type
             return refined_value_op(op, 'int', 'plain')
+        if (method_name == 'insert' && (is_native_record_array_query_type(normalized_base_type) || is_primitive_grid(normalized_base_type)) && lookup_function_return_type(functions, method_name) == 'unknown'):
+            if (op.args.length() != 4):
+                throw 'array insert requires an index and a value'
+            string index_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
+            string value_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[3]))
+            if (index_type != 'int'):
+                throw 'insert requires an int index; got ' + index_type
+            if (value_type != array_item_type(normalized_base_type)):
+                throw 'insert requires ' + array_item_type(normalized_base_type) + ' value; got ' + value_type
+            return refined_value_op(op, 'void', 'plain')
         if (method_name == 'remove_at' && (is_native_record_array_query_type(normalized_base_type) || is_primitive_grid(normalized_base_type)) && lookup_function_return_type(functions, method_name) == 'unknown'):
             if (op.args.length() != 3):
                 throw 'array remove_at requires exactly one index'
@@ -3648,10 +3658,11 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                 validate_range_bound_type(bound, temp_types, enum_types)
         if (!OVERLOAD_INDICES.is_empty() && op.kind == 'value' && (op.detail == 'call' || op.detail == 'method-call') && !op.args.is_empty() && OVERLOAD_INDICES.contains(op.args[0])):
             op = resolve_overload(op, functions, enum_types, temp_types, block_refined, prior_instructions, instructions, record_names)
-        if (op.kind == 'value' && (op.detail == 'call' || op.detail == 'method-call') && op.args.length() == 3 && op.args[0] == 'push' && lookup_temp_type_slot(temp_types, op.args[2]) == '[]'):
+        if (op.kind == 'value' && (op.detail == 'call' || op.detail == 'method-call') && ((op.args.length() == 3 && op.args[0] == 'push') || (op.args.length() == 4 && op.args[0] == 'insert')) && lookup_temp_type_slot(temp_types, op.args[op.args.length() - 1]) == '[]'):
             string grid = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
-            if (grid.ends_with('[][]') && record_type_exists(record_names, record_array_leaf(grid)) && lookup_function_return_type(functions, 'push') == 'unknown'):
-                RefineInstructionsResult row = contextualize_call_array_literal(block_refined, temp_types, op.args[2], array_item_type(grid))
+            bool row_supported = (grid.ends_with('[][]') && record_type_exists(record_names, record_array_leaf(grid))) || (op.args[0] == 'insert' && is_primitive_grid(grid))
+            if (row_supported && lookup_function_return_type(functions, op.args[0]) == 'unknown' && (op.detail == 'method-call' || !record_type_exists(record_names, op.args[0]))):
+                RefineInstructionsResult row = contextualize_call_array_literal(block_refined, temp_types, op.args[op.args.length() - 1], array_item_type(grid))
                 block_refined = row.instructions
                 temp_types = row.temp_types
         if (needs_user_array_context(op, temp_types, record_names)):

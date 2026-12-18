@@ -3692,6 +3692,26 @@ private string emit_record_array_end(ParsedFunction function_ir, LinearInstructi
     string line = '  ' + temp_ref(op.lhs) + ' = call ptr ' + helper + '(ptr ' + temp_ref(op.args[1]) + ')'
     return emit_array_scalar_query_with_release(function_ir, op.args[1], op.lhs, line)
 
+private string emit_owned_slot_insert(ParsedFunction caller, LinearInstruction op, string array_type):
+    if (function_uses_temp(caller, op.lhs)):
+        throw 'insert result cannot be used as a value'
+    string array = temp_ref(op.args[1])
+    string item = op.args[3]
+    string stored = temp_ref(item)
+    string lhs = temp_ref(op.lhs)
+    string[] lines = []
+    # Snapshot borrowed items before push can reallocate the receiver.
+    if (!temp_needs_backend_free(caller, item)):
+        stored = lhs + '.copy'
+        lines.push('  ' + stored + ' = call ptr ' + llvm_value_clone_name(array_item_type(array_type)) + '(ptr ' + temp_ref(item) + ')')
+    string helper = '@tb_bootstrap_record_array_push_' + record_array_suffix(array_type)
+    if (is_primitive_grid(array_type)):
+        helper = '@tb_bootstrap_' + array_item_type(array_item_type(array_type)) + '_array_array_push'
+    string flag = array_type == 'bool[][]' ? '' : ', i1 true'
+    lines.push('  ' + lhs + '.len = call i32 ' + helper + '(ptr ' + array + ', ptr ' + stored + flag + ')')
+    lines.push('  call void @tb_array_place_appended(ptr ' + array + ', i64 ' + temp_ref(op.args[2]) + ', i32 ' + lhs + '.len)')
+    return emit_array_scalar_query_with_release(caller, op.args[1], op.lhs, join_llvm_strings(lines, '\n'))
+
 private string emit_array_take_at(ParsedFunction function_ir, LinearInstruction op, string array_type):
     string receiver = op.args[1]
     string line = emit_array_index_materialize(array_type, receiver, op.args[2], op.lhs)
@@ -7467,6 +7487,8 @@ string emit_call_value_instruction_core(ProgramIR program, ParsedFunction functi
     if (call_name == 'insert' && lookup_call_meta_index(call_name) < 0 && lookup_record_decl(program, call_name).header == ''):
         if (op.args.length() != 4):
             throw 'unsupported llvm insert arity'
+        if (is_native_record_array_query_type(call_arg1_type) || is_primitive_grid(call_arg1_type)):
+            return emit_owned_slot_insert(function_ir, op, call_arg1_type)
         string insert_helper = ''
         if (call_arg1_type == 'int[]'):
             insert_helper = '@tb_bootstrap_int_array_insert'
@@ -8659,6 +8681,8 @@ string emit_method_call_value_instruction_core(ProgramIR program, ParsedFunction
         if (op.args.length() != 3):
             throw 'unsupported llvm string[] remove_at arity'
         return emit_array_scalar_query_with_release(function_ir, op.args[1], op.lhs, emit_tracked_builtin_call_line('  ' + lhs + ' = call ptr @tb_bootstrap_string_array_remove_at(ptr ' + temp_ref(op.args[1]) + ', i64 ' + temp_ref(op.args[2]) + ')'))
+    if (method_name == 'insert' && (is_native_record_array_query_type(method_base_type) || is_primitive_grid(method_base_type)) && lookup_call_meta_index(method_name) < 0):
+        return emit_owned_slot_insert(function_ir, op, method_base_type)
     if (method_name == 'insert' && method_base_type == 'string[]' && lookup_call_meta_index(method_name) < 0):
         if (op.args.length() != 4):
             throw 'unsupported llvm string[] insert arity'
