@@ -364,6 +364,19 @@ Node[] program_visible_function_nodes(Node[] declarations, string module_id):
             visible.push(child)
     return visible
 
+# Only synchronous integer map/filter callbacks use ordinary local snapshots.
+private bool int_transform_context(bool callback_context, string name):
+    return callback_context && (name == 'map' || name == 'filter')
+
+private bool int_transform_managed_type(string t, Node[] declarations):
+    if (t == 'string' || int_array_callback_managed_snapshot_type(t) || t == 'set<string>' || t == 'set<int[]>' || t.starts_with('map<')):
+        return true
+    if (t.starts_with('set<')):
+        return const_record_name_exists(declarations, set_item_type(t))
+    if (t.ends_with('[]')):
+        return const_record_name_exists(declarations, record_array_leaf(t))
+    return const_record_name_exists(declarations, t)
+
 private string submit_lambda_expression_type_context(Node node, SubmitLambdaScope scope, Node[] functions, bool array_callback_context, string callback_name):
     if (callback_name == 'map' && node.value == 'to_int' && (node.kind == 'MethodCall' || node.kind == 'Call') && node.children.length() == 1 && submit_lambda_helper(functions, node.value).kind == ''):
         if (submit_lambda_expression_type_context(node.children[0], scope, functions, array_callback_context, callback_name) == 'string'):
@@ -402,11 +415,22 @@ private string submit_lambda_expression_type_context(Node node, SubmitLambdaScop
         if (local_index >= 0):
             return scope.types[local_index]
         return ''
+    if (node.kind == 'Field' && int_transform_context(array_callback_context, callback_name)):
+        string base = submit_lambda_expression_type_context(node.children[0], scope, functions, true, callback_name)
+        Node access = Node('Field', node.value, [Node('Identifier', 'receiver', [])])
+        return normalize_llvm_type_name(const_type_of_expression(access, [BindingIR(base, 'receiver')], functions))
     if (node.kind == 'Index'):
         if (node.children.length() != 2):
             return ''
         string base_type = submit_lambda_expression_type_context(node.children[0], scope, functions, array_callback_context, callback_name)
         string index_type = submit_lambda_expression_type_context(node.children[1], scope, functions, array_callback_context, callback_name)
+        if (int_transform_context(array_callback_context, callback_name)):
+            if (base_type.starts_with('map<')):
+                if (index_type != map_key_type(base_type)):
+                    throw 'int[] ' + callback_name + ' callback map index requires ' + map_key_type(base_type) + '; got ' + index_type
+                return map_value_type(base_type)
+            if (index_type == 'int' && is_native_record_array_query_type(base_type)):
+                return array_item_type(base_type)
         if (index_type != 'int'):
             throw 'thread_pool.submit lambda array index must have type int'
         if (base_type == 'int[]'):
@@ -429,6 +453,22 @@ private string submit_lambda_expression_type_context(Node node, SubmitLambdaScop
             return ''
         if (node.value == 'contains' && node.children.length() == 2):
             string set_receiver_type = submit_lambda_expression_type_context(node.children[0], scope, functions, array_callback_context, callback_name)
+            if (int_transform_context(array_callback_context, callback_name)):
+                string expected = ''
+                if (set_receiver_type == 'string'):
+                    expected = 'string'
+                else if (set_receiver_type.starts_with('map<')):
+                    expected = map_key_type(set_receiver_type)
+                else if (set_receiver_type.starts_with('set<')):
+                    expected = set_item_type(set_receiver_type)
+                else if (set_receiver_type.ends_with('[]')):
+                    expected = array_item_type(set_receiver_type)
+                if (expected == ''):
+                    return ''
+                string actual = submit_lambda_expression_type_context(node.children[1], scope, functions, true, callback_name)
+                if (actual != expected):
+                    throw 'int[] ' + callback_name + ' callback contains requires ' + expected + '; got ' + actual
+                return 'bool'
             if (set_receiver_type == 'set<string>'):
                 string set_item_type = submit_lambda_expression_type_context(node.children[1], scope, functions, array_callback_context, callback_name)
                 if (set_item_type != 'string'):
@@ -456,6 +496,8 @@ private string submit_lambda_expression_type_context(Node node, SubmitLambdaScop
         if (node.children.length() != 1):
             throw 'thread_pool.submit lambda ' + node.value + ' query takes no arguments'
         string receiver_type = submit_lambda_expression_type_context(node.children[0], scope, functions, array_callback_context, callback_name)
+        if (int_transform_context(array_callback_context, callback_name) && (receiver_type.starts_with('map<') || receiver_type.starts_with('set<') || is_native_record_array_query_type(receiver_type))):
+            return node.value == 'length' ? 'int' : 'bool'
         if (!(receiver_type == 'string' || receiver_type == 'int[]' || receiver_type == 'bool[]' || receiver_type == 'int[][]' || receiver_type == 'bool[][]' || receiver_type == 'string[]' || receiver_type == 'string[][]')):
             throw 'thread_pool.submit lambda ' + node.value + ' query requires string, int[], bool[], int[][], bool[][], string[], or string[][]'
         if (node.value == 'length'):
@@ -532,6 +574,8 @@ private string submit_lambda_expression_type_context(Node node, SubmitLambdaScop
 private string submit_lambda_call_type(Node node, SubmitLambdaScope scope, Node[] functions, bool array_callback_context, string callback_name, bool standalone):
     Node function_node = submit_lambda_helper(functions, node.value)
     if (function_node.kind == ''):
+        if (int_transform_context(array_callback_context, callback_name) && const_record_name_exists(functions, node.value)):
+            return node.value
         return ''
     BindingIR signature = ir_parse_binding_decl(function_node.value)
     if (standalone):
@@ -550,7 +594,8 @@ private string submit_lambda_call_type(Node node, SubmitLambdaScope scope, Node[
         if (helper_decl_type.starts_with('const ')):
             helper_decl_type = helper_decl_type.substring(6)
         if (array_callback_context):
-            if (!int_array_callback_helper_parameter(parameter)):
+            bool snapshot_param = int_transform_context(array_callback_context, callback_name) && parameter.type_name.starts_with('const ') && int_transform_managed_type(helper_decl_type, functions)
+            if (!snapshot_param && !int_array_callback_helper_parameter(parameter)):
                 invalid_callback_parameter = true
         else if (!(helper_decl_type == 'int' || helper_decl_type == 'bool' || helper_decl_type == 'num' || helper_decl_type == 'bool[]' || helper_decl_type == 'string[]' || helper_decl_type == 'string[][]' || submit_lambda_managed_type(helper_decl_type))):
             return ''
@@ -562,7 +607,7 @@ private string submit_lambda_call_type(Node node, SubmitLambdaScope scope, Node[
         throw 'thread_pool.submit lambda helper ' + node.value + ' expects ' + parameter_count.to_string() + ' arguments but received ' + node.children.length().to_string()
     if (array_callback_context):
         bool supported_return = signature.type_name == 'int' || signature.type_name == 'bool'
-        if (callback_name == 'map' && signature.type_name == 'string'):
+        if (int_transform_context(array_callback_context, callback_name) && int_transform_managed_type(signature.type_name, functions)):
             supported_return = true
         if (callback_name == 'flat_map' && signature.type_name == 'int[]'):
             supported_return = true
@@ -571,6 +616,8 @@ private string submit_lambda_call_type(Node node, SubmitLambdaScope scope, Node[
                 throw 'int[] flat_map callback helper ' + node.value + ' must return int[]; got ' + signature.type_name
             throw 'int[] ' + callback_name + ' callback helper ' + node.value + ' must return int or bool; got ' + signature.type_name
         if (invalid_callback_parameter):
+            if (int_transform_context(array_callback_context, callback_name)):
+                throw 'int[] ' + callback_name + ' callback helper ' + node.value + ' parameters must be int, bool, string, or a const array, grid, set, map or record'
             throw 'int[] ' + callback_name + ' callback helper ' + node.value + ' parameters must use int, bool, string, or const int[], const bool[], const string[], const int[][], const bool[][], or const string[][]'
     index = 0
     while (index < parameter_count):
@@ -993,12 +1040,19 @@ private SubmitLambdaScope validate_submit_lambda_local_declaration(Node statemen
     # Match managed worker locals to existing task/capture value types.
     bool is_managed_worker_local = allow_managed_worker_local && !callback_context && submit_lambda_managed_task_parameter_type(local_type)
     bool is_set_local = allow_managed_worker_local && !callback_context && callback_name == '' && (local_type == 'set<int>' || local_type == 'set<string>')
-    if (!is_scalar_local && !is_managed_worker_local && !is_set_local):
+    bool managed_callback_local = allow_managed_worker_local && int_transform_context(callback_context, callback_name) && int_transform_managed_type(local_type, functions)
+    if (!is_scalar_local && !is_managed_worker_local && !is_set_local && !managed_callback_local):
+        if (int_transform_context(callback_context, callback_name)):
+            throw 'unsupported int[] ' + callback_name + ' callback local type: ' + local_type
         throw 'thread_pool.submit lambda locals must have type int or bool'
     if (contains_name(scope.declared_names, binding.name)):
         throw 'thread_pool.submit lambda local names must be unique, including the parameter'
     string initializer_type = ''
-    if (is_set_local):
+    if (managed_callback_local && (statement.children[0].kind == 'Array' || statement.children[0].kind == 'Set')):
+        initializer_type = submit_worker_iterable_type(statement.children[0], scope, functions)
+        if (statement.children[0].children.is_empty() && local_type.ends_with('[]') && statement.children[0].kind == 'Array'):
+            initializer_type = local_type
+    else if (is_set_local):
         initializer_type = submit_worker_iterable_type(statement.children[0], scope, functions)
     else:
         initializer_type = array_callback_block_expression_type(statement.children[0], scope, functions, callback_context, callback_name)
@@ -1132,12 +1186,14 @@ bool int_array_scalar_expression(Node node, string[] allowed_names, Node[] funct
         return true
     if (node.kind == 'Identifier'):
         return contains_name(allowed_names, node.value)
+    if (node.kind == 'Field' && node.children.length() == 1):
+        return int_array_scalar_expression(node.children[0], allowed_names, functions)
     if (node.kind == 'Index'):
         if (node.children.length() != 2):
             return false
         return int_array_scalar_expression(node.children[0], allowed_names, functions) && int_array_scalar_expression(node.children[1], allowed_names, functions)
     if (node.kind == 'Call'):
-        if (submit_lambda_helper(functions, node.value).kind == ''):
+        if (submit_lambda_helper(functions, node.value).kind == '' && !const_record_name_exists(functions, node.value)):
             return false
         for (Node argument : node.children):
             if (!int_array_scalar_expression(argument, allowed_names, functions)):
@@ -1892,6 +1948,9 @@ private bool int_array_callback_managed_snapshot_type(string type_name):
     return int_array_callback_array_snapshot_type(type_name) || type_name == 'set<int>'
 
 private ArrayScalarCaptureResult int_array_scalar_captures(Node lambda_node, BindingIR[] bindings):
+    return collect_int_callback_captures(lambda_node, bindings, [], false)
+
+private ArrayScalarCaptureResult collect_int_callback_captures(Node lambda_node, BindingIR[] bindings, Node[] declarations, bool transform):
     if (lambda_node.kind != 'Lambda' || lambda_node.children.length() != 1):
         return ArrayScalarCaptureResult([], false)
     string[] locals = submit_lambda_local_names(lambda_node.children[0], [])
@@ -1906,7 +1965,7 @@ private ArrayScalarCaptureResult int_array_scalar_captures(Node lambda_node, Bin
         string capture_type = binding.type_name
         if (capture_type.starts_with('const ')):
             capture_type = capture_type.substring(6)
-        if (!(capture_type == 'int' || capture_type == 'bool' || capture_type == 'string' || int_array_callback_managed_snapshot_type(capture_type))):
+        if (!(capture_type == 'int' || capture_type == 'bool' || capture_type == 'string' || int_array_callback_managed_snapshot_type(capture_type) || (transform && int_transform_managed_type(capture_type, declarations)))):
             return ArrayScalarCaptureResult([], false)
         captured.push(binding)
     return ArrayScalarCaptureResult(captured, true)
@@ -1969,7 +2028,7 @@ ArrayScalarCallbackRewrite int_array_scalar_callback_rewrite(Node node, BindingI
     bool legacy_map_form = node.value == 'map' && legacy_int_map_lambda(lambda_node)
     if (legacy_map_form && (is_parse_binding_call_lambda(lambda_node) || is_string_length_map_lambda(lambda_node) || is_edge_distance_map_lambda(lambda_node))):
         return ArrayScalarCallbackRewrite([], '', false)
-    ArrayScalarCaptureResult capture_result = int_array_scalar_captures(lambda_node, bindings)
+    ArrayScalarCaptureResult capture_result = collect_int_callback_captures(lambda_node, bindings, functions, true)
     bool block_callback = lambda_node.children[0].kind == 'Block'
     if (!capture_result.complete):
         return ArrayScalarCallbackRewrite([], '', false)
@@ -3179,14 +3238,14 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
             if (capture_type.starts_with('const ')):
                 capture_type = capture_type.substring(6)
             string capture_parameter_name = binding.name
-            if (int_array_callback_managed_snapshot_type(capture_type)):
+            if (capture_type != 'string' && int_transform_managed_type(capture_type, functions)):
                 has_managed_snapshot_capture = true
                 capture_parameter_name = submit_capture_name(current_names, '__tb_array_callback_capture_', current_index)
                 current_names = add_unique_name(current_names, capture_parameter_name)
                 current_index += 1
                 Node capture_value = Node('Identifier', capture_parameter_name, [])
-                if (capture_type == 'bool[][]'):
-                    capture_value = Node('BoolGridSnapshotCopy', '', [capture_value])
+                if (capture_type == 'bool[][]' || is_native_record_array_query_type(capture_type) || (capture_type.starts_with('set<') && const_record_name_exists(functions, set_item_type(capture_type)))):
+                    capture_value = Node('CallbackSnapshotCopy', '', [capture_value])
                 capture_snapshot_nodes.push(Node('VarDecl', capture_type + ' ' + binding.name, [capture_value]))
             helper_children.push(Node('Param', 'const ' + capture_type + ' ' + capture_parameter_name, []))
             call_arguments.push(Node('Identifier', binding.name, []))
@@ -4067,12 +4126,12 @@ TempIRResult lower_linear_value_ir(Node node, int next_temp):
     if (node.kind == 'Identifier'):
         string name = temp_name(next_temp)
         return TempIRResult(name, [LinearInstruction('value', name, 'unknown', 'borrowed', 'identifier', with_diagnostic_location([node.value], node_diagnostic_location(node)))], next_temp + 1)
-    if (node.kind == 'BoolGridSnapshotCopy'):
+    if (node.kind == 'CallbackSnapshotCopy'):
         if (node.children.length() != 1):
-            throw 'bool[][] callback snapshot copy expects one value'
+            throw 'callback snapshot copy expects one value'
         TempIRResult source = lower_linear_value_ir(node.children[0], next_temp)
         string name = temp_name(source.next_temp)
-        LinearInstruction[] instructions = append_instructions(source.instructions, [LinearInstruction('value', name, 'unknown', 'unknown', 'bool-grid-snapshot-copy', [source.name])])
+        LinearInstruction[] instructions = append_instructions(source.instructions, [LinearInstruction('value', name, 'unknown', 'unknown', 'callback-snapshot-copy', [source.name])])
         return TempIRResult(name, instructions, source.next_temp + 1)
     if (node.kind == 'IndexedRowSnapshotCopy'):
         if (node.children.length() != 1):

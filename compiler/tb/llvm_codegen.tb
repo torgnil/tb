@@ -2202,6 +2202,8 @@ bool temp_needs_backend_free(ParsedFunction function_ir, string temp_name):
         result_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, temp_name))
     if (!ownership_is_owned_mode(op.ownership_mode)):
         return false
+    if (op.detail == 'callback-snapshot-copy'):
+        return true
     if (temp_is_owned_managed_method_result(function_ir, op, result_type)):
         return true
     if (result_type == 'string'):
@@ -9340,10 +9342,17 @@ string emit_slice_value_instruction(ParsedFunction function_ir, LinearInstructio
 
 string emit_value_instruction(ProgramIR program, ParsedFunction function_ir, LinearInstruction op, string[] guarded):
     string lhs = temp_ref(op.lhs)
-    if (op.detail == 'bool-grid-snapshot-copy'):
-        if (op.args.length() != 1 || normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.args[0])) != 'bool[][]'):
-            throw 'invalid internal bool[][] callback snapshot copy'
-        return emit_tracked_builtin_call_line('  ' + lhs + ' = call ptr @tb_bootstrap_bool_array_array_clone(ptr ' + temp_ref(op.args[0]) + ')')
+    if (op.detail == 'callback-snapshot-copy'):
+        string snapshot = normalize_llvm_type_name(op.result_type)
+        string source = temp_ref(op.args[0])
+        if (snapshot == 'bool[][]'):
+            return emit_tracked_builtin_call_line('  ' + lhs + ' = call ptr @tb_bootstrap_bool_array_array_clone(ptr ' + source + ')')
+        # Record sets use the same slots. Extend clones even borrowed elements.
+        string suffix = record_array_suffix(snapshot)
+        if (snapshot.starts_with('set<')):
+            suffix = set_item_type(snapshot)
+        string line = '  ' + lhs + ' = call ptr @tb_bootstrap_record_array_new_' + suffix + '(i32 0)'
+        return line + '\n  call void @tb_bootstrap_record_array_extend_' + suffix + '(ptr ' + lhs + ', ptr ' + source + ')'
     if (op.detail == 'indexed-row-snapshot-copy'):
         if (op.args.length() != 1):
             throw 'indexed row snapshot copy expects one value'
@@ -9847,7 +9856,7 @@ private bool bool_grid_binding_transfers(ParsedFunction function_ir, string sour
         return true
     LinearInstruction source = lookup_temp_instruction(function_ir, source_temp)
     if (ownership_is_owned_mode(source.ownership_mode) && source.kind == 'value'):
-        return source.detail == 'array' || source.detail == 'call' || source.detail == 'bool-grid-snapshot-copy'
+        return source.detail == 'array' || source.detail == 'call' || source.detail == 'callback-snapshot-copy'
     return false
 
 private string[] emit_bool_grid_local_binding(ParsedFunction function_ir, BindingIR binding, string source_temp, string temp_suffix):
