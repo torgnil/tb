@@ -234,30 +234,45 @@ string map_value_type(string type_name):
 string fifo_item_type(string type_name):
     return type_name.substring(6, type_name.length() - 1)
 
-private void validate_fifo_type(string type_name, string[] record_names, bool standalone):
-    string normalized = normalize_llvm_type_name(type_name)
-    if (!normalized.contains('queue<')):
-        return
-    if (!standalone || !normalized.starts_with('queue<') || !normalized.ends_with('>')):
-        throw 'queue types are supported for locals, parameters, and function results'
-    string item_type = fifo_item_type(normalized)
+private void validate_queue_item(string kind, string item_type, string[] record_names, string location):
     if (item_type != 'int' && !record_type_exists(record_names, item_type)):
-        throw 'queue requires int or a declared record element type; got ' + item_type
+        throw diagnostic_at(location, kind + ' requires int or a declared record element type; got ' + item_type)
 
-private void validate_fifo_types(ProgramIR program, string[] record_names):
+private void validate_queue_type(string type_name, string[] record_names, bool standalone, string location):
+    string normalized = normalize_llvm_type_name(type_name)
+    if (normalized.contains('queue<')):
+        if (!standalone || !normalized.starts_with('queue<') || !normalized.ends_with('>')):
+            throw diagnostic_at(location, 'queue types are supported for locals, parameters, and function results')
+        validate_queue_item('queue', fifo_item_type(normalized), record_names, location)
+    if (normalized.starts_with('prio_q<')):
+        validate_queue_item('prio_q', prio_q_item_type(normalized), record_names, location)
+
+private void validate_queue_types(ProgramIR program, string[] record_names):
     for (GlobalDeclIR global_decl in program.globals):
         BindingIR binding = ir_parse_binding_decl(strip_prefix(global_decl.header, 'global '))
-        validate_fifo_type(binding.type_name, record_names, false)
+        validate_queue_type(binding.type_name, record_names, false, global_decl.diagnostic_location)
     for (RecordDeclIR record_decl in program.records):
         for (string field in record_decl.fields):
             BindingIR binding = ir_parse_binding_decl(strip_prefix(field, 'field '))
-            validate_fifo_type(binding.type_name, record_names, false)
+            validate_queue_type(binding.type_name, record_names, false, '')
     for (ParsedFunction fn in program.functions):
-        validate_fifo_type(fn.return_type, record_names, true)
+        validate_queue_type(fn.return_type, record_names, true, '')
         for (BindingIR param in fn.params):
-            validate_fifo_type(param.type_name, record_names, true)
+            validate_queue_type(param.type_name, record_names, true, '')
         for (BindingIR local in fn.locals):
-            validate_fifo_type(local.type_name, record_names, true)
+            if (local.type_name.contains('queue<') || local.type_name.contains('prio_q<')):
+                try:
+                    validate_queue_type(local.type_name, record_names, true, '')
+                catch (string error):
+                    for (BlockIR block in fn.blocks):
+                        for (LinearInstruction op in block.instructions):
+                            if (op.kind == 'set' && op.args.length() > 1 && ir_parse_binding_decl(op.detail).name == local.name):
+                                throw diagnostic_at(op.args[1], error)
+                    throw error
+
+private void validate_priority_binding(string expected, string actual, string location):
+    if (expected.starts_with('prio_q<') && actual != 'unknown' && normalize_llvm_type_name(actual) != expected):
+        throw diagnostic_at(location, 'priority queue binding requires ' + expected + '; got ' + actual)
 
 private RefineInstructionsResult contextualize_fifo_literal(LinearInstruction[] instructions, string[] temp_types, string value_name, string expected, string location):
     string item_type = fifo_item_type(expected)
@@ -2170,6 +2185,16 @@ private void validate_record_comparator_parameters(LinearInstruction op, string 
 private LinearInstruction refine_value_instruction(LinearInstruction op, BindingIR[] bindings, FunctionSigIR[] functions, RecordFieldIR[] record_fields, map<string, string> field_types, string[] record_names, EnumTypeIR[] enum_types, string[] temp_types, LinearInstruction[] current, LinearInstruction[] prior):
     if (op.kind != 'value'):
         return op
+    if (op.args.length() >= 2 && (op.detail == 'call' || op.detail == 'method-call' || op.detail == 'method-call-lambda')):
+        bool named_queue = op.args[0] == 'create_prio_q'
+        bool inline_queue = op.detail == 'method-call-lambda' && op.args[0].starts_with('create_prio_q_')
+        if (inline_queue || (named_queue && !has_matching_ufcs_signature(op, 'create_prio_q', functions, enum_types, temp_types))):
+            string source = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
+            if (source.ends_with('[]') && source != '[]'):
+                string item = array_item_type(source)
+                validate_queue_item('prio_q', item, record_names, value_diagnostic_location(current, prior, op.args[1]))
+                if (named_queue):
+                    return LinearInstruction('value', op.lhs, 'prio_q<' + item + '>', 'owned', 'method-call', clone_instruction_args(op.args))
     if ((op.detail == 'call' || op.detail == 'method-call') && op.args.length() >= 2 && op.args[0] == 'to_array'):
         string receiver_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
         if ((receiver_type == 'set<int>' || receiver_type == 'set<int[]>') && !has_matching_ufcs_signature(op, 'to_array', functions, enum_types, temp_types) && !has_matching_record_constructor_signature(op, 'to_array', record_fields, enum_types, temp_types)):
@@ -2910,16 +2935,21 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                 throw 'bool[] clear requires no arguments'
             return refined_value_op(op, 'void', 'plain')
         string normalized_base_type = normalize_llvm_type_name(base_type)
-        if (normalized_base_type.starts_with('queue<') && !has_matching_ufcs_signature(op, method_name, functions, enum_types, temp_types)):
-            string item_type = fifo_item_type(normalized_base_type)
+        if ((normalized_base_type.starts_with('queue<') || normalized_base_type.starts_with('prio_q<')) && !has_matching_ufcs_signature(op, method_name, functions, enum_types, temp_types)):
+            bool fifo = normalized_base_type.starts_with('queue<')
+            string item_type = fifo ? fifo_item_type(normalized_base_type) : prio_q_item_type(normalized_base_type)
+            string kind = fifo ? 'queue' : 'prio_q'
             if (method_name == 'push'):
                 if (op.args.length() != 3):
-                    throw 'queue push requires exactly one item'
+                    throw diagnostic_at(value_diagnostic_location(current, prior, op.args[1]), kind + ' push requires exactly one item')
                 string actual = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
                 if (actual != item_type):
-                    throw diagnostic_at(value_diagnostic_location(current, prior, op.args[2]), 'queue push requires ' + item_type + '; got ' + actual)
+                    string location = value_diagnostic_location(current, prior, op.args[2])
+                    if (location == ''):
+                        location = value_diagnostic_location(current, prior, op.args[1])
+                    throw diagnostic_at(location, kind + ' push requires ' + item_type + '; got ' + actual)
                 return refined_value_op(op, 'int', 'plain')
-            if (method_name == 'pop_left'):
+            if (fifo && method_name == 'pop_left'):
                 if (op.args.length() != 2):
                     throw 'queue pop_left takes no arguments'
                 return refined_value_op(op, item_type, item_type == 'int' ? 'plain' : 'owned')
@@ -3935,6 +3965,7 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                     block_refined = set_temp_type(block_refined, current.args[0], binding.type_name)
                     temp_types = set_temp_type_slot(temp_types, current.args[0], binding.type_name)
                 string declared_map_type = normalize_llvm_type_name(binding.type_name)
+                validate_priority_binding(declared_map_type, value_type, binding_location)
                 if (declared_map_type.starts_with('queue<')):
                     RefineInstructionsResult queue_literal = contextualize_fifo_literal(block_refined, temp_types, current.args[0], declared_map_type, binding_location)
                     block_refined = queue_literal.instructions
@@ -4075,6 +4106,7 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                                 block_refined = set_temp_type(block_refined, current.args[0], binding_type)
                                 temp_types = set_temp_type_slot(temp_types, current.args[0], binding_type)
                 string normalized_binding_type = normalize_llvm_type_name(binding_type)
+                validate_priority_binding(normalized_binding_type, value_type, binding_location)
                 if (normalized_binding_type.starts_with('queue<')):
                     RefineInstructionsResult queue_literal = contextualize_fifo_literal(block_refined, temp_types, current.args[0], normalized_binding_type, binding_location)
                     block_refined = queue_literal.instructions
@@ -4501,9 +4533,9 @@ LinearInstruction[] bind_module_function_references(LinearInstruction[] instruct
         if (op.kind == 'value' && op.detail == 'field'):
             if (op.args.length() >= 2):
                 member_base_temps = append_unique_reference_temp(member_base_temps, op.args[1])
-        if (op.kind != 'value' || op.detail != 'method-call'):
+        if (op.kind != 'value' || op.args.length() < 3):
             continue
-        if (op.args.length() >= 3):
+        if (op.detail == 'method-call' || (op.detail == 'call' && op.args[0] == 'create_prio_q')):
             if (op.args[0] == 'sort' || op.args[0] == 'create_prio_q'):
                 comparator_temps = append_unique_reference_temp(comparator_temps, op.args[2])
     LinearInstruction[] bound = []
@@ -4602,7 +4634,7 @@ GlobalDeclIR[] bind_global_private_functions(GlobalDeclIR[] globals, ParsedFunct
 ProgramIR refine_program_ir_with_regex(ProgramIR program, bool regex_imported):
     BindingIR[] unnormalized_globals = collect_global_bindings(program.globals)
     string[] record_names = collect_declared_record_names(program.records)
-    validate_fifo_types(program, record_names)
+    validate_queue_types(program, record_names)
     ParsedFunction[] bound_functions = bind_program_private_functions(program.functions, unnormalized_globals, record_names)
     GlobalDeclIR[] bound_globals = bind_global_private_functions(program.globals, bound_functions, record_names)
     program = ProgramIR(program.imports, bound_globals, program.records, program.enums, bound_functions)
