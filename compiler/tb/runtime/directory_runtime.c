@@ -1,3 +1,10 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/syscall.h>
+#endif
 #include <errno.h>
 #include <dirent.h>
 #include <stdint.h>
@@ -261,6 +268,95 @@ failure:
     free(pending_directories);
     errno = failure_errno;
     return -1;
+}
+
+#ifdef _WIN32
+/* FILETIME counts 100 ns ticks since 1601. Divide before subtracting the
+   epoch offset to keep the fractional part positive for pre-1970 times. */
+static void tb_split_file_time(FILETIME time, int64_t *out) {
+    ULARGE_INTEGER ticks;
+    ticks.LowPart = time.dwLowDateTime;
+    ticks.HighPart = time.dwHighDateTime;
+    out[0] = (int64_t)(ticks.QuadPart / 10000000) - INT64_C(11644473600);
+    out[1] = (int64_t)(ticks.QuadPart % 10000000) * 100;
+}
+#endif
+
+/* Modified seconds/nanos, birth status (-1 on error), birth seconds/nanos.
+   Follow links and never substitute inode change time for creation time. */
+void tb_file_times(const char *path, int64_t *out) {
+    out[2] = -1;
+    out[3] = 0;
+    out[4] = 0;
+    if (path == NULL || *path == '\0') {
+        return;
+    }
+#ifdef _WIN32
+    int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
+    if (size == 0) {
+        return;
+    }
+    wchar_t *wide = malloc((size_t)size * sizeof(*wide));
+    if (!wide || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, size)) {
+        free(wide);
+        return;
+    }
+    HANDLE file = CreateFileW(wide, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    free(wide);
+    if (file == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    FILETIME created = {0}, modified = {0};
+    BOOL ok = GetFileTime(file, &created, NULL, &modified);
+    CloseHandle(file);
+    if (!ok) {
+        return;
+    }
+    tb_split_file_time(modified, out);
+    out[2] = created.dwLowDateTime != 0 || created.dwHighDateTime != 0;
+    if (out[2]) {
+        tb_split_file_time(created, out + 3);
+    }
+#else
+#if defined(__linux__) && defined(STATX_BTIME) && defined(SYS_statx)
+    struct statx info = {0};
+    if (syscall(SYS_statx, AT_FDCWD, path, 0, STATX_MTIME | STATX_BTIME, &info) == 0) {
+        if (!(info.stx_mask & STATX_MTIME)) {
+            return;
+        }
+        out[0] = info.stx_mtime.tv_sec;
+        out[1] = info.stx_mtime.tv_nsec;
+        out[2] = (info.stx_mask & STATX_BTIME) != 0;
+        if (out[2]) {
+            out[3] = info.stx_btime.tv_sec;
+            out[4] = info.stx_btime.tv_nsec;
+        }
+        return;
+    }
+    if (errno != ENOSYS) {
+        return;
+    }
+#endif
+    struct stat metadata;
+    if (stat(path, &metadata) != 0) {
+        return;
+    }
+#ifdef __APPLE__
+    out[0] = metadata.st_mtimespec.tv_sec;
+    out[1] = metadata.st_mtimespec.tv_nsec;
+    out[2] = metadata.st_birthtimespec.tv_sec != 0 || metadata.st_birthtimespec.tv_nsec != 0;
+    if (out[2]) {
+        out[3] = metadata.st_birthtimespec.tv_sec;
+        out[4] = metadata.st_birthtimespec.tv_nsec;
+    }
+#else
+    out[0] = metadata.st_mtim.tv_sec;
+    out[1] = metadata.st_mtim.tv_nsec;
+    out[2] = 0;
+#endif
+#endif
 }
 
 /* kind: 0 = any existing target, 1 = regular file, 2 = directory. */

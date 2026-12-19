@@ -121,6 +121,8 @@ lines.append("    if (name == 'union_find'):")
 lines.append(f"        return {tb_string(source_text(repo_root / 'lib/union_find.tb'))}")
 lines.append("    if (name == 'process'):")
 lines.append(f"        return {tb_string(source_text(repo_root / 'lib/process.tb'))}")
+lines.append("    if (name == 'filesystem'):")
+lines.append(f"        return {tb_string(source_text(repo_root / 'lib/filesystem.tb'))}")
 lines.append("    throw 'unknown built-in module: ' + name")
 
 runtime = repo_root / 'compiler/tb/runtime'

@@ -1147,6 +1147,29 @@ Core IO and string helpers
     caught with `try` / `catch`. This builtin takes precedence over a same-named
     user function.
 
+- With `import filesystem;`, `file_times(path)` and `path.file_times()` return
+  a `FileTimes` record. One metadata query reads both timestamps for a file
+  or directory, following symbolic links.
+  - `modified_seconds` and `created_seconds` are integer seconds since the Unix
+    epoch (UTC). Add the corresponding `modified_nanoseconds` or
+    `created_nanoseconds` field (0 through 999,999,999) as a fractional second.
+    Actual precision depends on the filesystem. Windows reports 100 ns units.
+  - `has_creation_time` indicates whether a creation timestamp is available.
+    If unavailable, both creation fields are zero. Linux uses `statx` birth
+    time where available and falls back to modification time only on systems
+    without `statx`. Inode change time is never used as creation time.
+  - Missing paths, dangling links and other lookup failures raise the catchable
+    error `file_times: unable to inspect <path>`.
+
+  ```tb
+  import filesystem;
+
+  int main(string[] args):
+      FileTimes times = args[1].file_times()
+      print(times.has_creation_time ? times.created_seconds : times.modified_seconds)
+      return 0
+  ```
+
 - path_exists(path: string) -> bool, is_file(path: string) -> bool, and
   is_dir(path: string) -> bool
   - Inspect the path at runtime using POSIX `stat`, following symbolic links.
@@ -1818,7 +1841,8 @@ memory. General NFA work is O(n * m), where n is the input byte length and m is
 the number of compiled states, plus scans of bracket-class members for matching
 active states.
 The compiler embeds the module, so it does not need a separate file at runtime.
-The names `regex`, `random`, and `uuid` are reserved for these built-in modules;
+The names `regex`, `random`, `uuid`, `strings`, `union_find`, `process` and
+`filesystem` are reserved for built-in modules;
 other module imports continue to resolve relative to the importing source file.
 
 14. Examples
