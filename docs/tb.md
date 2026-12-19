@@ -505,6 +505,16 @@ relative to that directory.
   by contents and order. The set copies arrays on insertion, so changing the
   original array leaves the stored key intact. `add` returns the number of
   distinct arrays in the set.
+  - `rows.remove(item)` returns `true` if it removed an equal row. Remaining
+    rows keep their order. Adding the removed row again places it last.
+    Successful removal rebuilds the table and copies the remaining rows.
+  - `rows.to_array()` and `to_array(rows)` return an independent `int[][]`
+    snapshot in insertion order. Editing a snapshot row leaves the set unchanged.
+  - `union`, `intersection` and `difference` take another `set<int[]>` and
+    return an independent set. Union appends previously unseen rows from the
+    second set. Intersection and difference keep matching and nonmatching
+    rows respectively, in receiver order. For example, `[1, 2]` and `[2, 1]`
+    are distinct rows in all three operations.
 - `values.to_array()` and `to_array(values)` copy a `set<int>` to an independent mutable `int[]` in insertion order. For example, `values.to_array().sum()` sums the unique elements.
 - `print(values)` displays integer, string, and record sets in insertion order, enclosed in braces. Record elements print their field names and values.
 - `set<Record>.union(other)` returns a new set containing the receiver's values followed by values from `other` that are not structurally equal to an earlier value. Both operands must have the same declared record type; record fields supported by set equality are `int`, `bool`, and `string`. The result owns cloned records, so adding or removing result values does not change either input. A const receiver is allowed, and a matching user-defined `union` method takes precedence.

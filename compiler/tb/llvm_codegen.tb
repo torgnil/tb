@@ -2372,7 +2372,7 @@ string emit_checked_to_int_call(ParsedFunction function_ir, string receiver_name
 string emit_owned_container_query_release(ParsedFunction function_ir, string value_name, string consumer_temp_name, string consumer_line):
     string value_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, value_name))
     bool record_set = value_type.starts_with('set<') && record_name_from_type(set_item_type(value_type)) != ''
-    if (value_type != 'int[]' && value_type != 'string[]' && value_type != 'set<int>' && value_type != 'set<string>' && value_type != 'map<int, int[]>' && value_type != 'map<int, set<int>>' && !record_set && !(value_type.ends_with('[]') && record_name_from_type(array_item_type(value_type)) != '')):
+    if (value_type != 'int[]' && value_type != 'string[]' && value_type != 'set<int>' && value_type != 'set<int[]>' && value_type != 'set<string>' && value_type != 'map<int, int[]>' && value_type != 'map<int, set<int>>' && !record_set && !(value_type.ends_with('[]') && record_name_from_type(array_item_type(value_type)) != '')):
         return consumer_line
     if (!temp_needs_backend_free(function_ir, value_name) || temp_is_moved(function_ir, value_name)):
         return consumer_line
@@ -7630,6 +7630,9 @@ string emit_call_value_instruction_core(ProgramIR program, ParsedFunction functi
             throw 'unsupported llvm to_int arity'
         string to_int_line = emit_checked_to_int_call(function_ir, op.args[1], op.lhs)
         return emit_tracked_builtin_call_line(to_int_line)
+    if (call_name == 'int_array_set.to_array'):
+        string line = '  ' + lhs + ' = call ptr ' + llvm_map_keys_name('map<int[], bool>') + '(ptr ' + temp_ref(op.args[1]) + ')'
+        return emit_owned_container_query_release(function_ir, op.args[1], op.lhs, line)
     if (call_name == 'int_set.to_array'):
         string line = '  ' + lhs + ' = call ptr @tb_bootstrap_int_set_to_array(ptr ' + temp_ref(op.args[1]) + ')'
         return emit_owned_container_query_release(function_ir, op.args[1], op.lhs, line)
@@ -8504,6 +8507,10 @@ string emit_set_method_call_value_instruction(ProgramIR program, ParsedFunction 
     if (method_base_type == 'set<int[]>'):
         if (set_method_has_matching_user_call(program, function_ir, op, method_name)):
             return ''
+        if (method_name == 'remove' || method_name == 'union' || method_name == 'intersection' || method_name == 'difference'):
+            string line = '  ' + lhs + ' = call ' + llvm_type(op.result_type) + ' @tb_row_set_' + method_name + '(ptr ' + temp_ref(op.args[1]) + ', ptr ' + temp_ref(op.args[2]) + ')'
+            line = emit_owned_container_query_release(function_ir, op.args[2], op.lhs, line)
+            return emit_owned_container_query_release(function_ir, op.args[1], op.lhs, line)
         if (method_name == 'add'):
             string insert_line = emit_int_array_set_insert(function_ir, op.args[1], op.args[2], op.lhs)
             return insert_line + '\n' + emit_map_method_call_value_instruction(function_ir, op, 'length', 'map<int[], bool>')
@@ -13723,6 +13730,8 @@ private string[] emit_map_helpers(ProgramIR program, string type_name):
     if (key_type == 'string' || key_type == 'int[]' || key_type == 'int[][]' || is_record_key_map_type(type_name)):
         if (key_type == 'int[]' || key_type == 'int[][]' || is_record_key_map_type(type_name)):
             lines = llvm_embedded_helper_text('map_int_array_key.ll').split_lines()
+            if (type_name == 'map<int[], bool>'):
+                lines = append_lines(lines, llvm_embedded_helper_text('int_array_set.ll').split_lines())
             if (is_record_key_map_type(type_name)):
                 key_hash_name = record_map_key_helper(type_name, 'hash', key_type)
                 key_equals_name = record_map_key_helper(type_name, 'equal', key_type)
