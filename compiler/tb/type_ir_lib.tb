@@ -190,11 +190,17 @@ string map_key_type(string type_name):
 bool is_native_int_key_map_type(string type_name):
     return normalize_llvm_type_name(type_name).starts_with('map<int, ')
 
-bool is_record_key_int_map_type(string type_name):
+bool is_record_key_map_type(string type_name):
     string normalized = normalize_llvm_type_name(type_name)
-    if (!normalized.starts_with('map<') || map_value_type(normalized) != 'int'):
+    if (!normalized.starts_with('map<')):
+        return false
+    string value = map_value_type(normalized)
+    if (value != 'int' && value != 'bool' && value != 'string'):
         return false
     return record_name_from_type(map_key_type(normalized)) != ''
+
+bool is_record_key_int_map_type(string type_name):
+    return is_record_key_map_type(type_name) && map_value_type(normalize_llvm_type_name(type_name)) == 'int'
 
 string map_foreach_snapshot_type(string type_name):
     string normalized = normalize_llvm_type_name(type_name)
@@ -204,7 +210,7 @@ string map_foreach_snapshot_type(string type_name):
         return 'string[]'
     if (normalized.starts_with('map<int[], ')):
         return 'int[][]'
-    if (is_record_key_int_map_type(normalized)):
+    if (is_record_key_map_type(normalized)):
         return map_key_type(normalized) + '[]'
     return ''
 
@@ -407,7 +413,7 @@ private bool is_array_key_string_map_type(string type_name):
     string normalized = normalize_llvm_type_name(type_name)
     string key_type = normalize_llvm_type_name(map_key_type(normalized))
     string value_type = normalize_llvm_type_name(map_value_type(normalized))
-    return (key_type == 'int[]' || key_type == 'int[][]') && value_type == 'string'
+    return (key_type == 'int[]' || key_type == 'int[][]' || is_record_key_map_type(normalized)) && value_type == 'string'
 
 private bool is_array_key_string_array_map_type(string type_name):
     string normalized = normalize_llvm_type_name(type_name)
@@ -1753,7 +1759,7 @@ string infer_method_call_type(string method_name, string base_type, FunctionSigI
             throw 'keys() is not yet supported for maps with int[][] keys'
         if (key_type == 'int[]'):
             return 'int[][]'
-        if (is_record_key_int_map_type(base_type)):
+        if (is_record_key_map_type(base_type)):
             return key_type + '[]'
         return 'string[]'
     if (method_name == 'values' && base_type.starts_with('map<')):
@@ -3379,7 +3385,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             return op
         string index_type = lookup_temp_type_slot(temp_types, op.args[1])
         string target_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[0]))
-        if (is_supported_array_key_map_type(target_type) || is_record_key_int_map_type(target_type)):
+        if (is_supported_array_key_map_type(target_type) || is_record_key_map_type(target_type)):
             return refined_value_op(op, index_type, 'owned')
         return refined_value_op(op, index_type, refine_ownership_mode(op, index_type))
     if (op.detail == 'map-key-snapshot'):
@@ -3390,7 +3396,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             return op
         string index_type = lookup_temp_type_slot(temp_types, op.args[1])
         string target_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[0]))
-        if (is_supported_array_key_map_type(target_type) || is_record_key_int_map_type(target_type)):
+        if (is_supported_array_key_map_type(target_type) || is_record_key_map_type(target_type)):
             return refined_value_op(op, index_type, 'owned')
         return refined_value_op(op, index_type, refine_ownership_mode(op, index_type))
     if (op.detail == 'index'):
@@ -3501,8 +3507,8 @@ private void validate_record_container_binding_type(string type_name, string[] r
     string normalized = normalize_llvm_type_name(type_name)
     if (normalized.starts_with('map<') && normalized.ends_with('>')):
         string key_type = normalize_llvm_type_name(map_key_type(normalized))
-        if (record_type_exists(record_names, key_type) && map_value_type(normalized) != 'int'):
-            throw diagnostic_at(location, 'record-key maps require int values')
+        if (record_type_exists(record_names, key_type) && !is_record_key_map_type(normalized)):
+            throw diagnostic_at(location, 'record-key maps require int, bool or string values')
         validate_record_container_binding_type(map_value_type(normalized), record_names, location)
     if (normalized.ends_with('[][][]')):
         string item_type = array_item_type(normalized)
@@ -4401,7 +4407,7 @@ ParsedFunction guard_array_key_map_assignments(ParsedFunction function_ir):
         if ((op.kind != 'assign_index' && op.kind != 'assign_index_add') || op.args.length() != 3):
             continue
         string base_type = normalize_llvm_type_name(lookup_temp_type(all_instructions, op.args[0]))
-        if (!is_supported_array_key_map_type(base_type) && !is_record_key_int_map_type(base_type)):
+        if (!is_supported_array_key_map_type(base_type) && !is_record_key_map_type(base_type)):
             continue
         bool preserve_old_string = op.kind == 'assign_index_add' && is_array_key_string_map_type(base_type)
         if (op.kind == 'assign_index_add' && !preserve_old_string && base_type != 'map<int[], int>' && !is_record_key_int_map_type(base_type)):

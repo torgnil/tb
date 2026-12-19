@@ -2153,7 +2153,7 @@ bool temp_is_owned_managed_method_result(ParsedFunction function_ir, LinearInstr
             return true
     if (op.args[0] == 'remove_at' && result_type.ends_with('[]') && (record_array_leaf(result_type) != '' || is_primitive_grid(normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.args[1]))))):
         return true
-    if (op.args[0] == 'keys' && is_record_key_int_map_type(lookup_temp_llvm_type(function_ir, op.args[1]))):
+    if (op.args[0] == 'keys' && is_record_key_map_type(lookup_temp_llvm_type(function_ir, op.args[1]))):
         return true
     if (result_type != 'int[]' && result_type != 'bool[]' && result_type != 'string[]' && result_type != 'int[][]' && result_type != 'bool[][]' && result_type != 'string[][]' && record_name_from_type(result_type) == ''):
         return false
@@ -2266,7 +2266,7 @@ bool temp_needs_backend_free(ParsedFunction function_ir, string temp_name):
             return true
         if ((op.detail == 'target-index' || op.detail == 'assign-index-key') && op.args.length() >= 1):
             string target_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.args[0]))
-            if (llvm_is_supported_array_key_map_type(target_type) || is_record_key_int_map_type(target_type)):
+            if (llvm_is_supported_array_key_map_type(target_type) || is_record_key_map_type(target_type)):
                 return true
         if (op.detail == 'method-call-lambda'):
             if (!op.args.is_empty() && (op.args[0] == 'map_to_string_expr' || op.args[0] == 'map_to_string_expr_captured')):
@@ -2289,7 +2289,7 @@ bool temp_needs_backend_free(ParsedFunction function_ir, string temp_name):
         return op.detail == 'map' || op.detail == 'call'
     if (record_name_from_type(result_type) != ''):
         if ((op.detail == 'target-index' || op.detail == 'assign-index-key') && !op.args.is_empty()):
-            return is_record_key_int_map_type(lookup_temp_llvm_type(function_ir, op.args[0]))
+            return is_record_key_map_type(lookup_temp_llvm_type(function_ir, op.args[0]))
         return op.detail == 'call'
     return false
 
@@ -3214,7 +3214,7 @@ string emit_owned_map_target_key_release(ParsedFunction function_ir, string key_
     if (key_instruction.args.length() < 2):
         return ''
     string target_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, key_instruction.args[0]))
-    if ((llvm_is_supported_array_key_map_type(target_type) || is_record_key_int_map_type(target_type)) && temp_needs_backend_free(function_ir, key_temp)):
+    if ((llvm_is_supported_array_key_map_type(target_type) || is_record_key_map_type(target_type)) && temp_needs_backend_free(function_ir, key_temp)):
         return emit_backend_release_ptr(normalize_llvm_type_name(map_key_type(target_type)), temp_ref(key_temp))
     string source_temp = key_instruction.args[1]
     if (!temp_is_string(function_ir, source_temp) || !temp_needs_backend_free(function_ir, source_temp)):
@@ -3228,7 +3228,7 @@ string map_assignment_key_source_temp(ParsedFunction function_ir, string key_tem
     if (key_instruction.args.length() < 2):
         return key_temp
     string target_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, key_instruction.args[0]))
-    if (llvm_is_supported_array_key_map_type(target_type) || is_record_key_int_map_type(target_type)):
+    if (llvm_is_supported_array_key_map_type(target_type) || is_record_key_map_type(target_type)):
         return key_temp
     return key_instruction.args[1]
 
@@ -3399,7 +3399,7 @@ private bool llvm_is_array_key_string_map_type(string type_name):
     string normalized = normalize_llvm_type_name(type_name)
     string key_type = normalize_llvm_type_name(map_key_type(normalized))
     string value_type = normalize_llvm_type_name(map_value_type(normalized))
-    return (key_type == 'int[]' || key_type == 'int[][]') && value_type == 'string'
+    return (key_type == 'int[]' || key_type == 'int[][]' || is_record_key_map_type(normalized)) && value_type == 'string'
 
 private bool llvm_is_array_key_string_array_map_type(string type_name):
     string normalized = normalize_llvm_type_name(type_name)
@@ -3412,7 +3412,7 @@ private string llvm_map_suffix(string type_name):
     string value_type = normalize_llvm_type_name(map_value_type(type_name))
     if (key_type == 'int[][]' && !llvm_is_supported_deep_grid_key_map_value_type(value_type)):
         throw 'unsupported llvm map key type: ' + key_type
-    if (key_type != 'string' && key_type != 'int' && key_type != 'int[]' && key_type != 'int[][]' && !is_record_key_int_map_type(type_name)):
+    if (key_type != 'string' && key_type != 'int' && key_type != 'int[]' && key_type != 'int[][]' && !is_record_key_map_type(type_name)):
         throw 'unsupported llvm map key type: ' + key_type
     return 'tb_bootstrap_map_' + mangle_backend_type(key_type) + '_' + mangle_backend_type(value_type)
 
@@ -4266,7 +4266,7 @@ void analyze_program_features(ProgramIR program, string[] map_types):
         if (map_value == 'string[]'):
             needs_string_array = true
             needs_string_array_array = true
-        if (is_record_key_int_map_type(map_type)):
+        if (is_record_key_map_type(map_type)):
             needs_record_array = true
             needs_int_array = true
         if (map_value == 'int[]'):
@@ -8145,7 +8145,7 @@ private string llvm_array_key_free_name(string key_type):
     return '@tb_bootstrap_int_array_free'
 
 string emit_owned_array_key_map_receiver_release(ParsedFunction function_ir, string map_type, string map_name, string query_temp_name):
-    if (!llvm_is_supported_array_key_map_type(map_type) && !is_record_key_int_map_type(map_type)):
+    if (!llvm_is_supported_array_key_map_type(map_type) && !is_record_key_map_type(map_type)):
         return ''
     if (!temp_needs_backend_free(function_ir, map_name) || temp_is_moved(function_ir, map_name)):
         return ''
@@ -9212,7 +9212,7 @@ string emit_index_value_instruction(ParsedFunction function_ir, LinearInstructio
         string record_name = record_array_suffix(base_type)
         return emit_array_index_materialize(base_type, op.args[0], op.args[1], op.lhs) + '\n  ' + lhs + ' = call ptr @tb_bootstrap_record_array_get_' + record_name + '(ptr ' + temp_ref(op.args[0]) + ', i32 ' + llvm_i32_index_temp(op.lhs) + ')'
     if (base_type.starts_with('map<')):
-        if (normalize_llvm_type_name(map_key_type(base_type)) == 'int[]' || normalize_llvm_type_name(map_key_type(base_type)) == 'int[][]' || is_record_key_int_map_type(base_type)):
+        if (normalize_llvm_type_name(map_key_type(base_type)) == 'int[]' || normalize_llvm_type_name(map_key_type(base_type)) == 'int[][]' || is_record_key_map_type(base_type)):
             string value_type = normalize_llvm_type_name(map_value_type(base_type))
             string result_ref = lhs
             string borrowed_ref = '%map.index.borrowed.' + op.lhs
@@ -9279,7 +9279,7 @@ string emit_index_value_instruction(ParsedFunction function_ir, LinearInstructio
                 line += '\n' + done_label + ':'
                 line += '\n  ' + lhs + ' = phi ptr [' + empty_ref + ', %' + missing_label + '], [' + copy_ref + ', %' + present_label + ']'
             string map_key_type_name = normalize_llvm_type_name(map_key_type(base_type))
-            if ((map_key_type_name == 'int[]' || map_key_type_name == 'int[][]' || is_record_key_int_map_type(base_type)) && temp_needs_backend_free(function_ir, op.args[1]) && !temp_is_moved(function_ir, op.args[1]) && temp_is_query_only_use_in_producing_block(function_ir, op.args[1], op.lhs)):
+            if ((map_key_type_name == 'int[]' || map_key_type_name == 'int[][]' || is_record_key_map_type(base_type)) && temp_needs_backend_free(function_ir, op.args[1]) && !temp_is_moved(function_ir, op.args[1]) && temp_is_query_only_use_in_producing_block(function_ir, op.args[1], op.lhs)):
                 line += '\n' + emit_backend_release_ptr(map_key_type_name, temp_ref(op.args[1]))
             string receiver_release = emit_owned_array_key_map_receiver_release(function_ir, base_type, op.args[0], op.lhs)
             if (receiver_release != ''):
@@ -9755,10 +9755,10 @@ string emit_value_instruction(ProgramIR program, ParsedFunction function_ir, Lin
         return track_method_value(method_line)
     if (op.detail == 'target-index'):
         string base_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.args[0]))
-        if (llvm_is_supported_array_key_map_type(base_type) || is_record_key_int_map_type(base_type)):
+        if (llvm_is_supported_array_key_map_type(base_type) || is_record_key_map_type(base_type)):
             string key_type = normalize_llvm_type_name(map_key_type(base_type))
             string clone = llvm_array_key_clone_name(key_type)
-            if (is_record_key_int_map_type(base_type)):
+            if (is_record_key_map_type(base_type)):
                 clone = record_map_key_helper(base_type, 'snapshot', key_type)
             string line = '  ' + lhs + ' = call ptr ' + clone + '(ptr ' + temp_ref(op.args[1]) + ')'
             if (temp_needs_backend_free(function_ir, op.args[1]) && !temp_is_moved(function_ir, op.args[1]) && temp_is_query_only_use_in_producing_block(function_ir, op.args[1], op.lhs)):
@@ -9774,10 +9774,10 @@ string emit_value_instruction(ProgramIR program, ParsedFunction function_ir, Lin
         return '  ' + lhs + ' = select i1 true, ' + index_type + ' ' + temp_ref(op.args[1]) + ', ' + index_type + ' ' + temp_ref(op.args[1])
     if (op.detail == 'assign-index-key'):
         string base_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.args[0]))
-        if (llvm_is_supported_array_key_map_type(base_type) || is_record_key_int_map_type(base_type)):
+        if (llvm_is_supported_array_key_map_type(base_type) || is_record_key_map_type(base_type)):
             string key_type = normalize_llvm_type_name(map_key_type(base_type))
             string clone = llvm_array_key_clone_name(key_type)
-            if (is_record_key_int_map_type(base_type)):
+            if (is_record_key_map_type(base_type)):
                 clone = record_map_key_helper(base_type, 'snapshot', key_type)
             string line = '  ' + lhs + ' = call ptr ' + clone + '(ptr ' + temp_ref(op.args[1]) + ')'
             if (temp_needs_backend_free(function_ir, op.args[1]) && !temp_is_moved(function_ir, op.args[1]) && temp_is_query_only_use_in_producing_block(function_ir, op.args[1], op.lhs)):
@@ -10575,7 +10575,7 @@ string emit_release_index_instruction(ProgramIR program, ParsedFunction function
             return '  ; release_index ' + temp_ref(op.args[0]) + ' ' + temp_ref(op.args[1])
         if (normalize_llvm_type_name(map_key_type(base_type)) == 'int'):
             return '  call void ' + llvm_map_release_by_key_name(base_type) + '(ptr ' + temp_ref(op.args[0]) + ', i64 ' + temp_ref(key_temp) + ')'
-        if (normalize_llvm_type_name(map_key_type(base_type)) == 'int[]' || normalize_llvm_type_name(map_key_type(base_type)) == 'int[][]' || is_record_key_int_map_type(base_type)):
+        if (normalize_llvm_type_name(map_key_type(base_type)) == 'int[]' || normalize_llvm_type_name(map_key_type(base_type)) == 'int[][]' || is_record_key_map_type(base_type)):
             return '  call void ' + llvm_map_release_by_key_name(base_type) + '(ptr ' + temp_ref(op.args[0]) + ', ptr ' + temp_ref(key_temp) + ')'
         string[] lines = emit_map_key_string_materialize_if_needed(function_ir, key_temp, 'release.' + temp_suffix)
         string key_value = emit_map_key_string_value(function_ir, key_temp, 'release.' + temp_suffix)
@@ -10770,7 +10770,7 @@ string emit_assign_index_instruction(ProgramIR program, ParsedFunction function_
             if (temp_is_record(function_ir, op.args[2]) && !temp_needs_backend_free(function_ir, op.args[2])):
                 stored_value = emit_record_owned_value(function_ir, op.args[2], 'index.' + temp_suffix)
             stored_owned = 'true'
-        if (normalize_llvm_type_name(map_key_type(base_type)) == 'int[]' || normalize_llvm_type_name(map_key_type(base_type)) == 'int[][]' || is_record_key_int_map_type(base_type)):
+        if (normalize_llvm_type_name(map_key_type(base_type)) == 'int[]' || normalize_llvm_type_name(map_key_type(base_type)) == 'int[][]' || is_record_key_map_type(base_type)):
             if (value_type == 'string' || value_type == 'string[]'):
                 lines.push(emit_release_index_instruction(program, function_ir, LinearInstruction('release_index', '', '', '', '', [op.args[0], map_key_temp]), 'map.replace.' + temp_suffix))
             lines.push('  call void ' + llvm_map_set_by_key_name(base_type) + '(ptr ' + temp_ref(op.args[0]) + ', ptr ' + temp_ref(map_key_temp) + ', ' + llvm_type(value_type) + ' ' + stored_value + ', i1 ' + stored_owned + ')')
@@ -13108,9 +13108,9 @@ string[] emit_record_array_helpers(string record_name):
 string emit_map_type(string type_name):
     string key_type = normalize_llvm_type_name(map_key_type(type_name))
     string value_type = normalize_llvm_type_name(map_value_type(type_name))
-    if (key_type != 'string' && key_type != 'int' && key_type != 'int[]' && key_type != 'int[][]' && !is_record_key_int_map_type(type_name)):
+    if (key_type != 'string' && key_type != 'int' && key_type != 'int[]' && key_type != 'int[][]' && !is_record_key_map_type(type_name)):
         throw 'unsupported llvm map key type: ' + key_type
-    if (key_type == 'string' || key_type == 'int[]' || key_type == 'int[][]' || is_record_key_int_map_type(type_name)):
+    if (key_type == 'string' || key_type == 'int[]' || key_type == 'int[][]' || is_record_key_map_type(type_name)):
         return llvm_map_type_name(type_name) + ' = type { i32, i32, ptr, ptr, ptr, ptr, ptr }'
     if (key_type == 'int' && value_type == 'int'):
         return llvm_map_type_name(type_name) + ' = type { i32, i32, ptr, ptr, ptr }'
@@ -13222,7 +13222,7 @@ private string[] emit_map_values_helper_lines(string type_name):
             '  ret ptr %result',
             '}'
         ]
-    else if ((key_type == 'string' || key_type == 'int[]' || key_type == 'int[][]') && value_type == 'string'):
+    else if ((key_type == 'string' || key_type == 'int[]' || key_type == 'int[][]' || is_record_key_map_type(type_name)) && value_type == 'string'):
         values_block_lines = [
             'define private ptr ' + llvm_map_values_name(type_name) + '(ptr %map) {',
             'entry:',
@@ -13343,7 +13343,7 @@ private string[] emit_map_values_helper_lines(string type_name):
             '  %len = call i32 ' + llvm_map_length_name(type_name) + '(ptr %map)',
             '  %result = call ptr @tb_bootstrap_bool_array_new(i32 %len)'
         ]
-        if (key_type == 'string' || key_type == 'int[]' || key_type == 'int[][]'):
+        if (key_type == 'string' || key_type == 'int[]' || key_type == 'int[][]' || is_record_key_map_type(type_name)):
             values_block_lines.push('  %order.ptr = getelementptr inbounds ' + map_struct + ', ptr %map, i32 0, i32 6')
             values_block_lines.push('  %order = load ptr, ptr %order.ptr')
             values_block_lines.push('  %values.ptr = getelementptr inbounds ' + map_struct + ', ptr %map, i32 0, i32 3')
@@ -13356,7 +13356,7 @@ private string[] emit_map_values_helper_lines(string type_name):
         values_block_lines.push('  %keep.loop = icmp slt i32 %index, %len')
         values_block_lines.push('  br i1 %keep.loop, label %loop.body, label %done')
         values_block_lines.push('loop.body:')
-        if (key_type == 'string' || key_type == 'int[]' || key_type == 'int[][]'):
+        if (key_type == 'string' || key_type == 'int[]' || key_type == 'int[][]' || is_record_key_map_type(type_name)):
             values_block_lines.push('  %order.slot = getelementptr inbounds i32, ptr %order, i32 %index')
             values_block_lines.push('  %slot = load i32, ptr %order.slot')
         else:
@@ -13653,7 +13653,7 @@ private string[] emit_record_map_key_helpers(ProgramIR program, string map_type)
 private string[] emit_map_helpers(ProgramIR program, string type_name):
     string key_type = normalize_llvm_type_name(map_key_type(type_name))
     string value_type = normalize_llvm_type_name(map_value_type(type_name))
-    if (key_type != 'string' && key_type != 'int' && key_type != 'int[]' && key_type != 'int[][]' && !is_record_key_int_map_type(type_name)):
+    if (key_type != 'string' && key_type != 'int' && key_type != 'int[]' && key_type != 'int[][]' && !is_record_key_map_type(type_name)):
         throw 'unsupported llvm map key type: ' + key_type
     require_backend_value_type(value_type, 'map value')
     string map_struct = llvm_map_type_name(type_name)
@@ -13682,10 +13682,10 @@ private string[] emit_map_helpers(ProgramIR program, string type_name):
     string key_equals_name = '@tb_bootstrap_int_array_equals'
     string key_clone_name = '@tb_bootstrap_int_array_clone'
     string key_free_name = '@tb_bootstrap_int_array_free'
-    if (key_type == 'string' || key_type == 'int[]' || key_type == 'int[][]' || is_record_key_int_map_type(type_name)):
-        if (key_type == 'int[]' || key_type == 'int[][]' || is_record_key_int_map_type(type_name)):
+    if (key_type == 'string' || key_type == 'int[]' || key_type == 'int[][]' || is_record_key_map_type(type_name)):
+        if (key_type == 'int[]' || key_type == 'int[][]' || is_record_key_map_type(type_name)):
             lines = llvm_embedded_helper_text('map_int_array_key.ll').split_lines()
-            if (is_record_key_int_map_type(type_name)):
+            if (is_record_key_map_type(type_name)):
                 key_hash_name = record_map_key_helper(type_name, 'hash', key_type)
                 key_equals_name = record_map_key_helper(type_name, 'equal', key_type)
                 key_clone_name = record_map_key_helper(type_name, 'snapshot', key_type)
@@ -13761,7 +13761,7 @@ private string[] emit_map_helpers(ProgramIR program, string type_name):
         lines.push('  store i32 %next.len, ptr %len.ptr')
         lines.push('  ret void')
         lines.push('}')
-    if (key_type == 'string' || key_type == 'int[]' || key_type == 'int[][]' || is_record_key_int_map_type(type_name)):
+    if (key_type == 'string' || key_type == 'int[]' || key_type == 'int[][]' || is_record_key_map_type(type_name)):
         lines = replace_llvm_template_lines(lines, '__MAP_REHASH_INSERT_NAME__', '@' + llvm_map_suffix(type_name) + '_rehash_insert')
         lines = replace_llvm_template_lines(lines, '__MAP_GROW_NAME__', '@' + llvm_map_suffix(type_name) + '_grow')
 
@@ -13819,7 +13819,7 @@ private string[] emit_map_helpers(ProgramIR program, string type_name):
     string clone_stored_value = '%value.raw'
     string clone_stored_owned = 'false'
     if (value_type == 'string'):
-        if (key_type == 'string' || key_type == 'int[]' || key_type == 'int[][]' || is_record_key_int_map_type(type_name)):
+        if (key_type == 'string' || key_type == 'int[]' || key_type == 'int[][]' || is_record_key_map_type(type_name)):
             clone_value_copy_lines = [
                 '  %owned.slot = getelementptr inbounds i8, ptr %owned, i32 %slot',
                 '  %owned.byte = load i8, ptr %owned.slot',
@@ -13925,7 +13925,7 @@ private string[] emit_map_helpers(ProgramIR program, string type_name):
 
     string[] free_value_lines = ['  br label %loop.step']
     if (is_backend_managed_type(value_type)):
-        if (key_type == 'string' || key_type == 'int[]' || key_type == 'int[][]' || is_record_key_int_map_type(type_name)):
+        if (key_type == 'string' || key_type == 'int[]' || key_type == 'int[][]' || is_record_key_map_type(type_name)):
             free_value_lines = [
                 '  %owned.slot = getelementptr inbounds i8, ptr %owned, i32 %slot',
                 '  %owned.byte = load i8, ptr %owned.slot',
