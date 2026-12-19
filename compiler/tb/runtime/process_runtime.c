@@ -285,13 +285,13 @@ static int tb_process_finish_buffer(tb_process_buffer *buffer) {
  * output buffers. The return value is zero on success and a nonzero error
  * number on failure.
  */
-int tb_process_run(const char *const *arguments, int32_t argument_count,
+int tb_process_run_sized(const char *const *arguments, int32_t argument_count,
                    const char *input, const char *working_directory,
                    int64_t timeout_ms,
                    const char *const *environment, int32_t environment_count,
                    int64_t *exit_code_out,
                    int32_t *timed_out_out,
-                   char **stdout_out, char **stderr_out) {
+                   char **stdout_out, char **stderr_out, int64_t *stdout_length) {
     if (arguments == NULL || argument_count <= 0 || timeout_ms < -1 ||
         environment_count < -1 ||
         (environment_count > 0 && environment == NULL) ||
@@ -622,6 +622,9 @@ int tb_process_run(const char *const *arguments, int32_t argument_count,
         goto done;
     }
 
+    if (stdout_length != NULL) {
+        *stdout_length = (int64_t)stdout_buffer.length;
+    }
     *stdout_out = stdout_buffer.data;
     *stderr_out = stderr_buffer.data;
     stdout_buffer.data = NULL;
@@ -885,11 +888,11 @@ static void tb_process_close(HANDLE handle) {
     }
 }
 
-int tb_process_run(const char *const *arguments, int32_t argument_count,
+int tb_process_run_sized(const char *const *arguments, int32_t argument_count,
                    const char *input, const char *working_directory,
                    int64_t timeout_ms, const char *const *environment, int32_t environment_count,
                    int64_t *exit_code_out, int32_t *timed_out_out,
-                   char **stdout_out, char **stderr_out) {
+                   char **stdout_out, char **stderr_out, int64_t *stdout_length) {
     if (!arguments || argument_count <= 0 || timeout_ms < -1 || environment_count < -1 ||
         (environment_count > 0 && !environment) || !exit_code_out || !timed_out_out ||
         !stdout_out || !stderr_out || !arguments[0] || !arguments[0][0]) {
@@ -1011,6 +1014,9 @@ int tb_process_run(const char *const *arguments, int32_t argument_count,
     out.data[out.length] = 0;
     err.data[err.length] = 0;
     *exit_code_out = (int64_t)(int32_t)code;
+    if (stdout_length != NULL) {
+        *stdout_length = (int64_t)out.length;
+    }
     *stdout_out = out.data;
     *stderr_out = err.data;
     out.data = NULL;
@@ -1043,3 +1049,14 @@ done:
 }
 
 #endif
+
+/* Preserve the text capture ABI used by standalone runtime clients. */
+int tb_process_run(const char *const *arguments, int32_t argument_count,
+                   const char *input, const char *working_directory,
+                   int64_t timeout_ms, const char *const *environment, int32_t environment_count,
+                   int64_t *exit_code_out, int32_t *timed_out_out,
+                   char **stdout_out, char **stderr_out) {
+    return tb_process_run_sized(arguments, argument_count, input, working_directory,
+                                timeout_ms, environment, environment_count,
+                                exit_code_out, timed_out_out, stdout_out, stderr_out, NULL);
+}

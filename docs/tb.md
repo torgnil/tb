@@ -1092,8 +1092,29 @@ Process execution
   buffer cannot grow, the runtime discards both partial streams and reports
   a capture failure. Result strings are owned through
   ordinary record field lifetime rules. This synchronous API has no streaming
-  input. Input and captured output are text in tb strings; embedded NUL bytes
-  cannot be represented.
+  input. The text APIs use tb strings, which cannot represent embedded NUL
+  bytes.
+
+- For NUL-delimited stdout, use `run_process_nul(argv)` or
+  `run_process_nul_with_timeout(argv, timeout_ms)` from `process`. Both return
+  `NulProcessResult(int exit_code, string[] stdout, string stderr, bool timed_out)`.
+  Each NUL terminates one record. Consecutive NULs preserve empty records.
+  Empty output gives `[]`, and a final delimiter adds no extra record.
+  A nonempty unterminated tail is included, even on timeout. Check
+  `timed_out` before using a potentially incomplete list. Spaces, tabs,
+  quotes, backslashes and newlines within records are preserved. Stderr
+  remains text.
+
+  ```tb
+  import process;
+
+  int main():
+      NulProcessResult files = run_process_nul(['git', 'ls-files', '-z'])
+      if (files.exit_code == 0):
+          for (string path : files.stdout):
+              print(path)
+      return files.exit_code
+  ```
 
 Core IO and string helpers
 
