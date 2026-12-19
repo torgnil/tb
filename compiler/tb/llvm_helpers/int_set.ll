@@ -529,3 +529,15 @@ done:
   %nl = call i32 @putchar(i32 10)
   ret i32 0
 }
+
+define private ptr @tb_int_set_copy_or_empty(ptr %set) {
+entry:
+  %missing = icmp eq ptr %set, null
+  br i1 %missing, label %empty, label %copy
+empty:
+  %fresh = call ptr @tb_bootstrap_int_set_new()
+  ret ptr %fresh
+copy:
+  %snapshot = call ptr @tb_bootstrap_int_set_clone(ptr %set)
+  ret ptr %snapshot
+}

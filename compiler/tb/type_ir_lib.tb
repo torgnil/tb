@@ -1044,7 +1044,7 @@ RefineInstructionsResult contextualize_map_literal_rows(LinearInstruction[] inst
     string key_type = normalize_llvm_type_name(map_key_type(normalized_expected_type))
     string row_type = normalize_llvm_type_name(map_value_type(normalized_expected_type))
     bool array_rows = is_supported_empty_map_array_value_type(record_names, row_type)
-    bool map_rows = row_type.starts_with('map<') && row_type.ends_with('>')
+    bool map_rows = (row_type.starts_with('map<') && row_type.ends_with('>')) || row_type == 'set<int>'
     bool array_key_map = (key_type == 'int[]' && (row_type == 'int' || row_type == 'bool' || row_type == 'string' || row_type == 'bool[]' || row_type == 'string[]')) || (key_type == 'int[][]' && is_supported_deep_grid_key_map_value_type(row_type))
     if ((key_type != 'int' && key_type != 'string' && !array_key_map) || (!array_key_map && !array_rows && !map_rows)):
         return RefineInstructionsResult(instructions, temp_types)
@@ -3423,6 +3423,8 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             string result_type = map_value_type(base_type)
             if (is_array_key_string_map_type(base_type)):
                 return refined_value_op(op, result_type, 'managed')
+            if (normalize_llvm_type_name(base_type) == 'map<int, set<int>>'):
+                return refined_value_op(op, result_type, 'owned')
             if (normalize_llvm_type_name(base_type) == 'map<int[], bool[]>'):
                 return refined_value_op(op, result_type, 'owned')
             string normalized_map_type = normalize_llvm_type_name(base_type)
@@ -3507,6 +3509,8 @@ private void validate_record_container_binding_type(string type_name, string[] r
     string normalized = normalize_llvm_type_name(type_name)
     if (normalized.starts_with('map<') && normalized.ends_with('>')):
         string key_type = normalize_llvm_type_name(map_key_type(normalized))
+        if (map_value_type(normalized) == 'set<int>' && key_type != 'int'):
+            throw diagnostic_at(location, 'set<int> map values require int keys')
         if (record_type_exists(record_names, key_type) && !is_record_key_map_type(normalized)):
             throw diagnostic_at(location, 'record-key maps require int, bool or string values')
         validate_record_container_binding_type(map_value_type(normalized), record_names, location)
@@ -3804,7 +3808,7 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                 RefineInstructionsResult default_value = contextualize_call_array_literal(key.instructions, key.temp_types, op.args[3], default_type)
                 block_refined = default_value.instructions
                 temp_types = default_value.temp_types
-                if (default_type.starts_with('map<') && lookup_temp_type_slot(temp_types, op.args[3]) == 'unknown'):
+                if ((default_type.starts_with('map<') || default_type == 'set<int>') && lookup_temp_type_slot(temp_types, op.args[3]) == 'unknown'):
                     LinearInstruction candidate = lookup_instruction(block_refined, op.args[3])
                     if (candidate.kind == 'value' && candidate.detail == 'map' && candidate.args.is_empty()):
                         block_refined = set_temp_type(block_refined, op.args[3], default_type)
@@ -4036,7 +4040,7 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                     string value_name = current.args[2]
                     string actual_value_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, value_name))
                     bool empty_array_value = actual_value_type == '[]' && is_supported_empty_map_array_value_type(record_names, expected_value_type)
-                    bool empty_map_value = actual_value_type == 'unknown' && expected_value_type.starts_with('map<')
+                    bool empty_map_value = actual_value_type == 'unknown' && (expected_value_type.starts_with('map<') || expected_value_type == 'set<int>')
                     if (empty_array_value || empty_map_value):
                         LinearInstruction candidate = lookup_instruction(block_refined, value_name)
                         if (candidate.lhs == value_name && candidate.kind == 'value' && candidate.args.is_empty()):

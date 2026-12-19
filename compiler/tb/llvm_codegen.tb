@@ -2278,6 +2278,8 @@ bool temp_needs_backend_free(ParsedFunction function_ir, string temp_name):
                 return true
         return op.detail == 'array' || op.detail == 'call' || op.detail == 'slice' || temp_is_owned_int_grid_index_result(function_ir, temp_name)
     if (result_type.starts_with('set<')):
+        if (result_type == 'set<int>' && (op.detail == 'map' || op.detail == 'index')):
+            return true
         return op.detail == 'set' || (result_type == 'set<int[]>' && op.detail == 'map') || op.detail == 'call' || op.detail == 'method-call'
     if (result_type == 'int[][]'):
         return op.detail == 'array' || op.detail == 'call' || op.detail == 'slice'
@@ -2370,7 +2372,7 @@ string emit_checked_to_int_call(ParsedFunction function_ir, string receiver_name
 string emit_owned_container_query_release(ParsedFunction function_ir, string value_name, string consumer_temp_name, string consumer_line):
     string value_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, value_name))
     bool record_set = value_type.starts_with('set<') && record_name_from_type(set_item_type(value_type)) != ''
-    if (value_type != 'int[]' && value_type != 'string[]' && value_type != 'set<int>' && value_type != 'set<string>' && value_type != 'map<int, int[]>' && !record_set && !(value_type.ends_with('[]') && record_name_from_type(array_item_type(value_type)) != '')):
+    if (value_type != 'int[]' && value_type != 'string[]' && value_type != 'set<int>' && value_type != 'set<string>' && value_type != 'map<int, int[]>' && value_type != 'map<int, set<int>>' && !record_set && !(value_type.ends_with('[]') && record_name_from_type(array_item_type(value_type)) != '')):
         return consumer_line
     if (!temp_needs_backend_free(function_ir, value_name) || temp_is_moved(function_ir, value_name)):
         return consumer_line
@@ -3380,6 +3382,8 @@ string mangle_backend_type(string type_name):
         return 'int_array'
     if (type_name == 'int[][]'):
         return 'int_array_array'
+    if (type_name == 'set<int>'):
+        return 'int_set'
     if (type_name == 'map<int[], int>'):
         return 'map_int_array_int'
     if (type_name.starts_with('set<') && record_name_from_type(set_item_type(type_name)) != ''):
@@ -3410,6 +3414,8 @@ private bool llvm_is_array_key_string_array_map_type(string type_name):
 private string llvm_map_suffix(string type_name):
     string key_type = normalize_llvm_type_name(map_key_type(type_name))
     string value_type = normalize_llvm_type_name(map_value_type(type_name))
+    if (value_type == 'set<int>' && key_type != 'int'):
+        throw 'set<int> map values require int keys'
     if (key_type == 'int[][]' && !llvm_is_supported_deep_grid_key_map_value_type(value_type)):
         throw 'unsupported llvm map key type: ' + key_type
     if (key_type != 'string' && key_type != 'int' && key_type != 'int[]' && key_type != 'int[][]' && !is_record_key_map_type(type_name)):
@@ -4256,6 +4262,8 @@ void analyze_program_features(ProgramIR program, string[] map_types):
             needs_int_array = true
             needs_int_array_array = true
         string map_value = normalize_llvm_type_name(map_value_type(map_type))
+        if (map_value == 'set<int>'):
+            needs_int_set = true
         if (map_value == 'string[][]'):
             needs_string_array = true
             needs_string_array_array = true
@@ -6938,6 +6946,12 @@ string emit_map_value_instruction(ProgramIR program, ParsedFunction function_ir,
             if (temp_is_string_array(function_ir, value_name) && !temp_needs_backend_free(function_ir, value_name)):
                 stored_value = emit_string_array_owned_value(function_ir, value_name, value_suffix)
             stored_owned = 'true'
+        else if (value_type == 'set<int>'):
+            for (string line in emit_int_set_materialize_if_needed(function_ir, value_name, value_suffix)):
+                lines.push(line)
+            if (temp_is_int_set(function_ir, value_name) && !temp_needs_backend_free(function_ir, value_name)):
+                stored_value = emit_int_set_owned_value(function_ir, value_name, value_suffix)
+            stored_owned = 'true'
         else if (value_type == 'int[]'):
             for (string line in emit_int_array_materialize_if_needed(function_ir, value_name, value_suffix)):
                 lines.push(line)
@@ -8500,31 +8514,40 @@ string emit_set_method_call_value_instruction(ProgramIR program, ParsedFunction 
         return emit_string_set_method_call_value_instruction(program, function_ir, op, method_name)
     if (method_base_type == 'set<int>'):
         if (method_name == 'length'):
-            return '  ' + lhs + '.len32 = call i32 @tb_bootstrap_int_set_length(ptr ' + temp_ref(op.args[1]) + ')\n  ' + lhs + ' = sext i32 ' + temp_ref(op.lhs + '.len32') + ' to i64'
+            string query_line = '  ' + lhs + '.len32 = call i32 @tb_bootstrap_int_set_length(ptr ' + temp_ref(op.args[1]) + ')\n  ' + lhs + ' = sext i32 ' + temp_ref(op.lhs + '.len32') + ' to i64'
+            return emit_owned_container_query_release(function_ir, op.args[1], op.lhs, query_line)
         if (method_name == 'is_empty'):
-            return '  ' + lhs + '.len32 = call i32 @tb_bootstrap_int_set_length(ptr ' + temp_ref(op.args[1]) + ')\n  ' + lhs + ' = icmp eq i32 ' + temp_ref(op.lhs + '.len32') + ', 0'
+            string query_line = '  ' + lhs + '.len32 = call i32 @tb_bootstrap_int_set_length(ptr ' + temp_ref(op.args[1]) + ')\n  ' + lhs + ' = icmp eq i32 ' + temp_ref(op.lhs + '.len32') + ', 0'
+            return emit_owned_container_query_release(function_ir, op.args[1], op.lhs, query_line)
         if (method_name == 'add'):
             if (op.args.length() != 3):
                 throw 'unsupported llvm set<int> add arity'
-            return '  ' + lhs + '.len32 = call i32 @tb_bootstrap_int_set_add(ptr ' + temp_ref(op.args[1]) + ', i64 ' + temp_ref(op.args[2]) + ')\n  ' + lhs + ' = sext i32 ' + temp_ref(op.lhs + '.len32') + ' to i64'
+            string query_line = '  ' + lhs + '.len32 = call i32 @tb_bootstrap_int_set_add(ptr ' + temp_ref(op.args[1]) + ', i64 ' + temp_ref(op.args[2]) + ')\n  ' + lhs + ' = sext i32 ' + temp_ref(op.lhs + '.len32') + ' to i64'
+            return emit_owned_container_query_release(function_ir, op.args[1], op.lhs, query_line)
         if (method_name == 'union'):
             if (op.args.length() != 3):
                 throw 'unsupported llvm set<int> union arity'
-            return '  ' + lhs + ' = call ptr @tb_bootstrap_int_set_union(ptr ' + temp_ref(op.args[1]) + ', ptr ' + temp_ref(op.args[2]) + ')'
+            string query_line = '  ' + lhs + ' = call ptr @tb_bootstrap_int_set_union(ptr ' + temp_ref(op.args[1]) + ', ptr ' + temp_ref(op.args[2]) + ')'
+            query_line = emit_owned_container_query_release(function_ir, op.args[2], op.lhs, query_line)
+            return emit_owned_container_query_release(function_ir, op.args[1], op.lhs, query_line)
         if (method_name == 'intersection' || method_name == 'difference'):
             if (op.args.length() != 3):
                 throw 'unsupported llvm set<int> ' + method_name + ' arity'
             if (set_method_has_matching_user_call(program, function_ir, op, method_name)):
                 return ''
-            return '  ' + lhs + ' = call ptr @tb_bootstrap_int_set_' + method_name + '(ptr ' + temp_ref(op.args[1]) + ', ptr ' + temp_ref(op.args[2]) + ')'
+            string query_line = '  ' + lhs + ' = call ptr @tb_bootstrap_int_set_' + method_name + '(ptr ' + temp_ref(op.args[1]) + ', ptr ' + temp_ref(op.args[2]) + ')'
+            query_line = emit_owned_container_query_release(function_ir, op.args[2], op.lhs, query_line)
+            return emit_owned_container_query_release(function_ir, op.args[1], op.lhs, query_line)
         if (method_name == 'contains'):
             if (op.args.length() != 3):
                 throw 'unsupported llvm set<int> contains arity'
-            return '  ' + lhs + ' = call i1 @tb_bootstrap_int_set_contains(ptr ' + temp_ref(op.args[1]) + ', i64 ' + temp_ref(op.args[2]) + ')'
+            string query_line = '  ' + lhs + ' = call i1 @tb_bootstrap_int_set_contains(ptr ' + temp_ref(op.args[1]) + ', i64 ' + temp_ref(op.args[2]) + ')'
+            return emit_owned_container_query_release(function_ir, op.args[1], op.lhs, query_line)
         if (method_name == 'remove'):
             if (op.args.length() != 3):
                 throw 'unsupported llvm set<int> remove arity'
-            return '  ' + lhs + ' = call i1 @tb_bootstrap_int_set_remove(ptr ' + temp_ref(op.args[1]) + ', i64 ' + temp_ref(op.args[2]) + ')'
+            string query_line = '  ' + lhs + ' = call i1 @tb_bootstrap_int_set_remove(ptr ' + temp_ref(op.args[1]) + ', i64 ' + temp_ref(op.args[2]) + ')'
+            return emit_owned_container_query_release(function_ir, op.args[1], op.lhs, query_line)
         return ''
     if (!method_base_type.starts_with('set<')):
         return ''
@@ -9285,6 +9308,11 @@ string emit_index_value_instruction(ParsedFunction function_ir, LinearInstructio
             if (receiver_release != ''):
                 line += '\n' + receiver_release
             return line
+        if (base_type == 'map<int, set<int>>'):
+            string borrowed = lhs + '.borrowed'
+            string line = '  ' + borrowed + ' = call ptr ' + llvm_map_get_name(base_type) + '(ptr ' + temp_ref(op.args[0]) + ', i64 ' + temp_ref(op.args[1]) + ')'
+            line += '\n  ' + lhs + ' = call ptr @tb_int_set_copy_or_empty(ptr ' + borrowed + ')'
+            return emit_owned_container_query_release(function_ir, op.args[0], op.lhs, line)
         if (normalize_llvm_type_name(map_key_type(base_type)) == 'int'):
             return '  ' + lhs + ' = call ' + llvm_type(map_value_type(base_type)) + ' ' + llvm_map_get_name(base_type) + '(ptr ' + temp_ref(op.args[0]) + ', i64 ' + temp_ref(op.args[1]) + ')'
         string[] lines = emit_map_key_string_materialize_if_needed(function_ir, op.args[1], 'get.' + op.lhs)
@@ -9668,7 +9696,8 @@ string emit_value_instruction(ProgramIR program, ParsedFunction function_ir, Lin
                 string query_line = '  ' + lhs + ' = call i1 @tb_bootstrap_bool_array_contains(ptr ' + temp_ref(op.args[2]) + ', i1 ' + temp_ref(op.args[1]) + ')'
                 return emit_array_scalar_query_with_release(function_ir, op.args[2], op.lhs, query_line)
             if (left_type_normalized == 'int' && right_type_normalized == 'set<int>'):
-                return '  ' + lhs + ' = call i1 @tb_bootstrap_int_set_contains(ptr ' + temp_ref(op.args[2]) + ', i64 ' + temp_ref(op.args[1]) + ')'
+                string query_line = '  ' + lhs + ' = call i1 @tb_bootstrap_int_set_contains(ptr ' + temp_ref(op.args[2]) + ', i64 ' + temp_ref(op.args[1]) + ')'
+                return emit_owned_container_query_release(function_ir, op.args[2], op.lhs, query_line)
             if (left_type_normalized == 'int' && right_type_normalized == 'int[]'):
                 string query_line = '  ' + lhs + ' = call i1 @tb_bootstrap_int_array_contains(ptr ' + temp_ref(op.args[2]) + ', i64 ' + temp_ref(op.args[1]) + ')'
                 return emit_array_scalar_query_with_release(function_ir, op.args[2], op.lhs, query_line)
@@ -9685,7 +9714,8 @@ string emit_value_instruction(ProgramIR program, ParsedFunction function_ir, Lin
                 string query_line = '  ' + lhs + '.in = call i1 @tb_bootstrap_bool_array_contains(ptr ' + temp_ref(op.args[2]) + ', i1 ' + temp_ref(op.args[1]) + ')\n  ' + lhs + ' = xor i1 ' + temp_ref(op.lhs + '.in') + ', true'
                 return emit_array_scalar_query_with_release(function_ir, op.args[2], op.lhs, query_line)
             if (left_type_normalized == 'int' && right_type_normalized == 'set<int>'):
-                return '  ' + lhs + '.in = call i1 @tb_bootstrap_int_set_contains(ptr ' + temp_ref(op.args[2]) + ', i64 ' + temp_ref(op.args[1]) + ')\n  ' + lhs + ' = xor i1 ' + temp_ref(op.lhs + '.in') + ', true'
+                string query_line = '  ' + lhs + '.in = call i1 @tb_bootstrap_int_set_contains(ptr ' + temp_ref(op.args[2]) + ', i64 ' + temp_ref(op.args[1]) + ')\n  ' + lhs + ' = xor i1 ' + temp_ref(op.lhs + '.in') + ', true'
+                return emit_owned_container_query_release(function_ir, op.args[2], op.lhs, query_line)
             if (left_type_normalized == 'int' && right_type_normalized == 'int[]'):
                 string query_line = '  ' + lhs + '.in = call i1 @tb_bootstrap_int_array_contains(ptr ' + temp_ref(op.args[2]) + ', i64 ' + temp_ref(op.args[1]) + ')\n  ' + lhs + ' = xor i1 ' + temp_ref(op.lhs + '.in') + ', true'
                 return emit_array_scalar_query_with_release(function_ir, op.args[2], op.lhs, query_line)
@@ -10718,6 +10748,12 @@ string emit_assign_index_instruction(ProgramIR program, ParsedFunction function_
             if (temp_is_string_array(function_ir, op.args[2]) && !temp_needs_backend_free(function_ir, op.args[2])):
                 stored_value = emit_string_array_owned_value(function_ir, op.args[2], 'index.' + temp_suffix)
             stored_owned = 'true'.substring(0)
+        else if (value_type == 'set<int>'):
+            lines = emit_int_set_materialize_if_needed(function_ir, op.args[2], 'index.' + temp_suffix)
+            if (temp_is_int_set(function_ir, op.args[2]) && !temp_needs_backend_free(function_ir, op.args[2])):
+                stored_value = emit_int_set_owned_value(function_ir, op.args[2], 'index.' + temp_suffix)
+            stored_owned = 'true'.substring(0)
+            lines.push(emit_release_index_instruction(program, function_ir, LinearInstruction('release_index', '', '', '', '', [op.args[0], map_key_temp]), 'map.replace.' + temp_suffix))
         else if (value_type == 'int[]'):
             lines = emit_int_array_materialize_if_needed(function_ir, op.args[2], 'index.' + temp_suffix)
             if (temp_is_int_array(function_ir, op.args[2]) && !temp_needs_backend_free(function_ir, op.args[2])):
@@ -11156,7 +11192,7 @@ string emit_instruction(ProgramIR program, ParsedFunction function_ir, string bl
             return '  ; defer release_index ' + temp_ref(op.args[0]) + ' ' + temp_ref(op.args[1]) + ' until assign_index materializes the replacement'
         if (base_type.starts_with('map<')):
             string map_value = normalize_llvm_type_name(map_value_type(base_type))
-            if (map_value == 'int[]' || map_value == 'bool[]' || llvm_map_value_is_grid_or_record_array(map_value) || llvm_is_array_key_string_array_map_type(base_type)):
+            if (map_value == 'set<int>' || map_value == 'int[]' || map_value == 'bool[]' || llvm_map_value_is_grid_or_record_array(map_value) || llvm_is_array_key_string_array_map_type(base_type)):
                 return '  ; defer release_index ' + temp_ref(op.args[0]) + ' ' + temp_ref(op.args[1]) + ' until assign_index prepares the replacement'
         return emit_release_index_instruction(program, function_ir, op, temp_suffix)
     if (op.kind == 'assign_index'):
@@ -13467,6 +13503,8 @@ private string[] emit_map_values_helper_lines(string type_name):
 private string llvm_value_clone_name(string value_type):
     if (value_type.starts_with('queue<')):
         return '@tb_fifo_retain'
+    if (value_type == 'set<int>'):
+        return '@tb_bootstrap_int_set_clone'
     if (value_type == 'set<int[]>'):
         return llvm_map_clone_name(llvm_collection_storage_type(value_type))
     if (value_type == 'string'):
@@ -13853,8 +13891,8 @@ private string[] emit_map_helpers(ProgramIR program, string type_name):
         clone_value_copy_lines = ['  %value.copy = call ptr @tb_bootstrap_string_array_clone(ptr %value.raw)']
         clone_stored_value = '%value.copy'
         clone_stored_owned = 'true'
-    else if (value_type == 'int[]'):
-        clone_value_copy_lines = ['  %value.copy = call ptr @tb_bootstrap_int_array_clone(ptr %value.raw)']
+    else if (value_type == 'int[]' || value_type == 'set<int>'):
+        clone_value_copy_lines = ['  %value.copy = call ptr ' + llvm_value_clone_name(value_type) + '(ptr %value.raw)']
         clone_stored_value = '%value.copy'
         clone_stored_owned = 'true'
     else if (value_type == 'bool[]'):

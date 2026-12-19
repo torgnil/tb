@@ -161,6 +161,12 @@ import cycle is a compiler error.
 - file — runtime file handle produced by `open(...)`.
 - T[] — arrays of T (e.g. `string[]`, `int[]`, `string[][]`).
 - map<K, V> — use `{}` or `{'key': value}` in a typed context such as `map<string, int> counts = {};`.
+  - `map<int, set<int>>` stores a set of unique integers per key. A literal,
+    assignment or map copy takes an independent snapshot of each set. Reading
+    `graph[id]` returns a copy, or an empty set without inserting a missing key.
+    To change the stored set directly, use `graph.get_or_insert(id, {}).add(neighbor)`.
+    For example, adding the same neighbor twice leaves one edge. Replacing
+    `graph[id]` leaves any previously read sets unchanged.
   - Maps with declared record keys support `int`, `bool` and `string` values.
     Key fields can be integers,
     booleans, strings, or nested records of the same kinds. Equality and hashing use
