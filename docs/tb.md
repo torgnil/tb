@@ -366,7 +366,7 @@ captures resolve to the nearest binding visible when submission occurs.
   or array literal is a compile-time error. Other arrays are checked at
   runtime before binding any elements. For example, unpacking three values
   into two names throws `unpacking expected 2 values`. Patterns are flat
-  and supported in local declarations only.
+  and supported in local declarations and ordinary foreach loops.
 
 - Record declaration (example):
 
@@ -867,6 +867,27 @@ a pool whose workers are all blocked on tasks queued to it.
 - While loops: `while (cond) { ... }` or `while (cond): ...`.
 - For loops (C-style): `for (int i = 0; i < n; i++) { ... }` or `for (int i = 0; i < n; i++): ...` — lowers to structured IR with condition, body, update and end labels.
 - Foreach (array or set iteration): `for (string line : lines) { ... }`, `for (string line : lines): ...`, `for (string line in lines) { ... }`, or `for (string line in lines): ...`. Arrays of declared records can also be iterated; record fields are available through the loop binding.
+- Ordinary foreach loops can infer the element type. Use `for (const item : items)`
+  for a read-only binding or `for (var item : items)` for a mutable one.
+  A bare name such as `for (item in items)` is also mutable. Both `in`
+  and `:` work with inferred and explicit types. Use a typed source when
+  iterating an empty array, since `[]` alone has no element type.
+- Use a flat `const` or `var` pattern to unpack each tuple, record or array
+  row before running the body. The same length checks apply as in local
+  declarations. Names are scoped to the loop body. Iterating a map directly
+  yields keys. Use `entries()` for key/value pairs.
+
+  ```tb
+  map<string, int> counts = {'red': 3, 'blue': 4}
+  for (const (key, value) : counts.entries()):
+      print(key + ' ' + value.to_string())
+
+  int[][] rows = [[1, 2], [3, 4]]
+  for (var (left, right) in rows):
+      left += right
+      print(left)
+  ```
+
 - A foreach loop evaluates its iterable once and checks the current length on each iteration. Borrowed arrays keep their existing alias behavior. Owned `int[]` helper-call and literal results, plus a selected row copied from an owned `int[][]` helper result, stay alive through the loop and are released at normal completion or `break`; `continue` keeps the iterable for the next iteration, and an early function return releases it with the other owned locals.
 - An ordinary foreach over an owned `set<int>` or `set<string>` source keeps the set alive through traversal and releases it on normal completion, `break`, early return, or an escaping throw.
 - `for (string key in counts)` iterates the keys of a native `map<string, V>` for any supported value type `V`. The iterable is evaluated once and its keys are copied in `counts.keys()` order before the loop. Keys inserted inside the loop are only visible to a later traversal.

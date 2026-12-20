@@ -833,10 +833,8 @@ private bool starts_unpack(Token[] tokens, int index):
         pos += 1
     return pos + 1 < tokens.length() && token_is(tokens[pos], 'SYMBOL', ')') && token_is(tokens[pos + 1], 'SYMBOL', '=')
 
-# Bind the source once. The guard must run before any user name enters scope.
-private int parse_unpack(Token[] tokens, int index, Node[] statements):
-    string[] names = []
-    int pos = index + 2
+private int parse_unpack_names(Token[] tokens, int opening, string[] names):
+    int pos = opening + 1
     while (true):
         Token name = tokens[pos]
         if (name.kind != 'IDENTIFIER'):
@@ -848,28 +846,36 @@ private int parse_unpack(Token[] tokens, int index, Node[] statements):
         if (!token_is(tokens[pos], 'SYMBOL', ',')):
             break
         pos += 1
-    pos = expect_symbol(tokens, pos, ')')
-    pos = expect_symbol(tokens, pos, '=')
-    ParseResult value = parse_expression(tokens, pos)
-    string count = names.length().to_string()
-    if (value.node.kind == 'Array' && value.node.children.length() != names.length()):
-        throw diagnostic_at(token_diagnostic_location(tokens[index]), 'unpacking expected ' + count + ' values, got ' + value.node.children.length().to_string())
+    return expect_symbol(tokens, pos, ')')
 
-    string temp = '$unpack' + index.to_string()
-    string location = token_diagnostic_location(tokens[index])
+# The source is already bound once, either as a temporary or as a loop item.
+private void append_unpack_bindings(Node[] statements, string[] names, string temp, Token keyword):
+    string count = names.length().to_string()
+    string location = token_diagnostic_location(keyword)
     Node origin = Node('SourceLocation', location, [])
     Node source = Node('Identifier', temp, [origin])
-    statements.push(Node('VarDecl', '? ' + temp, [value.node, origin]))
     Node expected = Node('Int', count, [])
     Node size = Node('Call', '$unpack_size', [source, expected])
     Node mismatch = Node('Binary', '!=', [size, expected])
     Node error = Node('String', 'unpacking expected ' + count + ' values', [])
     statements.push(Node('If', location, [mismatch, Node('Throw', '', [error])]))
 
-    string prefix = tokens[index].value == 'const' ? 'const ? ' : '? '
+    string prefix = keyword.value == 'const' ? 'const ? ' : '? '
     for (int i : range(names.length())):
         Node item = Node('Call', '$unpack_item', [source, Node('Int', i.to_string(), [])])
         statements.push(Node('VarDecl', prefix + names[i], [item, origin]))
+
+private int parse_unpack(Token[] tokens, int index, Node[] statements):
+    string[] names = []
+    int pos = parse_unpack_names(tokens, index + 1, names)
+    pos = expect_symbol(tokens, pos, '=')
+    ParseResult value = parse_expression(tokens, pos)
+    string location = token_diagnostic_location(tokens[index])
+    if (value.node.kind == 'Array' && value.node.children.length() != names.length()):
+        throw diagnostic_at(location, 'unpacking expected ' + names.length().to_string() + ' values, got ' + value.node.children.length().to_string())
+    string temp = '$unpack' + index.to_string()
+    statements.push(Node('VarDecl', '? ' + temp, [value.node, Node('SourceLocation', location, [])]))
+    append_unpack_bindings(statements, names, temp, tokens[index])
     return value.next_index
 
 ParseNodesResult parse_block(Token[] tokens, int index):
@@ -1006,38 +1012,29 @@ ParseResult parse_for_each_statement(Token[] tokens, int index):
     int current = index + 1
     current = expect_symbol(tokens, current, '(')
 
+    Token keyword = tokens[current]
+    bool is_const = token_is(keyword, 'KEYWORD', 'const')
+    bool is_var = token_is(keyword, 'IDENTIFIER', 'var') && (tokens[current + 1].kind == 'IDENTIFIER' || token_is(tokens[current + 1], 'SYMBOL', '('))
+    if (is_const || is_var):
+        current += 1
     string binding = ''
-    bool is_const = token_is(token_at(tokens, current), 'KEYWORD', 'const')
-    if (is_const):
-        current += 1
-    Token first = token_at(tokens, current)
-    if (is_const):
-        int const_binding_end = type_end(tokens, current)
-        if (const_binding_end >= tokens.length()):
-            throw parser_error(first, 'expected typed const foreach binding')
-        if (token_at(tokens, const_binding_end).kind != 'IDENTIFIER'):
-            throw parser_error(first, 'expected typed const foreach binding')
-    if (first.kind == 'KEYWORD' || first.kind == 'IDENTIFIER'):
-        int after_type = type_end(tokens, current)
-        if (after_type < tokens.length() && token_at(tokens, after_type).kind == 'IDENTIFIER'):
-            BindingParseResult typed_binding = parse_typed_binding(tokens, current)
-            binding = typed_binding.binding
-            current = typed_binding.next_index
-        else:
-            Token name_token = token_at(tokens, current)
-            if (name_token.kind != 'IDENTIFIER'):
-                throw parser_error(name_token, 'expected loop binding')
-            binding = name_token.value
-            current += 1
+    string[] names = []
+    string temp = ''
+    if ((is_const || is_var) && token_is(tokens[current], 'SYMBOL', '(') && !tuple_binding_starts(tokens, current)):
+        current = parse_unpack_names(tokens, current, names)
+        temp = '$unpack' + index.to_string()
+        binding = '? ' + temp
     else:
-        Token name_token = token_at(tokens, current)
-        if (name_token.kind != 'IDENTIFIER'):
-            throw parser_error(name_token, 'expected loop binding')
-        binding = name_token.value
-        current += 1
-
-    if (is_const):
-        binding = 'const ' + binding
+        Token first = tokens[current]
+        if (first.kind == 'IDENTIFIER' && (is_var || token_is(tokens[current + 1], 'SYMBOL', ':') || token_is(tokens[current + 1], 'KEYWORD', 'in'))):
+            binding = '? ' + first.value
+            current += 1
+        else:
+            BindingParseResult typed = parse_typed_binding(tokens, current)
+            binding = typed.binding
+            current = typed.next_index
+        if (is_const):
+            binding = 'const ' + binding
 
     Token separator = token_at(tokens, current)
     if (token_is(separator, 'SYMBOL', ':') || token_is(separator, 'KEYWORD', 'in')):
@@ -1045,6 +1042,8 @@ ParseResult parse_for_each_statement(Token[] tokens, int index):
     else:
         throw parser_error(separator, 'expected : or in')
     ParseResult iterable = parse_expression(tokens, current)
+    if (iterable.node.kind == 'Array' && iterable.node.children.is_empty() && (binding.starts_with('? ') || binding.starts_with('const ? '))):
+        throw diagnostic_at(token_diagnostic_location(tokens[current]), 'cannot infer foreach element type from an empty array')
     current = expect_symbol(tokens, iterable.next_index, ')')
     ParseNodesResult body = ParseNodesResult([], current)
     if (token_is(token_at(tokens, current), 'SYMBOL', ':')):
@@ -1057,6 +1056,8 @@ ParseResult parse_for_each_statement(Token[] tokens, int index):
         throw parser_error(token_at(tokens, current), 'expected foreach body')
 
     Node[] children = [iterable.node]
+    if (!names.is_empty()):
+        append_unpack_bindings(children, names, temp, keyword)
     for (Node statement in body.nodes):
         children.push(statement)
     return ParseResult(Node('ForEach', binding, children), body.next_index)

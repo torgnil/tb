@@ -2298,6 +2298,22 @@ private BindingIR local_binding_hint(Node node, BindingIR[] bindings, Node[] dec
             return BindingIR(binding.type_name == '?' ? hint : 'const ' + hint, binding.name)
     return binding
 
+private BindingIR foreach_binding_hint(Node node, BindingIR[] bindings, Node[] declarations):
+    BindingIR binding = ir_parse_binding_decl(node.value)
+    if (binding.type_name != '?' && binding.type_name != 'const ?'):
+        return binding
+    string source = callback_expression_type(node.children[0], bindings, declarations)
+    string item = ''
+    if (source.ends_with('[]')):
+        item = array_item_type(source)
+    else if (source.starts_with('set<')):
+        item = set_item_type(source)
+    else if (source.starts_with('map<')):
+        item = map_key_type(source)
+    if (item == ''):
+        return binding
+    return BindingIR(binding.type_name == '?' ? item : 'const ' + item, binding.name)
+
 # Resolve the receiver in the lexical environment used for callback captures.
 private string callback_expression_type(Node node, BindingIR[] bindings, Node[] declarations):
     string known = const_type_of_expression(node, bindings, declarations)
@@ -3391,7 +3407,7 @@ SubmitScopedRewrite rewrite_submit_statement(Node node, string[] used_names, int
     if (node.kind == 'ForEach' && node.children.length() > 0):
         SubmitScopedRewrite iterable = rewrite_submit_expression(node.children[0], used_names, next_index, functions, bindings, include_submit, false)
         BindingIR[] body_bindings = const_copy_bindings(bindings)
-        body_bindings.push(ir_parse_binding_decl(node.value))
+        body_bindings.push(foreach_binding_hint(node, bindings, functions))
         SubmitScopedListRewrite body = rewrite_submit_statement_list(tail_nodes(node.children, 1), iterable.used_names, iterable.next_index, functions, body_bindings, include_submit)
         Node[] children = [iterable.node]
         children = append_nodes(children, body.nodes)
@@ -5154,7 +5170,8 @@ LinearIRListResult lower_linear_statement_list_ir_from(Node[] nodes, int start, 
     if (node.kind == 'ForEach' && LOWER_DIRECT_RANGE_FOREACH):
         Node range_call_node = node.children[0]
         BindingIR iterator = ir_parse_binding_decl(node.value)
-        if ((iterator.type_name == 'int' || iterator.type_name == 'const int') && range_call_node.kind == 'Call' && range_call_node.value == 'range' && (range_call_node.children.length() == 1 || range_call_node.children.length() == 2)):
+        bool int_iterator = iterator.type_name == 'int' || iterator.type_name == 'const int' || iterator.type_name == '?' || iterator.type_name == 'const ?'
+        if (int_iterator && range_call_node.kind == 'Call' && range_call_node.value == 'range' && (range_call_node.children.length() == 1 || range_call_node.children.length() == 2)):
             Node lower_bound = Node('Int', '0', [])
             Node upper_bound = range_call_node.children[0]
             if (range_call_node.children.length() == 2):
@@ -5196,7 +5213,7 @@ LinearIRListResult lower_linear_statement_list_ir_from(Node[] nodes, int start, 
             instructions.push(LinearInstruction('label', '', '', '', end_label, []))
             instructions = append_instructions(instructions, rest.instructions)
             return LinearIRListResult(instructions, rest.next_temp, rest.next_label)
-        if ((iterator.type_name == 'int' || iterator.type_name == 'const int') && range_call_node.kind == 'Call' && range_call_node.value == 'range' && range_call_node.children.length() == 3):
+        if (int_iterator && range_call_node.kind == 'Call' && range_call_node.value == 'range' && range_call_node.children.length() == 3):
             TempIRResult first = lower_linear_value_ir(range_call_node.children[0], next_temp)
             TempIRResult last = lower_linear_value_ir(range_call_node.children[1], first.next_temp)
             TempIRResult step = lower_linear_value_ir(range_call_node.children[2], last.next_temp)
@@ -5925,7 +5942,7 @@ void validate_const_statement(Node node, BindingIR[] bindings, string[] function
         if (node.children.length() > 0):
             validate_const_expression(node.children[0], bindings, function_names, record_nodes)
         BindingIR[] body_bindings = const_copy_bindings(bindings)
-        body_bindings.push(ir_parse_binding_decl(node.value))
+        body_bindings.push(foreach_binding_hint(node, bindings, record_nodes))
         for (Node child : tail_nodes(node.children, 1)):
             validate_const_statement(child, body_bindings, function_names, record_nodes)
         return
