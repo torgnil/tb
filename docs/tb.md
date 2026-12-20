@@ -621,7 +621,14 @@ relative to that directory.
 - `future.is_done()` returns whether the task has completed without blocking.
 - `future.wait_for(milliseconds)` waits for the requested timeout using the system wall clock and returns whether the task completed; clock adjustments can affect the elapsed duration. It does not consume the result; call `await()` afterward. Nonpositive durations only check the current completion state. Avoid pool dependency deadlocks: tasks must not all block waiting for work queued to the same fixed-size pool.
 - String task arguments and results share immutable managed values across workers; repeated awaits preserve the result. Literals and borrowed string parameters forwarded through helpers are copied into a managed value before submission retains them. Some managed bindings may also be copied at this boundary; owned string temporaries keep their existing path. Internal string reference counts, character caching, runtime counters, and native memoization tables for `cached` functions are synchronized. The scoped audit and concurrency/lifetime checks cover these runtime paths on macOS arm64; they do not establish safety for arbitrary user code or foreign libraries. User globals and mutable containers, including accesses made inside cached function bodies, are not synchronized.
-- `int[]`, `bool[]`, `string[]`, `int[][]`, and `bool[][]` arguments cross the queue as snapshots. Named `int` and `bool` workers may accept `bool[]`; named `bool` workers may also accept `int[]` or `int[][]`. Nested integer and boolean grid snapshots copy the outer array and each row before the task is queued, so later caller mutation cannot change the worker input. Array task arguments are released after success or failure. For a `string[]` worker that returns its input, the future takes ownership of that exact snapshot. `int[]`, `int[][]`, and `string[]` results are retained by their futures and each `await()` returns a fresh snapshot. Records, maps, sets, priority queues, files, pools, futures, and closures cannot yet be returned or otherwise passed across a task boundary.
+- For the worker signatures above, arrays and grids of `int`, `bool` and
+  `string` cross the queue as snapshots. Submission copies the outer grid and
+  each row before queuing the task. Later caller mutations cannot change the
+  worker input. The runtime releases array arguments after success or failure.
+  When a `string[]` worker returns its input, the future takes ownership of that
+  snapshot. Each `await()` returns a fresh copy of the array or grid result.
+  Records, maps, sets, queues, files, pools, futures and closures cannot be
+  passed as task arguments or returned as task results.
 - Multiple workers may await the same initialized, read-only future binding.
   Keep the binding alive and unchanged until all readers finish. For
   array and grid results, the future keeps its completed result

@@ -2,6 +2,46 @@
 
 All notable changes to tb will be documented in this file.
 
+## [0.7.0] - 2026-12-20
+
+### Added
+- Public top-level function overloads for direct and UFCS calls, labeled
+  `break` and `continue`, and read-only map and set captures in local functions.
+- FIFO queues for integers and records, two-dimensional record arrays,
+  array `extend()` and `+=`, and value equality for `int[]` and `int[][]`.
+- Short-circuiting `all()` and `any()` predicates, more operations on record
+  arrays and grids, and in-place reversal of the row order in grids. Integer and string
+  arrays can now produce boolean arrays with `flat_map()`.
+- Record keys in maps, `get_or_insert()`, sets of integer arrays, and
+  `map<int, set<int>>` for adjacency lists.
+- Integer `to_hex()` and `to_oct()`, plus `floor()` and `ceil()` on `num`.
+- More thread-pool worker signatures, including mixed grid inputs and
+  boolean array, boolean grid and string grid results. Each `await()`
+  returns an independent copy of an array or grid result.
+- File modification and optional creation timestamps with `file_times()`,
+  NUL-delimited process output with `run_process_nul()`, and sprite sheet
+  drawing with `raylib.DrawTextureRegion()`.
+- JSON Lines output from the fixture verifier with `--jsonl`.
+
+### Changed
+- Priority queues use a binary heap. Named comparators also work with
+  `create_prio_q(values, comparator)`.
+- Cached functions support multiple integer arguments, integer-field record
+  keys and `set<int>` results. Each function caches up to 65,536 entries.
+- `print()`, `to_string()` and string concatenation share formatting for
+  supported values. Collection growth and string operations do less copying.
+
+### Fixed
+- More compiler errors identify the original source line and column.
+  Invalid raylib argument counts and types now fail before LLVM generation.
+- Map membership checks now handle string literals correctly.
+- Fixed lifetime issues with shared futures and concurrent waiters, and
+  released more temporary values when calls throw.
+- File reads report buffer growth failures instead of returning partial data.
+  Integer remainder by zero now reports an error before aborting.
+
+See the [language reference](docs/tb.md) for supported types and examples.
+
 ## [0.6.0] - 2026-12-03
 
 ### Added

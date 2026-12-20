@@ -11,7 +11,8 @@ Current highlights:
 - native code generation through LLVM IR
 - working self-hosted compiler build path
 - core language support for strings, arrays, records, enums, maps, sets, slices, and exceptions
-- generic records, typed map entry snapshots, and array callbacks with inferred parameter types
+- public function overloads, labeled loops, and array callbacks with inferred parameter types
+- generic records, record map keys, FIFO queues, and heap-backed priority queues
 - explicit thread pools and futures for the task types described in the
   [language reference](docs/tb.md)
 - built-in foreign module support for `raylib`
@@ -43,7 +44,7 @@ path/to/program
 `tb` writes the executable beside the source, without the `.tb` extension.
 Use `-o` to choose an output path, for example
 `tb path/to/program.tb -o ./program -O2`. Native builds require `clang` and
-platform headers from Apple's command line developer tools. Required tb thread
+platform headers from Apple's command line developer tools. Required tb
 runtime sources are compiled and linked automatically.
 
 To generate LLVM IR without linking:
@@ -82,7 +83,7 @@ TB_BOOTSTRAP_SHA256='<expected-sha256>' ./build_tb.sh
 
 Check the compiler version with `bin/tb --version`. Builds embed the version
 and default to `dev`. For a release or Homebrew source build, specify the
-version once at build time, for example `TB_VERSION=0.6.0 ./build_tb.sh`.
+version once at build time, for example `TB_VERSION=0.7.0 ./build_tb.sh`.
 `TB_VERSION` sets the version reported by the compiler being built; it does not
 select the bootstrap seed. A release build uses the previously pinned seed.
 After publishing a release, advance the seed pin on the next development branch.
@@ -181,11 +182,11 @@ produce no LLVM file. Successful runtime fixtures also require Clang.
 - Backend string allocation churn is still high even after the major memory improvements
 - User globals and mutable containers are not synchronized when accessed by
   worker tasks. Use explicit coordination for shared mutable state.
-- Only top-level named workers with the documented argument and result types
-  may cross a task boundary. Submission and general allocation failures are
-  not handled uniformly. A nonlocal exception can skip cleanup in intervening
-  function frames and leak managed values or other owned resources; catch inside
-  the function that owns resources when cleanup matters.
+- Thread pools accept top-level named workers and inline lambdas with the
+  [documented signatures and captures](docs/tb.md). Submission and allocation
+  failures are handled differently. A nonlocal exception can skip cleanup
+  in intervening function frames. Catch exceptions in the function that owns
+  the resources when cleanup matters.
 - Do not start tasks from global initializers when they may read globals that
   have not finished initializing. Initialize shared state and start work from
   `main`.
@@ -193,8 +194,7 @@ produce no LLVM file. Successful runtime fixtures also require Clang.
   the same pool. `wait_for` uses the system wall clock, which can change.
 - The self-hosted compiler does not make output generation transactional. Some
   failures while resolving foreign-module build metadata can leave generated
-  LLVM in the requested output path. `open`, `write_line`, and `close` also do
-  not consistently report file output failures.
+  LLVM in the requested output path.
 - Foreign modules such as raylib require their external dependencies; set
   `TB_RAYLIB_ROOT` to a raylib installation when compiling programs that import
   it.
