@@ -60,10 +60,34 @@ Token token_at(Token[] tokens, int index):
 bool token_is(Token token, string kind, string value):
     return token.kind == kind && token.value == value
 
+# Tuple shapes are interned per compilation. The dollar sign is not a source identifier character.
+string[] TUPLE_SHAPES = []
+
+string tuple_type_name(string[] types):
+    string shape = join_type_strings(types, '|')
+    int i = TUPLE_SHAPES.index_of(shape)
+    if (i < 0):
+        i = TUPLE_SHAPES.length()
+        TUPLE_SHAPES.push(shape)
+    return 'Tuple$' + i.to_string()
+
+private bool tuple_binding_starts(Token[] tokens, int index):
+    int depth = 1
+    int i = index + 1
+    while (i < tokens.length() && depth > 0):
+        if (token_is(tokens[i], 'SYMBOL', '(')):
+            depth += 1
+        else if (token_is(tokens[i], 'SYMBOL', ')')):
+            depth -= 1
+        i += 1
+    return i < tokens.length() && tokens[i].kind == 'IDENTIFIER'
+
 bool could_start_type(Token[] tokens, int index):
     if (index >= tokens.length()):
         return false
     Token token = token_at(tokens, index)
+    if (token_is(token, 'SYMBOL', '(')):
+        return tuple_binding_starts(tokens, index)
     if (token.kind != 'KEYWORD' && token.kind != 'IDENTIFIER'):
         return false
     if (token.kind == 'KEYWORD'):
@@ -265,6 +289,14 @@ ParseResult parse_primary(Token[] tokens, int index):
         return ParseResult(Node('Set', '', items), current)
     if (token_is(token, 'SYMBOL', '(')):
         ParseResult inner = parse_expression(tokens, index + 1)
+        if (token_is(token_at(tokens, inner.next_index), 'SYMBOL', ',')):
+            Node[] items = [locate_argument_literal(inner.node, tokens[index + 1])]
+            int pos = inner.next_index
+            while (token_is(token_at(tokens, pos), 'SYMBOL', ',')):
+                ParseResult item = parse_expression(tokens, pos + 1)
+                items.push(item.node)
+                pos = item.next_index
+            return ParseResult(Node('Call', '$tuple', items), expect_symbol(tokens, pos, ')'))
         int current = expect_symbol(tokens, inner.next_index, ')')
         return ParseResult(inner.node, current)
 
@@ -505,6 +537,21 @@ ParseResult parse_expression(Token[] tokens, int index):
 
 TypeParseResult parse_type_info(Token[] tokens, int index):
     Token token = token_at(tokens, index)
+    if (token_is(token, 'SYMBOL', '(')):
+        string[] types = []
+        int pos = index + 1
+        while (true):
+            TypeParseResult part = parse_type_info(tokens, pos)
+            if (part.value == 'void' || part.value == 'var' || part.pending_closers != 0):
+                throw parser_error(tokens[pos], 'expected tuple element type')
+            types.push(part.value)
+            pos = part.next_index
+            if (!token_is(tokens[pos], 'SYMBOL', ',')):
+                break
+            pos += 1
+        if (types.length() < 2):
+            throw parser_error(token, 'tuple types require at least two elements')
+        return TypeParseResult(tuple_type_name(types), expect_symbol(tokens, pos, ')'), 0)
     if (token.kind != 'KEYWORD' && token.kind != 'IDENTIFIER'):
         throw parser_error(token, 'expected type')
 
@@ -838,7 +885,7 @@ ParseResult parse_for_clause_statement(Token[] tokens, int index):
     Token token = token_at(tokens, index)
     if (starts_inferred_binding(tokens, index)):
         return parse_variable_declaration(tokens, index)
-    if (token_is(token, 'KEYWORD', 'const') || token.kind == 'KEYWORD' || token.kind == 'IDENTIFIER'):
+    if (token_is(token, 'SYMBOL', '(') || token.kind == 'KEYWORD' || token.kind == 'IDENTIFIER'):
         int type_index = index
         if (token_is(token, 'KEYWORD', 'const')):
             type_index = index + 1
@@ -1226,7 +1273,7 @@ ParseResult parse_statement(Token[] tokens, int index):
         return parse_function_declaration(tokens, index + 1, true, false)
     if (starts_inferred_binding(tokens, index)):
         return parse_variable_declaration(tokens, index)
-    if (token_is(token, 'KEYWORD', 'const') || token.kind == 'KEYWORD' || token.kind == 'IDENTIFIER'):
+    if (token_is(token, 'SYMBOL', '(') || token.kind == 'KEYWORD' || token.kind == 'IDENTIFIER'):
         int type_index = index
         if (token_is(token, 'KEYWORD', 'const')):
             type_index = index + 1

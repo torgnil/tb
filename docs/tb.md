@@ -322,6 +322,31 @@ captures resolve to the nearest binding visible when submission occurs.
   A record constructor may share a name with a mutating builtin, such as `record pop(bool[] flags);`; passing a const array to that constructor is accepted and the record receives its normal array snapshot. The collision does not affect UFCS dispatch: `flags.pop()` and `words.pop()` still remove and return the last boolean or string, while `pop(flags)` constructs the record. A user-defined function named `pop` keeps its normal precedence.
   By convention, fixed configuration values and named constants use `UPPER_CASE`.
 
+- Typed tuples and multiple return values
+
+  A tuple groups two or more values in order. A function can return both
+  answers in one call. Access the elements with `item1`, `item2` and so on.
+
+  ```tb
+  (int, int) solve(string[] lines):
+      int[] values = lines.map(line -> line.to_int())
+      return (values.sum(), values.product())
+
+  int main():
+      const answers = solve(['2', '3'])
+      print(answers.item1)  # 5
+      print(answers.item2)  # 6
+      print(answers)        # (5, 6)
+      return 0
+  ```
+
+  The number, order and types of the elements must match. For example,
+  `(string, int) entry = ('red', 3)` can be passed to a parameter declared
+  as `(string, int) entry`. Each expression in a tuple literal must have a
+  known type. Bind an empty array to a typed local before using it as an
+  element. Parentheses around a single expression still group that expression.
+  Tuples use the same storage and ownership rules as records.
+
 - Record declaration (example):
 
   `record Point(int x, int y);`

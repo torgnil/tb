@@ -2185,7 +2185,7 @@ string value_diagnostic_location(LinearInstruction[] current, LinearInstruction[
         return value.args[1]
     if ((value.detail == 'index' || value.detail == 'array') && !value.args.is_empty()):
         return value_diagnostic_location(current, prior, value.args[0])
-    if (value.detail == 'field' && value.args.length() > 1):
+    if (value.args.length() > 1 && (value.detail == 'field' || (value.detail == 'call' && value.args[0].starts_with('Tuple$')))):
         return value_diagnostic_location(current, prior, value.args[1])
     return ''
 
@@ -2924,6 +2924,8 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
         string result_type = lookup_cached_field_type(TYPE_IR_FIELD_TYPE_CACHE_KEYS, TYPE_IR_FIELD_TYPE_CACHE_VALUES, record_name, op.args[0])
         if (result_type == 'unknown'):
             result_type = lookup_indexed_record_field_type(field_types, record_name, op.args[0])
+            if (result_type == 'unknown' && record_name.starts_with('Tuple$')):
+                throw diagnostic_at(value_diagnostic_location(current, prior, op.args[1]), 'tuple ' + tuple_display_type(record_name) + ' has no field ' + op.args[0])
             TYPE_IR_FIELD_TYPE_CACHE_KEYS.push(record_name + '.' + op.args[0])
             TYPE_IR_FIELD_TYPE_CACHE_VALUES.push(result_type)
         return refined_value_op(op, result_type, refine_ownership_mode(op, result_type))
@@ -3708,6 +3710,47 @@ private LinearInstruction resolve_overload(LinearInstruction op, FunctionSigIR[]
     args[0] = selected
     return LinearInstruction(op.kind, op.lhs, op.result_type, op.ownership_mode, 'call', args)
 
+private RecordDeclIR tuple_record(int index):
+    string[] fields = []
+    string[] types = TUPLE_SHAPES[index].split('|')
+    for (int i : range(types.length())):
+        fields.push('field ' + types[i] + ' item' + (i + 1).to_string())
+    return RecordDeclIR('record Tuple$' + index.to_string(), fields)
+
+string tuple_display_type(string name):
+    if (!name.starts_with('Tuple$') || name.ends_with('[]')):
+        return name
+    string[] parts = []
+    for (string part : TUPLE_SHAPES[name.substring(6).to_int()].split('|')):
+        parts.push(tuple_display_type(part))
+    return '(' + parts.join(', ') + ')'
+
+private void check_tuple_type(string expected, string actual, string location):
+    if (TUPLE_SHAPES.is_empty()):
+        return
+    expected = normalize_llvm_type_name(expected)
+    actual = normalize_llvm_type_name(actual)
+    if (expected != actual && (expected.starts_with('Tuple$') || actual.starts_with('Tuple$'))):
+        throw diagnostic_at(location, 'expected ' + tuple_display_type(expected) + ', got ' + tuple_display_type(actual))
+
+# Literals can introduce a shape even when no signature mentions it.
+private LinearInstruction refine_tuple_literal(LinearInstruction op, string[] temp_types, RecordFieldIR[] fields, map<string, string> field_types, string[] names):
+    string[] types = []
+    for (int i = 1; i < op.args.length(); i++):
+        string part = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[i]))
+        if (part == 'void' || part == 'unknown' || part == '' || is_untyped_array_shape(part)):
+            throw 'cannot infer tuple element ' + i.to_string()
+        types.push(part)
+    string name = tuple_type_name(types)
+    if (!record_type_exists(names, name)):
+        names.push(name)
+        for (RecordFieldIR field : collect_record_fields([tuple_record(name.substring(6).to_int())])):
+            fields.push(field)
+            field_types[name + '.' + field.field_name] = field.field_type
+    string[] args = clone_instruction_args(op.args)
+    args[0] = name
+    return LinearInstruction(op.kind, op.lhs, op.result_type, op.ownership_mode, op.detail, args)
+
 RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, BindingIR[] bindings, FunctionSigIR[] functions, RecordFieldIR[] record_fields, map<string, string> field_types, string[] record_names, EnumTypeIR[] enum_types, LinearInstruction[] prior_instructions, string[] temp_types, bool regex_imported):
 
     bool has_integer_enum = false
@@ -3719,6 +3762,8 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
     int op_index = 0
     while (op_index < instructions.length()):
         LinearInstruction op = instructions[op_index]
+        if (op.detail == 'call' && !op.args.is_empty() && op.args[0] == '$tuple'):
+            op = refine_tuple_literal(op, temp_types, record_fields, field_types, record_names)
         if (op.kind == 'value' && op.detail == 'range-step-count'):
             if (op.args.length() != 3):
                 throw 'internal stepped range count requires three bounds'
@@ -3996,6 +4041,7 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                 string binding_location = current.args.length() > 1 ? current.args[1].substring(0) : ''
                 string value_type = lookup_temp_type_slot(temp_types, current.args[0])
                 validate_record_container_binding_type(binding.type_name, record_names, binding_location)
+                check_tuple_type(binding.type_name, value_type, binding_location)
                 validate_future_binding_type(binding.name, binding.type_name, value_type, binding_location)
                 if (value_type == 'unknown' && binding.type_name.starts_with('set<')):
                     block_refined = set_temp_type(block_refined, current.args[0], binding.type_name)
@@ -4130,6 +4176,7 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
             if (!current.args.is_empty()):
                 string binding_location = current.args.length() > 1 ? current.args[1].substring(0) : ''
                 string value_type = lookup_temp_type_slot(temp_types, current.args[0])
+                check_tuple_type(binding_type, value_type, binding_location)
                 validate_future_binding_type(current.detail, binding_type, value_type, binding_location)
                 if (value_type == 'unknown' && binding_type.starts_with('set<')):
                     block_refined = set_temp_type(block_refined, current.args[0], binding_type)
@@ -4263,6 +4310,15 @@ ParsedFunction refine_function(ParsedFunction function_ir, BindingIR[] globals, 
         RefineInstructionsResult refined_result = refine_instructions(block.instructions, bindings, functions, record_fields, field_types, record_names, enum_types, prior_instructions, temp_types, regex_imported)
         BlockIR refined_block = BlockIR(block.label.substring(0), refined_result.instructions, clone_terminator_ir(block.terminator))
         temp_types = refined_result.temp_types
+        if (!TUPLE_SHAPES.is_empty() && (refined_block.terminator.kind == 'return' || refined_block.terminator.kind == 'return_owned')):
+            string returned = 'void'
+            if (!refined_block.terminator.args.is_empty()):
+                returned = lookup_temp_type_slot(temp_types, refined_block.terminator.args[0])
+            if (normalized_return_type != returned):
+                string location = ''
+                if (!refined_block.terminator.args.is_empty()):
+                    location = value_diagnostic_location(refined_block.instructions, prior_instructions, refined_block.terminator.args[0])
+                check_tuple_type(normalized_return_type, returned, location)
         if (function_ir.name.starts_with('__tb.predicate.') && refined_block.terminator.kind == 'return'):
             string result = 'void'
             if (refined_block.terminator.args.length() == 1):
@@ -4674,6 +4730,9 @@ GlobalDeclIR[] bind_global_private_functions(GlobalDeclIR[] globals, ParsedFunct
     return bound
 
 ProgramIR refine_program_ir_with_regex(ProgramIR program, bool regex_imported):
+    int declared_shapes = TUPLE_SHAPES.length()
+    for (int i : range(declared_shapes)):
+        program.records.push(tuple_record(i))
     BindingIR[] unnormalized_globals = collect_global_bindings(program.globals)
     string[] record_names = collect_declared_record_names(program.records)
     validate_queue_types(program, record_names)
@@ -4752,6 +4811,7 @@ ProgramIR refine_program_ir_with_regex(ProgramIR program, bool regex_imported):
             refined_global = GlobalDeclIR(refined_global.header, set_temp_type(refined_global.instructions, global_decl.value_name, normalized_global_type), refined_global.value_name, refined_global.module_id, refined_global.diagnostic_location)
         else if (is_untyped_array_shape(value_type) && normalized_global_type.ends_with('[]')):
             refined_global = GlobalDeclIR(refined_global.header, set_temp_type(refined_global.instructions, global_decl.value_name, normalized_global_type), refined_global.value_name, refined_global.module_id, refined_global.diagnostic_location)
+        check_tuple_type(binding.type_name, value_type, global_decl.diagnostic_location)
         validate_native_array_binding_type(binding.name, binding.type_name, lookup_temp_type(refined_global.instructions, global_decl.value_name), enum_types, global_decl.diagnostic_location)
         refined_globals.push(refined_global)
         int global_op_index = 0
@@ -4762,6 +4822,11 @@ ProgramIR refine_program_ir_with_regex(ProgramIR program, bool regex_imported):
     ParsedFunction[] refined_functions = []
     for (ParsedFunction function_ir in program.functions):
         refined_functions.push(refine_function(function_ir, globals, functions, record_fields, field_types, record_names, enum_types, regex_imported))
+    for (int i : range(declared_shapes, TUPLE_SHAPES.length())):
+        if (normalize_records):
+            records.push(tuple_record(i))
+        else:
+            program.records.push(tuple_record(i))
     if (normalize_records):
         return ProgramIR(program.imports, refined_globals, records, program.enums, refined_functions)
     return ProgramIR(program.imports, refined_globals, program.records, program.enums, refined_functions)
