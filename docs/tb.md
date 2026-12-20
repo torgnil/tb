@@ -1225,6 +1225,24 @@ Core IO and string helpers
   - The exact path `/dev/stderr` writes to inherited standard error, including when redirected to a file or pipe. It preserves existing output and leaves the stream open for subsequent writes.
   - Opening, writing, or closing failures raise `write_all: unable to write <path>`; an uncaught failure prints that message and exits with status 1.
   - It borrows both strings, accepts const string bindings, and supports UFCS as `path.write_all(text)`. A user-defined function named `write_all` takes precedence over the builtin.
+  - For a small versioned save with a single writer, put a format name and
+    version on the first line. Use one line per integer field. Write a
+    temporary file alongside the save so a failed write leaves the previous
+    save intact. A failed operation can leave the temporary file behind.
+
+    ```tb
+    void save_progress(string path, int wave, int stone):
+        string[] fields = ['progress 2', wave.to_string(), stone.to_string()]
+        string pending = path + '.tmp'
+        pending.write_all(fields.join('\n'))
+        rename_path(pending, path)
+    ```
+
+    On load, use `read_lines(path)` and check both the header and field count
+    before indexing. For example, if version 1 stored only the wave, supply
+    a default stone count for that version. Reject unknown versions. Convert
+    fields with `to_int()` and check their ranges before replacing live state.
+    This format requires escaping if text fields can contain newlines.
 
 - append_all(path: string, text: string) -> void
   - Append `text` to `path` at runtime without adding a newline. Create the file when it does not exist. Empty text leaves existing contents unchanged and creates an empty file when needed.
