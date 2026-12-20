@@ -347,6 +347,27 @@ captures resolve to the nearest binding visible when submission occurs.
   element. Parentheses around a single expression still group that expression.
   Tuples use the same storage and ownership rules as records.
 
+- Unpacking local declarations
+
+  ```tb
+  const (total, product) = solve(['2', '3'])
+  var (left, right) = [10, 20]
+  left += 1
+  const (key, value) = counts.entries()[0]
+  ```
+
+  Use distinct names inside the parentheses. Each name gets the type of its
+  element. Use `const` for read-only bindings or `var` for mutable ones.
+  Tuples and arrays unpack in order. Records unpack in field declaration
+  order, so a map entry yields its key followed by its value.
+
+  The initializer runs once, before any of the new names enter scope.
+  The number of values must match exactly. A mismatch in a tuple, record
+  or array literal is a compile-time error. Other arrays are checked at
+  runtime before binding any elements. For example, unpacking three values
+  into two names throws `unpacking expected 2 values`. Patterns are flat
+  and supported in local declarations only.
+
 - Record declaration (example):
 
   `record Point(int x, int y);`

@@ -3751,6 +3751,30 @@ private LinearInstruction refine_tuple_literal(LinearInstruction op, string[] te
     args[0] = name
     return LinearInstruction(op.kind, op.lhs, op.result_type, op.ownership_mode, op.detail, args)
 
+# Resolve generated projections after the initializer's type is known.
+private LinearInstruction refine_unpack(LinearInstruction op, string[] temp_types, RecordFieldIR[] fields, string[] names, LinearInstruction[] current):
+    string source = op.args[1]
+    string type_name = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, source))
+    bool size = op.args[0] == '$unpack_size'
+    if (type_name.ends_with('[]')):
+        if (size):
+            return LinearInstruction('value', op.lhs, 'int', 'plain', 'method-call', ['length', source])
+        return LinearInstruction('value', op.lhs, 'unknown', 'borrowed', 'index', [source, op.args[2]])
+
+    string location = value_diagnostic_location(current, [], source)
+    if (!record_type_exists(names, type_name)):
+        throw diagnostic_at(location, 'cannot unpack ' + type_name + ', expected a tuple, array or record')
+    int position = lookup_instruction(current, op.args[2]).args[0].to_int()
+    int count = 0
+    for (RecordFieldIR field : fields):
+        if (field.record_name == type_name):
+            if (!size && count == position):
+                return LinearInstruction('value', op.lhs, 'unknown', 'borrowed', 'field', [field.field_name, source])
+            count += 1
+    if (!size || count != position):
+        throw diagnostic_at(location, 'unpacking expected ' + position.to_string() + ' values, got ' + count.to_string())
+    return LinearInstruction('value', op.lhs, 'int', 'plain', 'int', [count.to_string()])
+
 RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, BindingIR[] bindings, FunctionSigIR[] functions, RecordFieldIR[] record_fields, map<string, string> field_types, string[] record_names, EnumTypeIR[] enum_types, LinearInstruction[] prior_instructions, string[] temp_types, bool regex_imported):
 
     bool has_integer_enum = false
@@ -3762,8 +3786,11 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
     int op_index = 0
     while (op_index < instructions.length()):
         LinearInstruction op = instructions[op_index]
-        if (op.detail == 'call' && !op.args.is_empty() && op.args[0] == '$tuple'):
-            op = refine_tuple_literal(op, temp_types, record_fields, field_types, record_names)
+        if (op.detail == 'call' && !op.args.is_empty()):
+            if (op.args[0] == '$tuple'):
+                op = refine_tuple_literal(op, temp_types, record_fields, field_types, record_names)
+            else if (op.args[0] == '$unpack_size' || op.args[0] == '$unpack_item'):
+                op = refine_unpack(op, temp_types, record_fields, record_names, block_refined)
         if (op.kind == 'value' && op.detail == 'range-step-count'):
             if (op.args.length() != 3):
                 throw 'internal stepped range count requires three bounds'

@@ -822,31 +822,72 @@ ParseResult parse_enum_declaration(Token[] tokens, int index):
     current = expect_symbol(tokens, current, '}')
     return ParseResult(Node('EnumDecl', name_token.value, values), current)
 
-ParseNodesResult parse_block(Token[] tokens, int index):
-    if (token_is(token_at(tokens, index), 'SYMBOL', '{')):
-        Node[] statements = []
-        int current = index + 1
-        current = skip_statement_separators(tokens, current)
+private bool starts_unpack(Token[] tokens, int index):
+    Token keyword = tokens[index]
+    if (!token_is(keyword, 'IDENTIFIER', 'var') && !token_is(keyword, 'KEYWORD', 'const')):
+        return false
+    if (!token_is(tokens[index + 1], 'SYMBOL', '(')):
+        return false
+    int pos = index + 2
+    while (pos < tokens.length() && (tokens[pos].kind == 'IDENTIFIER' || token_is(tokens[pos], 'SYMBOL', ','))):
+        pos += 1
+    return pos + 1 < tokens.length() && token_is(tokens[pos], 'SYMBOL', ')') && token_is(tokens[pos + 1], 'SYMBOL', '=')
 
-        while (!token_is(token_at(tokens, current), 'SYMBOL', '}')):
+# Bind the source once. The guard must run before any user name enters scope.
+private int parse_unpack(Token[] tokens, int index, Node[] statements):
+    string[] names = []
+    int pos = index + 2
+    while (true):
+        Token name = tokens[pos]
+        if (name.kind != 'IDENTIFIER'):
+            throw parser_error(name, 'expected unpacking name')
+        if (names.contains(name.value)):
+            throw parser_error(name, 'duplicate unpacking name: ' + name.value)
+        names.push(name.value)
+        pos += 1
+        if (!token_is(tokens[pos], 'SYMBOL', ',')):
+            break
+        pos += 1
+    pos = expect_symbol(tokens, pos, ')')
+    pos = expect_symbol(tokens, pos, '=')
+    ParseResult value = parse_expression(tokens, pos)
+    string count = names.length().to_string()
+    if (value.node.kind == 'Array' && value.node.children.length() != names.length()):
+        throw diagnostic_at(token_diagnostic_location(tokens[index]), 'unpacking expected ' + count + ' values, got ' + value.node.children.length().to_string())
+
+    string temp = '$unpack' + index.to_string()
+    string location = token_diagnostic_location(tokens[index])
+    Node origin = Node('SourceLocation', location, [])
+    Node source = Node('Identifier', temp, [origin])
+    statements.push(Node('VarDecl', '? ' + temp, [value.node, origin]))
+    Node expected = Node('Int', count, [])
+    Node size = Node('Call', '$unpack_size', [source, expected])
+    Node mismatch = Node('Binary', '!=', [size, expected])
+    Node error = Node('String', 'unpacking expected ' + count + ' values', [])
+    statements.push(Node('If', location, [mismatch, Node('Throw', '', [error])]))
+
+    string prefix = tokens[index].value == 'const' ? 'const ? ' : '? '
+    for (int i : range(names.length())):
+        Node item = Node('Call', '$unpack_item', [source, Node('Int', i.to_string(), [])])
+        statements.push(Node('VarDecl', prefix + names[i], [item, origin]))
+    return value.next_index
+
+ParseNodesResult parse_block(Token[] tokens, int index):
+    bool braces = token_is(tokens[index], 'SYMBOL', '{')
+    int current = braces ? index + 1 : expect_kind(tokens, index, 'INDENT')
+    current = skip_statement_separators(tokens, current)
+    Node[] statements = []
+    string end_kind = braces ? 'SYMBOL' : 'DEDENT'
+    string end_value = braces ? '}' : ''
+    while (!token_is(tokens[current], end_kind, end_value)):
+        if (starts_unpack(tokens, current)):
+            current = parse_unpack(tokens, current, statements)
+        else:
             ParseResult statement = parse_statement(tokens, current)
             statements.push(statement.node)
-            current = skip_statement_separators(tokens, statement.next_index)
-
-        current = expect_symbol(tokens, current, '}')
-        return ParseNodesResult(statements, current)
-
-    Node[] statements = []
-    int current = expect_kind(tokens, index, 'INDENT')
-    current = skip_statement_separators(tokens, current)
-
-    while (!token_is(token_at(tokens, current), 'DEDENT', '')):
-        ParseResult statement = parse_statement(tokens, current)
-        statements.push(statement.node)
-        current = skip_statement_separators(tokens, statement.next_index)
-
-    current += 1
-    return ParseNodesResult(statements, current)
+            current = statement.next_index
+        current = skip_statement_separators(tokens, current)
+    return ParseNodesResult(statements, current + 1)
 
 Node wrap_else(Node[] statements):
     return Node('Else', '', statements)
