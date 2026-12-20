@@ -1026,6 +1026,13 @@ a pool whose workers are all blocked on tasks queued to it.
 - Lexer and parser errors include exact line and column. Runtime errors print a diagnostic and exit non-zero when uncaught; the message format depends on the failing operation.
 - The self-hosted compiler writes generated LLVM before resolving all foreign-module build metadata. A later metadata failure can leave LLVM in the requested output path, so output preservation is not guaranteed for every compiler failure.
 - The `raylib` foreign module searches Homebrew roots under `/opt/homebrew/opt/raylib` and `/usr/local/opt/raylib`. Set `TB_RAYLIB_ROOT` to override discovery; the bundle does not include raylib or its external dependencies.
+- `raylib.DrawTextureRegion(texture, sx, sy, sw, sh, x, y, width, height, tint)`
+  draws a rectangular part of a texture scaled to the destination rectangle.
+  All arguments are integers. Source pixels are measured from the top left
+  of the sheet. For example, `raylib.DrawTextureRegion(sheet, 48, 0, 48, 48, 10, 20, 32, 32, raylib.WHITE)`
+  draws the second 48-pixel tile at (10, 20) at 32 by 32 pixels. Invalid handles,
+  out-of-bounds source rectangles and nonpositive sizes draw nothing. The call
+  returns void. Load the sheet once and unload it after the last draw.
 - `raylib.GetCharPressed()` returns the next typed Unicode code point, or `0` when the input queue is empty. Use it for shortcuts based on characters such as `+` and `-` so they follow the active keyboard layout.
 - On macOS, run `TB_RAYLIB_STATIC=1 ./tb.sh program.tb` to link raylib from `lib/libraylib.a` in the selected installation. The executable still uses macOS system frameworks.
 
