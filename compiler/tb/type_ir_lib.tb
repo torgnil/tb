@@ -3979,6 +3979,17 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
         if (current.kind == 'set'):
             BindingIR parsed_binding = ir_parse_binding_decl(current.detail)
             BindingIR binding = normalize_enum_binding(parsed_binding, enum_types)
+            if (binding.type_name == '?' || binding.type_name == 'const ?'):
+                string inferred = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, current.args[0]))
+                if (inferred == '' || inferred == 'unknown' || inferred == 'void' || inferred == '?' || is_untyped_array_shape(inferred)):
+                    string location = current.args.length() > 1 ? current.args[1].substring(0) : ''
+                    throw diagnostic_at(location, 'cannot infer type of ' + ir_source_binding_name(binding.name) + ', specify an explicit type')
+                binding = BindingIR(binding.type_name == '?' ? inferred : 'const ' + inferred, binding.name)
+                int slot = bindings.length() - 1
+                while (slot >= 0 && bindings[slot].name != binding.name):
+                    slot -= 1
+                if (slot >= 0):
+                    bindings[slot] = binding
             if (binding.type_name != parsed_binding.type_name):
                 current = LinearInstruction(current.kind, current.lhs, current.result_type, current.ownership_mode, binding.type_name + ' ' + binding.name, clone_instruction_args(current.args))
             if (!current.args.is_empty()):
@@ -4298,6 +4309,12 @@ ParsedFunction refine_function(ParsedFunction function_ir, BindingIR[] globals, 
         while (block_op_index < refined_block.instructions.length()):
             prior_instructions.push(refined_block.instructions[block_op_index])
             block_op_index += 1
+    # The final segment of bindings holds the resolved function locals.
+    int local_index = 0
+    while (local_index < locals.length()):
+        if (locals[local_index].type_name == '?' || locals[local_index].type_name == 'const ?'):
+            locals[local_index] = bindings[bindings.length() - locals.length() + local_index]
+        local_index += 1
     string normalized_header = normalize_enum_function_header(function_ir.header, enum_types).substring(0)
     ParsedFunction refined_function = resolve_conditional_bindings(ParsedFunction(normalized_header, function_ir.name, function_ir.source_name, function_ir.module_id, function_ir.is_private, function_return_type_from_header(normalized_header).substring(0), clone_binding_irs(params), clone_binding_irs(locals), blocks))
     return guard_array_key_map_assignments(refined_function)

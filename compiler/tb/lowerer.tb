@@ -2289,6 +2289,15 @@ SubmitRangeListRewrite rewrite_submit_range_foreach_list(Node[] statements, stri
             rewritten.push(statement)
     return SubmitRangeListRewrite(rewritten, current_names, current_index)
 
+# Lifted callbacks and local functions need a lexical type before IR refinement.
+private BindingIR local_binding_hint(Node node, BindingIR[] bindings, Node[] declarations):
+    BindingIR binding = ir_parse_binding_decl(node.value)
+    if (binding.type_name == '?' || binding.type_name == 'const ?'):
+        string hint = callback_expression_type(node.children[0], bindings, declarations)
+        if (hint != '' && hint != 'unknown'):
+            return BindingIR(binding.type_name == '?' ? hint : 'const ' + hint, binding.name)
+    return binding
+
 # Resolve the receiver in the lexical environment used for callback captures.
 private string callback_expression_type(Node node, BindingIR[] bindings, Node[] declarations):
     string known = const_type_of_expression(node, bindings, declarations)
@@ -2309,6 +2318,8 @@ private string callback_expression_type(Node node, BindingIR[] bindings, Node[] 
             return element + '[]'
     if (node.kind == 'Int'):
         return 'int'
+    if (node.kind == 'Num'):
+        return 'num'
     if (node.kind == 'String'):
         return 'string'
     if (node.kind == 'Bool'):
@@ -3408,7 +3419,7 @@ SubmitScopedRewrite rewrite_submit_statement(Node node, string[] used_names, int
             current_names = rewritten.used_names
             current_index = rewritten.next_index
         BindingIR[] next_bindings = const_copy_bindings(bindings)
-        next_bindings.push(ir_parse_binding_decl(node.value))
+        next_bindings.push(local_binding_hint(node, bindings, functions))
         return SubmitScopedRewrite(Node(node.kind, node.value, children), generated, current_names, current_index, next_bindings)
     SubmitScopedRewrite rewritten = rewrite_submit_expression(node, used_names, next_index, functions, bindings, include_submit, false)
     return SubmitScopedRewrite(rewritten.node, rewritten.generated, rewritten.used_names, rewritten.next_index, bindings)
@@ -5692,6 +5703,8 @@ bool const_method_mutates_type(string method, string type_name):
     string value_type = type_name
     if (value_type.starts_with('const ')):
         value_type = value_type.substring(6)
+    if (value_type == '?'):
+        return const_function_mutates_first_arg(method) || method == 'get_or_insert' || method == 'pop_left'
     if (method == 'get_or_insert'):
         return value_type.starts_with('map<')
     if (method == 'add' || method == 'remove'):
@@ -5711,6 +5724,8 @@ string const_type_of_expression(Node expression, BindingIR[] bindings, Node[] re
         string base_type = const_type_of_expression(expression.children[0], bindings, record_nodes)
         if (base_type.starts_with('const ')):
             base_type = base_type.substring(6)
+        if (base_type == '?'):
+            return '?'
         if (base_type.ends_with('[]') && base_type.length() > 2):
             return base_type.substring(0, base_type.length() - 2)
         if (base_type.starts_with('map<')):
@@ -5729,6 +5744,8 @@ string const_type_of_expression(Node expression, BindingIR[] bindings, Node[] re
         string record_type = const_type_of_expression(expression.children[0], bindings, record_nodes)
         if (record_type.starts_with('const ')):
             record_type = record_type.substring(6)
+        if (record_type == '?'):
+            return '?'
         for (Node record_node : record_nodes):
             if (record_type == record_node.value):
                 for (Node field_node : record_node.children):
@@ -5840,7 +5857,7 @@ void validate_const_statement(Node node, BindingIR[] bindings, string[] function
     if (node.kind == 'VarDecl'):
         if (node.children.length() > 0):
             validate_const_expression(node.children[0], bindings, function_names, record_nodes)
-        bindings.push(ir_parse_binding_decl(node.value))
+        bindings.push(local_binding_hint(node, bindings, record_nodes))
         return
     if (node.kind == 'Assign'):
         if (node.children.length() > 0):
@@ -6457,7 +6474,7 @@ Node rewrite_local_function_calls(Node node, string[] local_names, string[] gene
                 children.push(Node('Identifier', argument_name, []))
     return Node(node.kind, value, children)
 
-LocalFunctionLift lift_function_local_declarations(Node function_node, string[] used_names, int next_name_index):
+LocalFunctionLift lift_function_local_declarations(Node function_node, string[] used_names, int next_name_index, Node[] declarations):
     Node[] body = []
     Node[] local_declarations = []
     string[] outer_names = local_function_parameters(function_node)
@@ -6478,7 +6495,7 @@ LocalFunctionLift lift_function_local_declarations(Node function_node, string[] 
         reject_deeper_local_functions(child)
         body.push(child)
         if (child.kind == 'VarDecl'):
-            BindingIR binding = ir_parse_binding_decl(child.value)
+            BindingIR binding = local_binding_hint(child, outer_bindings, declarations)
             outer_names = add_unique_name(outer_names, binding.name)
             bool replaced = false
             int binding_index = 0
@@ -6629,7 +6646,7 @@ Node lift_local_functions_in_program(Node program):
     Node[] children = []
     for (Node child : program.children):
         if (local_function_declaration_kind(child.kind)):
-            LocalFunctionLift lifted = lift_function_local_declarations(child, used_names, next_name_index)
+            LocalFunctionLift lifted = lift_function_local_declarations(child, used_names, next_name_index, program.children)
             children.push(lifted.function)
             for (Node helper : lifted.helpers):
                 children.push(helper)
@@ -6869,6 +6886,8 @@ ProgramIR lower_program_ir(Node program):
         else if (child.kind == 'ImportDecl'):
             imports.push(ImportDeclIR('import ' + child.value))
         else if (child.kind == 'VarDecl'):
+            if (child.value.starts_with('? ') || child.value.starts_with('const ? ')):
+                throw diagnostic_at(declaration_diagnostic_location(child), 'global variables require an explicit type')
             if (contains_logical_expression(child.children[0])):
                 ParsedFunction initializer = lower_logical_global_initializer(child, globals.length(), module_id)
                 functions.push(initializer)
@@ -7080,6 +7099,8 @@ ProgramIR lower_specialized_tokens_ir(Token[] tokens):
         if (child.kind == 'ImportDecl'):
             imports.push(ImportDeclIR('import ' + child.value))
         else if (child.kind == 'VarDecl'):
+            if (child.value.starts_with('? ') || child.value.starts_with('const ? ')):
+                throw diagnostic_at(declaration_diagnostic_location(child), 'global variables require an explicit type')
             if (contains_logical_expression(child.children[0])):
                 ParsedFunction initializer = lower_logical_global_initializer(child, globals.length(), current_module_id)
                 functions.push(initializer)

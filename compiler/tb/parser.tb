@@ -553,6 +553,8 @@ int type_end(Token[] tokens, int index):
 
 BindingParseResult parse_typed_binding(Token[] tokens, int index):
     string type_name = parse_type(tokens, index)
+    if (type_name == 'var'):
+        throw parser_error(token_at(tokens, index), 'var requires a local initializer')
     int current = type_end(tokens, index)
     Token name_token = token_at(tokens, current)
     if (name_token.kind != 'IDENTIFIER'):
@@ -648,12 +650,20 @@ ParseResult parse_assignment_statement(Token[] tokens, int index):
     ParseResult target = parse_postfix(tokens, index)
     return parse_assignment_from_target(tokens, target.node, target.next_index)
 
+private bool starts_inferred_binding(Token[] tokens, int index):
+    Token token = token_at(tokens, index)
+    return (token_is(token, 'IDENTIFIER', 'var') || token_is(token, 'KEYWORD', 'const')) && token_at(tokens, index + 1).kind == 'IDENTIFIER' && token_is(token_at(tokens, index + 2), 'SYMBOL', '=')
+
 ParseResult parse_variable_declaration(Token[] tokens, int index):
     bool is_const = token_is(token_at(tokens, index), 'KEYWORD', 'const')
     int current = index
     if (is_const):
         current += 1
-    BindingParseResult binding = parse_typed_binding(tokens, current)
+    BindingParseResult binding = BindingParseResult('', current)
+    if (starts_inferred_binding(tokens, index)):
+        binding = BindingParseResult('? ' + token_at(tokens, index + 1).value, index + 2)
+    else:
+        binding = parse_typed_binding(tokens, current)
     current = binding.next_index
     current = expect_symbol(tokens, current, '=')
     ParseResult value = parse_expression(tokens, current)
@@ -826,6 +836,8 @@ ParseResult parse_while_statement(Token[] tokens, int index):
 
 ParseResult parse_for_clause_statement(Token[] tokens, int index):
     Token token = token_at(tokens, index)
+    if (starts_inferred_binding(tokens, index)):
+        return parse_variable_declaration(tokens, index)
     if (token_is(token, 'KEYWORD', 'const') || token.kind == 'KEYWORD' || token.kind == 'IDENTIFIER'):
         int type_index = index
         if (token_is(token, 'KEYWORD', 'const')):
@@ -1095,6 +1107,8 @@ map<string, string> FUNCTION_DECLARATION_LOCATIONS = {}
 
 FunctionDeclParseResult parse_function_declaration_parts(Token[] tokens, int index, bool is_cached, bool is_private):
     string return_type = parse_type(tokens, index)
+    if (return_type == 'var'):
+        throw parser_error(token_at(tokens, index), 'functions require an explicit return type')
     int current = type_end(tokens, index)
     Token name_token = token_at(tokens, current)
     if (name_token.kind != 'IDENTIFIER'):
@@ -1210,6 +1224,8 @@ ParseResult parse_statement(Token[] tokens, int index):
         if (token_is(token_at(tokens, index + 1), 'KEYWORD', 'private')):
             throw parser_error(token_at(tokens, index + 1), 'private cached functions are not supported')
         return parse_function_declaration(tokens, index + 1, true, false)
+    if (starts_inferred_binding(tokens, index)):
+        return parse_variable_declaration(tokens, index)
     if (token_is(token, 'KEYWORD', 'const') || token.kind == 'KEYWORD' || token.kind == 'IDENTIFIER'):
         int type_index = index
         if (token_is(token, 'KEYWORD', 'const')):

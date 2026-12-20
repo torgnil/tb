@@ -279,6 +279,23 @@ storage behavior.
 
   `string s = 'hello';`
 
+- Local declarations with inferred types
+
+  ```tb
+  const row = 'abc'
+  const width = row.length()
+  var total = 0
+  for (var i = 0; i < width; i += 1):
+      total += i
+  ```
+
+  The initializer determines the type once. Here `total` is a mutable
+  `int` and `width` follows the same rules as `const int width`. Later
+  assignments must match the inferred type. Give an explicit type when
+  the initializer alone is ambiguous, as in `int[] ids = []` or
+  `map<string, int> counts = {}`. Globals, function parameters and
+  function results still require explicit types.
+
 Ordinary function locals have lexical scope. A declaration becomes visible after
 its initializer, so an inner `int value = value + 1` reads the previously visible
 `value`. Inner blocks may shadow locals, parameters, or globals with a different
