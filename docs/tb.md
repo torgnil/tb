@@ -982,8 +982,8 @@ a pool whose workers are all blocked on tasks queued to it.
   - `read_file(path)` always reads `path` when the compiled program runs.
   - `list_dir(path)` always reads the directory at runtime.
   - `walk_dir(path)` always traverses the directory tree at runtime.
-  - `write_all(path, text)` writes `text` without adding a newline. Regular files are opened with mode `w`. The exact path `/dev/stderr` writes to the inherited standard error stream.
-  - `append_all(path, text)` always opens `path` with mode `a` and writes `text` without adding a newline, preserving existing contents and creating a missing path.
+  - `write_all(path, text)` writes `text` without adding a newline. Regular files are opened with mode `wb`. The exact path `/dev/stderr` writes to the inherited standard error stream.
+  - `append_all(path, text)` always opens `path` with mode `ab` and writes `text` without adding a newline, preserving existing contents and creating a missing path.
   - `remove_path(path)` removes the path entry at runtime, and `rename_path(source, destination)` renames it using POSIX filesystem calls.
   - The compiler emits the file path string, not the file contents, into the generated LLVM.
   - Missing `read_file` and `read_lines` inputs, `list_dir` and `walk_dir` traversal errors, and file read errors report an operation and path, such as `read_lines: unable to read input.txt`; inside a `try` block the same message can be caught as an exception, and an uncaught error exits with status 1. Failed reads and directory scans discard partial results; file reads close their stream once. `write_all` reports `write_all: unable to write <path>` when opening, writing, or closing fails; a `try` block can catch that message, while an uncaught failure prints it and exits with status 1. After a successful open it closes the file once, including when writing fails. `remove_path` and `rename_path` report their operation and paths on failure and can also be caught with `try` / `catch`.
@@ -1107,8 +1107,10 @@ Process execution
   buffer cannot grow, the runtime discards both partial streams and reports
   a capture failure. Result strings are owned through
   ordinary record field lifetime rules. This synchronous API has no streaming
-  input. The text APIs use tb strings, which cannot represent embedded NUL
-  bytes.
+  input. Captured stdout and stderr retain their original line endings.
+  When printing captured text on Windows, use `text.replace('\r\n', '\n')`
+  to avoid expanding an existing CRLF twice. The text APIs use tb strings,
+  which cannot represent embedded NUL bytes.
 
 - For NUL-delimited stdout, use `run_process_nul(argv)` or
   `run_process_nul_with_timeout(argv, timeout_ms)` from `process`. Both return
@@ -1217,15 +1219,18 @@ Core IO and string helpers
 
 - read_lines(path: string) -> string[]
   - Read lines in one pass and return them in a `string[]`, including from
-    non-seekable inputs such as `/dev/stdin`. A terminal LF is removed from
-    each line; blank lines are kept, CR in CRLF input is preserved, and a final
-    line without LF is returned.
+    non-seekable inputs such as `/dev/stdin`. Each LF ends a line. The reader removes
+    that LF and one CR immediately before it. It keeps blank lines, standalone
+    CR characters and a final unterminated line. A final LF adds no extra line.
+    Use `read_file(path).split_lines()` to retain the CR in CRLF input.
   - If reading stops before EOF, including when the line buffer cannot grow,
     or closing the file fails, the reader discards the partial array and
     raises `read_lines: unable to read <path>`.
 
 - read_file(path: string) -> string
-  - Read the entire file contents at runtime and return them as one string.
+  - Read the file as one tb string in binary mode (`rb`). Like `write_all`
+    and `append_all`, this preserves LF and CRLF exactly on every platform.
+    These string APIs do not support embedded NUL bytes.
   - The reader reuses a private buffer across lines, normally doubling its
     capacity when needed. The returned string can retain unused capacity.
   - If reading stops before EOF, including when the line buffer cannot grow,
@@ -1265,15 +1270,15 @@ Core IO and string helpers
   - It borrows both strings, accepts const string bindings, and supports UFCS as `path.append_all(text)`. A user-defined function named `append_all` takes precedence over the builtin.
 
 - open(path: string) -> file
-  - Open a file handle for writing at runtime. If opening fails, raise `open: unable to open <path>`; an uncaught failure prints that message and exits with status 1. Use `read_file` or `read_lines` for reads.
+  - Open a file handle for binary writing (`wb`) at runtime. If opening fails, raise `open: unable to open <path>`; an uncaught failure prints that message and exits with status 1. Use `read_file` or `read_lines` for reads.
 
 - write_line(f: file, line: string) -> void
-  - Append `line` with a newline to the file handle. A write failure raises the
+  - Append `line` followed by one LF byte on every platform. A write failure raises the
     owned message `write_line failed`; if caught, the file remains open so the
     caller can close it.
 
 - write_lines(f: file, lines: string[]) -> void
-  - Append each string in `lines` with a newline. The first write failure raises
+  - Append each string in `lines` followed by one LF byte. The first write failure raises
     `write_lines failed` and stops before writing further lines; if caught, the
     file remains open so the caller can close it.
 
