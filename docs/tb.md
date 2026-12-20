@@ -1026,6 +1026,7 @@ a pool whose workers are all blocked on tasks queued to it.
 - Lexer and parser errors include exact line and column. Runtime errors print a diagnostic and exit non-zero when uncaught; the message format depends on the failing operation.
 - The self-hosted compiler writes generated LLVM before resolving all foreign-module build metadata. A later metadata failure can leave LLVM in the requested output path, so output preservation is not guaranteed for every compiler failure.
 - The `raylib` foreign module searches Homebrew roots under `/opt/homebrew/opt/raylib` and `/usr/local/opt/raylib`. Set `TB_RAYLIB_ROOT` to override discovery; the bundle does not include raylib or its external dependencies.
+- The compiler checks raylib argument counts and types at the call site before generating LLVM. For example, `raylib.DrawTextureSized(texture, x, y, width, height, tint)` requires six integers, including the texture handle and tint.
 - `raylib.DrawTextureRegion(texture, sx, sy, sw, sh, x, y, width, height, tint)`
   draws a rectangular part of a texture scaled to the destination rectangle.
   All arguments are integers. Source pixels are measured from the top left

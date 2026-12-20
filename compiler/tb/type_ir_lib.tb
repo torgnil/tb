@@ -1503,6 +1503,24 @@ private bool is_direct_string_predicate(string name):
 private bool is_direct_trim_builtin(string name):
     return name == 'trim' || name == 'trim_left' || name == 'trim_right'
 
+# The final operand holds the callee location, even for zero-argument calls.
+private LinearInstruction checked_raylib_call(LinearInstruction op, EnumTypeIR[] enum_types, string[] temp_types):
+    string symbol = op.args[0]
+    string location = op.args[op.args.length() - 1]
+    string name = 'raylib.' + strip_prefix(symbol, '__tb_foreign_raylib_')
+    string[] expected = foreign_function_param_types(symbol)
+    int count = op.args.length() - 2
+    if (count != expected.length()):
+        throw diagnostic_at(location, 'call ' + name + ' expects ' + expected.length().to_string() + ' arguments, got ' + count.to_string())
+    string[] args = [symbol]
+    for (int i = 0; i < count; i++):
+        string arg = op.args[i + 1]
+        string actual = normalize_enum_type_name(normalize_llvm_type_name(lookup_temp_type_slot(temp_types, arg)), enum_types)
+        if (actual != expected[i]):
+            throw diagnostic_at(location, 'call ' + name + ' argument ' + (i + 1).to_string() + ' expected ' + expected[i] + ', actual ' + actual)
+        args.push(arg)
+    return LinearInstruction('value', op.lhs, op.result_type, op.ownership_mode, 'call', args)
+
 private void validate_direct_trim_call(string name, LinearInstruction op, EnumTypeIR[] enum_types, string[] temp_types):
     int argument_count = op.args.length() - 1
     if (argument_count != 1):
@@ -3851,6 +3869,8 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                         block_refined = set_temp_type(block_refined, op.args[3], default_type)
                         temp_types = set_temp_type_slot(temp_types, op.args[3], default_type)
         LinearInstruction value_op = op
+        if (op.kind == 'value' && op.detail == 'foreign-call'):
+            value_op = checked_raylib_call(op, enum_types, temp_types)
         if (op.kind == 'value' && op.detail == 'call' && !op.args.is_empty() && op.args[0] == 'join'):
             FunctionSigIR join_sig = lookup_function_sig(functions, 'join')
             bool join_calls_user_function = has_matching_direct_signature(op, join_sig, enum_types, temp_types)
