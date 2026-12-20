@@ -278,6 +278,8 @@ string[] collect_submit_unavailable_names(Node node, string[] names):
 bool program_needs_callback_rewrite(Node node, bool include_submit, bool include_extend):
     if (node.kind == 'Lambda' || node.kind == 'Lambda0' || node.kind == 'Lambda2'):
         return true
+    if (include_extend && pair_method(node)):
+        return true
     if (include_extend && ((node.kind == 'Assign' && node.value == '+') || (node.kind == 'MethodCall' && node.value == 'extend'))):
         return true
     if (node.kind == 'MethodCall'):
@@ -2298,6 +2300,47 @@ private BindingIR local_binding_hint(Node node, BindingIR[] bindings, Node[] dec
             return BindingIR(binding.type_name == '?' ? hint : 'const ' + hint, binding.name)
     return binding
 
+private bool pair_method(Node node):
+    return node.kind == 'MethodCall' && (node.value == 'enumerate' || node.value == 'zip')
+
+private string pair_item_type(string source, string operation):
+    if (source == 'string'):
+        return 'string'
+    if (source.ends_with('[]') && source.length() > 2):
+        return array_item_type(source)
+    if (source == '' || source == 'unknown' || source == '?'):
+        throw operation + ' requires a known array or string type'
+    throw operation + ' requires array or string inputs, got ' + source
+
+private string pair_result_type(Node node, BindingIR[] bindings, Node[] functions):
+    int expected = node.value == 'enumerate' ? 1 : 2
+    if (node.children.length() != expected):
+        if (node.value == 'zip'):
+            throw 'zip expects one argument'
+        throw 'enumerate expects no arguments'
+    string first = pair_item_type(callback_expression_type(node.children[0], bindings, functions), node.value)
+    if (node.value == 'enumerate'):
+        return tuple_type_name(['int', first])
+    string second = pair_item_type(callback_expression_type(node.children[1], bindings, functions), node.value)
+    return tuple_type_name([first, second])
+
+# Value contexts collect the same loop that a direct foreach consumes lazily.
+private Node pair_collection_helper(Node node, string helper, string pair, BindingIR[] bindings, Node[] functions):
+    Node[] body = []
+    Node[] sources = []
+    for (int i : range(node.children.length())):
+        string name = 'source' + i.to_string()
+        string source = callback_expression_type(node.children[i], bindings, functions)
+        body.push(Node('Param', 'const ' + source + ' ' + name, []))
+        sources.push(Node('Identifier', name, []))
+    Node result = Node('Identifier', 'result', [])
+    body.push(Node('VarDecl', pair + '[] result', [Node('Array', '', [])]))
+    Node push = Node('MethodCall', 'push', [result, Node('Identifier', 'pair', [])])
+    Node iterable = Node('PairIteration', node.value, sources)
+    body.push(Node('ForEach', pair + ' pair', [iterable, Node('ExprStmt', '', [push])]))
+    body.push(Node('Return', '', [result]))
+    return Node('Function', pair + '[] ' + helper, body)
+
 private BindingIR foreach_binding_hint(Node node, BindingIR[] bindings, Node[] declarations):
     BindingIR binding = ir_parse_binding_decl(node.value)
     if (binding.type_name != '?' && binding.type_name != 'const ?'):
@@ -2371,6 +2414,14 @@ private string callback_expression_type(Node node, BindingIR[] bindings, Node[] 
             return infer_call_type(node.value, [])
     if (node.kind == 'MethodCall' && node.children.length() > 0):
         string receiver = callback_expression_type(node.children[0], bindings, declarations)
+        if (pair_method(node)):
+            if (receiver == '' || receiver == '?' || receiver == 'unknown'):
+                return ''
+            if (node.value == 'zip' && node.children.length() == 2):
+                string other = callback_expression_type(node.children[1], bindings, declarations)
+                if (other == '' || other == '?' || other == 'unknown'):
+                    return ''
+            return pair_result_type(node, bindings, declarations) + '[]'
         if (node.value == 'entries'):
             for (Node decl : declarations):
                 if (decl.kind == 'Function' && decl.value.contains(' __tb_entries_')):
@@ -2730,6 +2781,11 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
         current_index = rewritten_child.next_index
 
     Node rewritten = Node(node.kind, node.value, rewritten_children)
+    if (pair_method(node) && submit_lambda_helper(functions, node.value).kind == ''):
+        string pair = pair_result_type(node, bindings, functions)
+        string helper = 'array.' + node.value + '.' + current_index.to_string()
+        generated.push(pair_collection_helper(node, helper, pair, bindings, functions))
+        return SubmitScopedRewrite(Node('Call', helper, rewritten_children), generated, current_names, current_index + 1, bindings)
     if (node.kind == 'MethodCall' && (node.value == 'all' || node.value == 'any') && rewritten_children.length() == 2):
         string callback_kind = rewritten_children[1].kind
         if (callback_kind == 'Identifier' && const_lookup_binding(bindings, rewritten_children[1].value).name == '' && submit_lambda_helper(functions, rewritten_children[1].value).kind != ''):
@@ -3405,7 +3461,11 @@ SubmitScopedRewrite rewrite_submit_statement(Node node, string[] used_names, int
         Node[] generated = append_nodes(append_nodes(init.generated, condition.generated), append_nodes(update.generated, body.generated))
         return SubmitScopedRewrite(Node(node.kind, node.value, children), generated, body.used_names, body.next_index, bindings)
     if (node.kind == 'ForEach' && node.children.length() > 0):
-        SubmitScopedRewrite iterable = rewrite_submit_expression(node.children[0], used_names, next_index, functions, bindings, include_submit, false)
+        Node source = node.children[0]
+        if (pair_method(source) && submit_lambda_helper(functions, source.value).kind == ''):
+            pair_result_type(source, bindings, functions)
+            source = Node('PairIteration', source.value, source.children)
+        SubmitScopedRewrite iterable = rewrite_submit_expression(source, used_names, next_index, functions, bindings, include_submit, false)
         BindingIR[] body_bindings = const_copy_bindings(bindings)
         body_bindings.push(foreach_binding_hint(node, bindings, functions))
         SubmitScopedListRewrite body = rewrite_submit_statement_list(tail_nodes(node.children, 1), iterable.used_names, iterable.next_index, functions, body_bindings, include_submit)
@@ -5274,21 +5334,32 @@ LinearIRListResult lower_linear_statement_list_ir_from(Node[] nodes, int start, 
         string end_label = label_name(next_label + 2)
         string continue_loop_label = label_name(next_label + 3)
         string index_name = loop_index_name(next_label)
-        TempIRResult iterable = lower_linear_value_ir(node.children[0], next_temp)
-        string iterable_value = temp_name(iterable.next_temp)
-        string index_init = temp_name(iterable.next_temp + 1)
-        string index_check = temp_name(iterable.next_temp + 2)
-        string iterable_len = temp_name(iterable.next_temp + 3)
-        string cond_value = temp_name(iterable.next_temp + 4)
-        string index_item = temp_name(iterable.next_temp + 5)
-        string item_value = temp_name(iterable.next_temp + 6)
-        LinearIRListResult body = lower_linear_statement_list_ir_from(node.children, 1, iterable.next_temp + 7, next_label + 4, end_label, continue_loop_label, with_loop_target(targets, loop_name, end_label, continue_loop_label))
-        int post_body_temp = body.next_temp + 4
-        LinearIRListResult rest = lower_linear_statement_list_ir_from(nodes, start + 1, post_body_temp, body.next_label, break_label, continue_label, targets)
-
-        LinearInstruction[] instructions = []
-        instructions = append_instructions(instructions, iterable.instructions)
-        instructions.push(LinearInstruction('value', iterable_value, 'unknown', 'borrowed', 'foreach-value', [iterable.name]))
+        Node source = node.children[0]
+        bool paired = source.kind == 'PairIteration'
+        bool zipped = paired && source.value == 'zip'
+        Node[] inputs = [source]
+        if (paired):
+            inputs = source.children
+        TempIRListResult sources = lower_linear_values_ir(inputs, next_temp)
+        int slot = sources.next_temp
+        string iterable_value = temp_name(slot)
+        string index_init = temp_name(slot + 1)
+        string index_check = temp_name(slot + 2)
+        string iterable_len = temp_name(slot + 3)
+        string cond_value = temp_name(slot + 4)
+        string index_item = temp_name(slot + 5)
+        string item_value = temp_name(slot + 6)
+        slot += 7
+        string other = ''
+        string other_item = ''
+        if (zipped):
+            other = temp_name(slot)
+            other_item = temp_name(slot + 1)
+            slot += 2
+        LinearInstruction[] instructions = sources.instructions
+        instructions.push(LinearInstruction('value', iterable_value, 'unknown', 'borrowed', 'foreach-value', [sources.names[0]]))
+        if (zipped):
+            instructions.push(LinearInstruction('value', other, 'unknown', 'borrowed', 'foreach-value', [sources.names[1]]))
         instructions.push(LinearInstruction('value', index_init, 'int', 'plain', 'int', ['0']))
         instructions.push(LinearInstruction('set', '', '', '', 'int ' + index_name, [index_init]))
         instructions.push(LinearInstruction('jump', '', '', '', cond_label, []))
@@ -5296,11 +5367,45 @@ LinearIRListResult lower_linear_statement_list_ir_from(Node[] nodes, int start, 
         instructions.push(LinearInstruction('value', index_check, 'unknown', 'borrowed', 'identifier', [index_name]))
         instructions.push(LinearInstruction('value', iterable_len, 'int', 'plain', 'method-call', ['length', iterable_value]))
         instructions.push(LinearInstruction('value', cond_value, 'unknown', 'unknown', 'binary', ['<', index_check, iterable_len]))
+        if (zipped):
+            string other_len = temp_name(slot)
+            string other_check = temp_name(slot + 1)
+            string both = temp_name(slot + 2)
+            slot += 3
+            instructions.push(LinearInstruction('value', other_len, 'int', 'plain', 'method-call', ['length', other]))
+            instructions.push(LinearInstruction('value', other_check, 'bool', 'plain', 'binary', ['<', index_check, other_len]))
+            instructions.push(LinearInstruction('value', both, 'bool', 'plain', 'binary', ['&&', cond_value, other_check]))
+            cond_value = both
         instructions.push(LinearInstruction('branch_if', '', '', '', '', [cond_value, body_label, end_label]))
         instructions.push(LinearInstruction('label', '', '', '', body_label, []))
         instructions.push(LinearInstruction('value', index_item, 'unknown', 'borrowed', 'identifier', [index_name]))
         instructions.push(LinearInstruction('value', item_value, 'unknown', 'borrowed', 'index', [iterable_value, index_item]))
-        instructions.push(LinearInstruction('set', '', '', '', node.value, [item_value]))
+        int body_start = 1
+        if (paired):
+            string first = index_item
+            string second = item_value
+            if (zipped):
+                instructions.push(LinearInstruction('value', other_item, 'unknown', 'borrowed', 'index', [other, index_item]))
+                first = item_value
+                second = other_item
+            # A flat pattern already has two normalized declarations after its arity guard.
+            if (ir_parse_binding_decl(node.value).name.starts_with('$unpack')):
+                if (node.children[1].children[0].children[1].value != '2'):
+                    throw diagnostic_at(node.children[1].value, source.value + ' yields exactly two values')
+                instructions.push(LinearInstruction('set', '', '', '', node.children[2].value, [first]))
+                instructions.push(LinearInstruction('set', '', '', '', node.children[3].value, [second]))
+                body_start = 4
+            else:
+                string pair = temp_name(slot)
+                slot += 1
+                instructions.push(LinearInstruction('value', pair, 'unknown', 'unknown', 'call', ['$tuple', first, second]))
+                instructions.push(LinearInstruction('set', '', '', '', node.value, [pair]))
+        else:
+            instructions.push(LinearInstruction('set', '', '', '', node.value, [item_value]))
+        LinearIRListResult body = lower_linear_statement_list_ir_from(node.children, body_start, slot, next_label + 4, end_label, continue_loop_label, with_loop_target(targets, loop_name, end_label, continue_loop_label))
+        int post_body_temp = body.next_temp + 4
+        LinearIRListResult rest = lower_linear_statement_list_ir_from(nodes, start + 1, post_body_temp, body.next_label, break_label, continue_label, targets)
+
         instructions = append_instructions(instructions, body.instructions)
         instructions.push(LinearInstruction('label', '', '', '', continue_loop_label, []))
         string next_index_ref = temp_name(body.next_temp)
@@ -5312,6 +5417,8 @@ LinearIRListResult lower_linear_statement_list_ir_from(Node[] nodes, int start, 
         instructions.push(LinearInstruction('assign_local', '', '', '', index_name, [bumped_index]))
         instructions.push(LinearInstruction('jump', '', '', '', cond_label, []))
         instructions.push(LinearInstruction('label', '', '', '', end_label, []))
+        if (zipped):
+            instructions.push(LinearInstruction('foreach_end', '', '', '', other, []))
         instructions.push(LinearInstruction('foreach_end', '', '', '', iterable_value, []))
         instructions = append_instructions(instructions, rest.instructions)
         return LinearIRListResult(instructions, rest.next_temp, rest.next_label)
@@ -7025,6 +7132,7 @@ ProgramIR lower_tokens_ir(Token[] tokens):
 ProgramIR lower_specialized_tokens_ir(Token[] tokens):
     FUNCTION_DECLARATION_LOCATIONS = {}
     LOWER_DIRECT_RANGE_FOREACH = false
+    bool has_pair_method = false
     bool has_extension = false
     bool has_binary_callback_identifier = false
     bool has_submit_identifier = false
@@ -7046,6 +7154,8 @@ ProgramIR lower_specialized_tokens_ir(Token[] tokens):
         if (token_is(token, 'SYMBOL', '->')):
             has_arrow_symbol = true
         if (follows_dot && token.kind == 'IDENTIFIER'):
+            if (token.value == 'enumerate' || token.value == 'zip'):
+                has_pair_method = true
             if (token.value == 'map'):
                 has_map_method = true
             else if (token.value == 'all' || token.value == 'any'):
@@ -7061,7 +7171,7 @@ ProgramIR lower_specialized_tokens_ir(Token[] tokens):
             has_const = true
     if (!has_arrow_symbol && (has_map_method || has_filter_identifier) && tokens_may_have_bare_array_callback(tokens)):
         has_named_array_callback = program_has_visible_named_array_callback(parse_specialized_program(tokens))
-    bool needs_program = has_extension || has_array_predicate || has_named_array_callback || ((has_binary_callback_identifier || has_submit_identifier || has_map_method || has_filter_identifier || has_flat_map_identifier) && has_arrow_symbol)
+    bool needs_program = has_pair_method || has_extension || has_array_predicate || has_named_array_callback || ((has_binary_callback_identifier || has_submit_identifier || has_map_method || has_filter_identifier || has_flat_map_identifier) && has_arrow_symbol)
     bool has_range_foreach = tokens_have_direct_range_foreach(tokens)
     bool has_private_global = false
     bool has_private_record = false

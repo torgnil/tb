@@ -888,6 +888,18 @@ a pool whose workers are all blocked on tasks queued to it.
       print(left)
   ```
 
+- Arrays and strings support `enumerate()` and `zip(other)`. Enumeration pairs each zero-based index with its value. Zip pairs values at the same index and stops when either input ends. Strings use ordinary string indexing. Give empty arrays an element type.
+- Direct foreach loops evaluate the inputs once, left to right, without building an array of pairs. Unpack each pair or bind it to a single name and use `.item1` and `.item2`. Outside a direct loop, both methods return a reusable array of tuples.
+
+  ```tb
+  string[] words = ['red', 'blue']
+  for (const (i, word) : words.enumerate()):
+      print((i, word))
+  for (const (word, size) : words.zip([3, 4, 5])):
+      print(word.length() == size)
+  (int, string)[] indexed = words.enumerate()
+  ```
+
 - A foreach loop evaluates its iterable once and checks the current length on each iteration. Borrowed arrays keep their existing alias behavior. Owned `int[]` helper-call and literal results, plus a selected row copied from an owned `int[][]` helper result, stay alive through the loop and are released at normal completion or `break`; `continue` keeps the iterable for the next iteration, and an early function return releases it with the other owned locals.
 - An ordinary foreach over an owned `set<int>` or `set<string>` source keeps the set alive through traversal and releases it on normal completion, `break`, early return, or an escaping throw.
 - `for (string key in counts)` iterates the keys of a native `map<string, V>` for any supported value type `V`. The iterable is evaluated once and its keys are copied in `counts.keys()` order before the loop. Keys inserted inside the loop are only visible to a later traversal.
