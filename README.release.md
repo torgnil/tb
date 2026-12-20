@@ -56,10 +56,11 @@ To generate LLVM IR only:
 ./tb-ir path/to/program.tb output.ll
 ```
 
-Threaded programs produce C runtime sources and linker metadata beside the LLVM
-output. The `tb` launcher compiles and links these automatically. No
-`TB_RESOURCE_ROOT` setting is needed. Input, import, and output paths are
-interpreted from the current working directory.
+Programs that use thread pools, process capture or `file_times()` produce C
+runtime sources and linker metadata beside the LLVM output. Keep these files
+together when using `tb-ir`. The `tb` launcher handles compilation and linking
+automatically. No `TB_RESOURCE_ROOT` setting is needed. Input, import and
+output paths are interpreted from the current working directory.
 
 For raylib programs, use the source checkout's `tb.sh` with a local raylib
 installation. The release bundle omits the raylib C wrapper and library.

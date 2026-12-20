@@ -275,17 +275,17 @@ string[] collect_submit_unavailable_names(Node node, string[] names):
     collect_submit_unavailable_names_into(node, names, seen)
     return names
 
-bool program_needs_callback_rewrite(Node node, bool include_submit):
+bool program_needs_callback_rewrite(Node node, bool include_submit, bool include_extend):
     if (node.kind == 'Lambda' || node.kind == 'Lambda0' || node.kind == 'Lambda2'):
         return true
-    if ((node.kind == 'Assign' && node.value == '+') || (node.kind == 'MethodCall' && node.value == 'extend')):
+    if (include_extend && ((node.kind == 'Assign' && node.value == '+') || (node.kind == 'MethodCall' && node.value == 'extend'))):
         return true
     if (node.kind == 'MethodCall'):
         if (node.value == 'map' || node.value == 'filter' || node.value == 'all' || node.value == 'any' || (include_submit && node.value == 'submit')):
             return true
     int index = 0
     while (index < node.children.length()):
-        if (program_needs_callback_rewrite(node.children[index], include_submit)):
+        if (program_needs_callback_rewrite(node.children[index], include_submit, include_extend)):
             return true
         index += 1
     return false
@@ -1782,7 +1782,7 @@ SubmitLambdaRewrite rewrite_array_map_expression(Node node, string[] used_names,
     return SubmitLambdaRewrite(rewritten, generated, current_names, current_index)
 
 SubmitLambdaRewrite rewrite_array_map_expressions_in_program(Node program):
-    if (!program_needs_callback_rewrite(program, false)):
+    if (!program_needs_callback_rewrite(program, false, false)):
         return SubmitLambdaRewrite(program, [], [], 0)
     string[] used_names = collect_submit_unavailable_names(program, [])
     Node[] children = []
@@ -1792,13 +1792,21 @@ SubmitLambdaRewrite rewrite_array_map_expressions_in_program(Node program):
         if (declaration.kind == 'RecordDecl'):
             records.push(declaration)
     int next_index = 0
+    Node[] visible_functions = []
+    bool visibility_ready = false
     string current_module_id = ''
     for (Node child : program.children):
         if (child.kind == 'ModuleMarker'):
             current_module_id = child.value.substring(0)
             children.push(child)
+            visibility_ready = false
             continue
-        Node[] visible_functions = program_visible_function_nodes(program.children, current_module_id)
+        if (!program_needs_callback_rewrite(child, false, false)):
+            children.push(child)
+            continue
+        if (!visibility_ready):
+            visible_functions = program_visible_function_nodes(program.children, current_module_id)
+            visibility_ready = true
         SubmitLambdaRewrite rewritten = rewrite_array_map_expression(child, used_names, next_index, visible_functions, records, child.kind != 'VarDecl')
         children.push(rewritten.node)
         generated = append_generated_nodes_for_module(generated, rewritten.generated, current_module_id)
@@ -3431,24 +3439,37 @@ bool global_array_callback_has_unsupported_capture(Node node, BindingIR[] global
     return false
 
 SubmitLambdaRewrite rewrite_submit_lambdas_in_program(Node program, bool include_submit):
-    if (!program_needs_callback_rewrite(program, include_submit)):
+    bool callbacks = program_needs_callback_rewrite(program, include_submit, false)
+    if (!callbacks && !program_needs_callback_rewrite(program, include_submit, true)):
         return SubmitLambdaRewrite(program, [], [], 0)
-    string[] unavailable_names = collect_submit_unavailable_names(program, [])
+    # Extension helpers use internal dotted names. Only callbacks need the
+    # program-wide list of reserved names threaded through the rewrite.
+    string[] unavailable_names = []
+    if (callbacks):
+        unavailable_names = collect_submit_unavailable_names(program, [])
     BindingIR[] global_bindings = submit_unique_global_bindings(program.children)
     Node[] rewritten_children = []
     Node[] generated = []
     string[] used_names = unavailable_names
     int next_index = 0
+    Node[] visible_functions = []
+    bool visibility_ready = false
     string current_module_id = ''
     for (Node child : program.children):
         if (child.kind == 'ModuleMarker'):
             current_module_id = child.value.substring(0)
             rewritten_children.push(child)
+            visibility_ready = false
             continue
-        Node[] visible_functions = program_visible_function_nodes(program.children, current_module_id)
-        for (Node decl : program.children):
-            if (decl.kind == 'RecordDecl'):
-                visible_functions.push(decl)
+        if (!program_needs_callback_rewrite(child, include_submit, true)):
+            rewritten_children.push(child)
+            continue
+        if (!visibility_ready):
+            visible_functions = program_visible_function_nodes(program.children, current_module_id)
+            for (Node decl : program.children):
+                if (decl.kind == 'RecordDecl'):
+                    visible_functions.push(decl)
+            visibility_ready = true
         if (child.kind == 'Function' || child.kind == 'CachedFunction' || child.kind == 'PrivateFunction' || child.kind == 'PrivateCachedFunction'):
             BindingIR[] bindings = []
             for (BindingIR global_binding : global_bindings):
