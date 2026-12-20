@@ -1,4 +1,3 @@
-%tb_bootstrap_bool_array_array = type { i32, ptr, ptr }
 
 define private ptr @tb_bootstrap_bool_array_array_new(i32 %len) {
 entry:
@@ -21,11 +20,13 @@ allocate.owned:
   %owned.null = icmp eq ptr %owned, null
   br i1 %owned.null, label %fail.data, label %initialize
 initialize:
-  %len.ptr = getelementptr inbounds %tb_bootstrap_bool_array_array, ptr %array, i32 0, i32 0
+  %len.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 0
   store i32 %len, ptr %len.ptr
-  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array_array, ptr %array, i32 0, i32 1
+  %cap.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 1
+  store i32 %len, ptr %cap.ptr
+  %data.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 2
   store ptr %data, ptr %data.ptr
-  %owned.ptr = getelementptr inbounds %tb_bootstrap_bool_array_array, ptr %array, i32 0, i32 2
+  %owned.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 3
   store ptr %owned, ptr %owned.ptr
   br label %done
 done:
@@ -136,14 +137,14 @@ done:
 
 define private i32 @tb_bootstrap_bool_array_array_length(ptr %array) {
 entry:
-  %len.ptr = getelementptr inbounds %tb_bootstrap_bool_array_array, ptr %array, i32 0, i32 0
+  %len.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 0
   %len = load i32, ptr %len.ptr
   ret i32 %len
 }
 
 define private ptr @tb_bootstrap_bool_array_array_get(ptr %array, i32 %index) {
 entry:
-  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array_array, ptr %array, i32 0, i32 1
+  %data.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 2
   %data = load ptr, ptr %data.ptr
   %slot = getelementptr inbounds ptr, ptr %data, i32 %index
   %value = load ptr, ptr %slot
@@ -152,14 +153,14 @@ entry:
 
 define private void @tb_bootstrap_bool_array_array_release_slot(ptr %array, i32 %index) {
 entry:
-  %owned.ptr = getelementptr inbounds %tb_bootstrap_bool_array_array, ptr %array, i32 0, i32 2
+  %owned.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 3
   %owned = load ptr, ptr %owned.ptr
   %flag.ptr = getelementptr inbounds i8, ptr %owned, i32 %index
   %flag = load i8, ptr %flag.ptr
   %is.owned = icmp ne i8 %flag, 0
   br i1 %is.owned, label %release, label %done
 release:
-  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array_array, ptr %array, i32 0, i32 1
+  %data.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 2
   %data = load ptr, ptr %data.ptr
   %slot = getelementptr inbounds ptr, ptr %data, i32 %index
   %row = load ptr, ptr %slot
@@ -173,11 +174,11 @@ done:
 define private void @tb_bootstrap_bool_array_array_set_owned(ptr %array, i32 %index, ptr %value, i1 %is_owned) {
 entry:
   call void @tb_bootstrap_bool_array_array_release_slot(ptr %array, i32 %index)
-  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array_array, ptr %array, i32 0, i32 1
+  %data.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 2
   %data = load ptr, ptr %data.ptr
   %slot = getelementptr inbounds ptr, ptr %data, i32 %index
   store ptr %value, ptr %slot
-  %owned.ptr = getelementptr inbounds %tb_bootstrap_bool_array_array, ptr %array, i32 0, i32 2
+  %owned.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 3
   %owned = load ptr, ptr %owned.ptr
   %flag.ptr = getelementptr inbounds i8, ptr %owned, i32 %index
   %flag = zext i1 %is_owned to i8
@@ -203,14 +204,16 @@ loop.step:
   %next = add i32 %index, 1
   br label %loop.cond
 free.storage:
-  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array_array, ptr %array, i32 0, i32 1
+  %data.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 2
   %data = load ptr, ptr %data.ptr
   call void @free(ptr %data)
-  %owned.ptr = getelementptr inbounds %tb_bootstrap_bool_array_array, ptr %array, i32 0, i32 2
+  %owned.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 3
   %owned = load ptr, ptr %owned.ptr
   call void @free(ptr %owned)
   store ptr null, ptr %data.ptr
   store ptr null, ptr %owned.ptr
+  %cap.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 1
+  store i32 0, ptr %cap.ptr
   store i32 0, ptr %array
   br label %done
 done:
@@ -241,7 +244,7 @@ last:
 
 define private ptr @tb_bootstrap_bool_array_array_pop(ptr %array) {
 entry:
-  %len.ptr = getelementptr inbounds %tb_bootstrap_bool_array_array, ptr %array, i32 0, i32 0
+  %len.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 0
   %len = load i32, ptr %len.ptr
   %has.items = icmp sgt i32 %len, 0
   br i1 %has.items, label %pop, label %empty
@@ -250,26 +253,7 @@ empty:
   ret ptr %empty.row
 pop:
   %index = sub i32 %len, 1
-  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array_array, ptr %array, i32 0, i32 1
-  %data = load ptr, ptr %data.ptr
-  %row.slot = getelementptr inbounds ptr, ptr %data, i32 %index
-  %row = load ptr, ptr %row.slot
-  %owned.ptr = getelementptr inbounds %tb_bootstrap_bool_array_array, ptr %array, i32 0, i32 2
-  %owned = load ptr, ptr %owned.ptr
-  %owned.slot = getelementptr inbounds i8, ptr %owned, i32 %index
-  %owned.byte = load i8, ptr %owned.slot
-  %row.owned = icmp ne i8 %owned.byte, 0
-  br i1 %row.owned, label %transfer, label %clone
-transfer:
-  br label %remove
-clone:
-  %row.clone = call ptr @tb_bootstrap_bool_array_clone(ptr %row)
-  br label %remove
-remove:
-  %result = phi ptr [%row, %transfer], [%row.clone, %clone]
-  store ptr null, ptr %row.slot
-  store i8 0, ptr %owned.slot
-  store i32 %index, ptr %len.ptr
+  %result = call ptr @tb_grid_take_at(ptr %array, i32 %index, ptr @tb_bootstrap_bool_array_clone)
   ret ptr %result
 }
 
@@ -279,28 +263,16 @@ entry:
   %full = icmp eq i32 %len, 2147483647
   br i1 %full, label %fail, label %grow
 grow:
-  %next = add i32 %len, 1
-  %count = zext i32 %next to i64
-  %bytes = mul i64 %count, 8
-  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array_array, ptr %array, i32 0, i32 1
-  %old.data = load ptr, ptr %data.ptr
-  %data = call ptr @realloc(ptr %old.data, i64 %bytes)
-  %data.failed = icmp eq ptr %data, null
-  br i1 %data.failed, label %fail, label %grow.flags
-grow.flags:
-  store ptr %data, ptr %data.ptr
-  %owned.ptr = getelementptr inbounds %tb_bootstrap_bool_array_array, ptr %array, i32 0, i32 2
-  %old.owned = load ptr, ptr %owned.ptr
-  %owned = call ptr @realloc(ptr %old.owned, i64 %count)
-  %owned.failed = icmp eq ptr %owned, null
-  br i1 %owned.failed, label %fail, label %append
-append:
-  store ptr %owned, ptr %owned.ptr
+  call void @tb_grid_grow(ptr %array, i32 %len)
+  %data.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 2
+  %data = load ptr, ptr %data.ptr
+  %owned.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 3
+  %owned = load ptr, ptr %owned.ptr
   %slot = getelementptr inbounds ptr, ptr %data, i32 %len
   %flag = getelementptr inbounds i8, ptr %owned, i32 %len
   store ptr %row, ptr %slot
   store i8 1, ptr %flag
-  store i32 %next, ptr %array
+  %next = add i32 %len, 1
   ret i32 %next
 fail:
   call void @abort()

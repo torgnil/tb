@@ -114,6 +114,26 @@ entry:
   store i32 %last.index, ptr %len.ptr
   ret void
 }
+define private ptr @tb_bootstrap_record_array_take_at___RECORD__(ptr %array, i32 %index) {
+entry:
+  %value = call ptr @tb_bootstrap_record_array_get___RECORD__(ptr %array, i32 %index)
+  %owned.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 3
+  %owned = load ptr, ptr %owned.ptr
+  %slot = getelementptr inbounds i8, ptr %owned, i32 %index
+  %flag = load i8, ptr %slot
+  %is.owned = icmp ne i8 %flag, 0
+  br i1 %is.owned, label %transfer, label %clone
+transfer:
+  store i8 0, ptr %slot
+  br label %remove
+clone:
+  %copy = call ptr @tb_bootstrap_record_clone___RECORD__(ptr %value)
+  br label %remove
+remove:
+  %result = phi ptr [%value, %transfer], [%copy, %clone]
+  call void @tb_bootstrap_record_array_remove_at___RECORD__(ptr %array, i32 %index)
+  ret ptr %result
+}
 define private i32 @tb_bootstrap_record_array_length___RECORD__(ptr %array) {
 entry:
   %is.null = icmp eq ptr %array, null
@@ -125,11 +145,13 @@ read:
   %len = load i32, ptr %len.ptr
   ret i32 %len
 }
-define private i32 @tb_bootstrap_record_array_push___RECORD__(ptr %array, ptr %value, i1 %is_owned) {
+; Reserve a suffix for immediate initialization and return its first index.
+define private i32 @tb_bootstrap_record_array_append_slots___RECORD__(ptr %array, i32 %count) {
 entry:
   %len.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 0
   %len = load i32, ptr %len.ptr
-  %at.limit = icmp eq i32 %len, 2147483647
+  %remaining = sub i32 2147483647, %len
+  %at.limit = icmp ugt i32 %count, %remaining
   br i1 %at.limit, label %length.failed, label %check.capacity
 length.failed:
   call void @abort()
@@ -137,8 +159,8 @@ length.failed:
 check.capacity:
   %cap.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 1
   %cap = load i32, ptr %cap.ptr
-  %next.len = add i32 %len, 1
-  %has.capacity = icmp slt i32 %len, %cap
+  %next.len = add i32 %len, %count
+  %has.capacity = icmp ule i32 %next.len, %cap
   %data.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 2
   %data.old = load ptr, ptr %data.ptr
   %owned.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 3
@@ -178,15 +200,36 @@ initialize.spare:
   store i32 %new.cap, ptr %cap.ptr
   br label %append
 append:
-  %data = phi ptr [%data.old, %check.capacity], [%data.new, %initialize.spare]
-  %owned = phi ptr [%owned.old, %check.capacity], [%owned.new, %initialize.spare]
-  %slot = getelementptr inbounds ptr, ptr %data, i32 %len
-  store ptr %value, ptr %slot
-  %owned.slot = getelementptr inbounds i8, ptr %owned, i32 %len
-  %owned.byte = zext i1 %is_owned to i8
-  store i8 %owned.byte, ptr %owned.slot
   store i32 %next.len, ptr %len.ptr
+  ret i32 %len
+}
+define private i32 @tb_bootstrap_record_array_push___RECORD__(ptr %array, ptr %value, i1 %is_owned) {
+entry:
+  %index = call i32 @tb_bootstrap_record_array_append_slots___RECORD__(ptr %array, i32 1)
+  call void @tb_bootstrap_record_array_set_owned___RECORD__(ptr %array, i32 %index, ptr %value, i1 %is_owned)
+  %next.len = add i32 %index, 1
   ret i32 %next.len
+}
+define private void @tb_bootstrap_record_array_extend___RECORD__(ptr %result, ptr %source) {
+entry:
+  ; Snapshot the count before reserving slots, since source may be result.
+  %count = call i32 @tb_bootstrap_record_array_length___RECORD__(ptr %source)
+  %empty = icmp eq i32 %count, 0
+  br i1 %empty, label %done, label %reserve
+reserve:
+  %start = call i32 @tb_bootstrap_record_array_append_slots___RECORD__(ptr %result, i32 %count)
+  br label %copy
+copy:
+  %index = phi i32 [0, %reserve], [%next, %copy]
+  %item = call ptr @tb_bootstrap_record_array_get___RECORD__(ptr %source, i32 %index)
+  %clone = call ptr @tb_bootstrap_record_clone___RECORD__(ptr %item)
+  %dest = add i32 %start, %index
+  call void @tb_bootstrap_record_array_set_owned___RECORD__(ptr %result, i32 %dest, ptr %clone, i1 true)
+  %next = add i32 %index, 1
+  %finished = icmp eq i32 %next, %count
+  br i1 %finished, label %done, label %copy
+done:
+  ret void
 }
 define private ptr @tb_bootstrap_record_array_clone___RECORD__(ptr %array) {
 entry:
@@ -270,11 +313,11 @@ loop.step:
 loop.done:
   ret ptr %result
 }
-define private void @tb_bootstrap_record_array_free___RECORD__(ptr %array) {
+define private void @tb_bootstrap_record_array_clear___RECORD__(ptr %array) {
 entry:
   %is.null = icmp eq ptr %array, null
-  br i1 %is.null, label %done, label %free
-free:
+  br i1 %is.null, label %done, label %prepare
+prepare:
   %len.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 0
   %len = load i32, ptr %len.ptr
   %data.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 2
@@ -283,23 +326,41 @@ free:
   %owned = load ptr, ptr %owned.ptr
   br label %loop.cond
 loop.cond:
-  %index = phi i32 [0, %free], [%next.index, %loop.step]
+  %index = phi i32 [0, %prepare], [%next.index, %loop.step]
   %keep.loop = icmp slt i32 %index, %len
   br i1 %keep.loop, label %loop.body, label %loop.done
 loop.body:
+  %item.slot = getelementptr inbounds ptr, ptr %data, i32 %index
   %owned.slot = getelementptr inbounds i8, ptr %owned, i32 %index
   %owned.byte = load i8, ptr %owned.slot
   %item.owned = icmp ne i8 %owned.byte, 0
   br i1 %item.owned, label %loop.free.item, label %loop.step
 loop.free.item:
-  %item.slot = getelementptr inbounds ptr, ptr %data, i32 %index
   %item.value = load ptr, ptr %item.slot
   call void @tb_bootstrap_record_free___RECORD__(ptr %item.value)
   br label %loop.step
 loop.step:
+  store ptr null, ptr %item.slot
+  store i8 0, ptr %owned.slot
   %next.index = add i32 %index, 1
   br label %loop.cond
 loop.done:
+  store i32 0, ptr %len.ptr
+  br label %done
+done:
+  ret void
+}
+
+define private void @tb_bootstrap_record_array_free___RECORD__(ptr %array) {
+entry:
+  %is.null = icmp eq ptr %array, null
+  br i1 %is.null, label %done, label %free
+free:
+  call void @tb_bootstrap_record_array_clear___RECORD__(ptr %array)
+  %data.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 2
+  %data = load ptr, ptr %data.ptr
+  %owned.ptr = getelementptr inbounds %tb_bootstrap_record_array___RECORD__, ptr %array, i32 0, i32 3
+  %owned = load ptr, ptr %owned.ptr
   call void @free(ptr %owned)
   call void @free(ptr %data)
   call void @free(ptr %array)
@@ -338,6 +399,40 @@ swap:
   store i8 %bo, ptr %af
   %next = add i32 %left, 1
   br label %loop
+done:
+  ret void
+}
+
+define private ptr @tb_bootstrap_record_array_last___RECORD__(ptr %array) {
+entry:
+  %len = call i32 @tb_bootstrap_record_array_length___RECORD__(ptr %array)
+  %index = call i32 @tb_checked_array_index(i64 -1, i32 %len)
+  %item = call ptr @tb_bootstrap_record_array_get___RECORD__(ptr %array, i32 %index)
+  %copy = call ptr @tb_bootstrap_record_clone___RECORD__(ptr %item)
+  ret ptr %copy
+}
+
+define private void @tb_bootstrap_record_array_fill___RECORD__(ptr %array, ptr %value) {
+entry:
+  %len = call i32 @tb_bootstrap_record_array_length___RECORD__(ptr %array)
+  %empty = icmp eq i32 %len, 0
+  br i1 %empty, label %done, label %first
+first:
+  ; The source may be any slot in this array. Keep the first copy as the template.
+  %snapshot = call ptr @tb_bootstrap_record_clone___RECORD__(ptr %value)
+  call void @tb_bootstrap_record_array_release_slot___RECORD__(ptr %array, i32 0)
+  call void @tb_bootstrap_record_array_set_owned___RECORD__(ptr %array, i32 0, ptr %snapshot, i1 true)
+  br label %check
+check:
+  %index = phi i32 [ 1, %first ], [ %next, %replace ]
+  %more = icmp slt i32 %index, %len
+  br i1 %more, label %replace, label %done
+replace:
+  %copy = call ptr @tb_bootstrap_record_clone___RECORD__(ptr %snapshot)
+  call void @tb_bootstrap_record_array_release_slot___RECORD__(ptr %array, i32 %index)
+  call void @tb_bootstrap_record_array_set_owned___RECORD__(ptr %array, i32 %index, ptr %copy, i1 true)
+  %next = add i32 %index, 1
+  br label %check
 done:
   ret void
 }

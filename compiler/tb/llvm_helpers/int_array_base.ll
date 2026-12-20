@@ -1,5 +1,4 @@
 %tb_bootstrap_int_array = type { i32, i32, ptr }
-%tb_bootstrap_prio_q_int = type { ptr, ptr }
 define private ptr @tb_bootstrap_int_array_new(i32 %len) {
 entry:
   %len.negative = icmp slt i32 %len, 0
@@ -362,96 +361,57 @@ entry:
 }
 define private ptr @tb_bootstrap_create_prio_q_int_by(ptr %array, ptr %cmp) {
 entry:
-  %pq = call ptr @malloc(i64 16)
-  %failed = icmp eq ptr %pq, null
-  br i1 %failed, label %allocation.failed, label %prepare
-allocation.failed:
-  call void @abort()
-  unreachable
-prepare:
-  %clone = call ptr @tb_bootstrap_int_array_clone(ptr %array)
-  %ascending = call ptr @tb_bootstrap_int_array_sort_by(ptr %clone, ptr %cmp)
-  %sorted = call ptr @tb_bootstrap_int_array_reverse(ptr %ascending)
-  %array.ptr = getelementptr inbounds %tb_bootstrap_prio_q_int, ptr %pq, i32 0, i32 0
-  %cmp.ptr = getelementptr inbounds %tb_bootstrap_prio_q_int, ptr %pq, i32 0, i32 1
-  store ptr %sorted, ptr %array.ptr
-  store ptr %cmp, ptr %cmp.ptr
-  ret ptr %pq
-}
-define private ptr @tb_bootstrap_create_prio_q_int_desc(ptr %array) {
-entry:
-  %pq = call ptr @tb_bootstrap_create_prio_q_int_by(ptr %array, ptr @tb_bootstrap_cmp_int_desc)
-  ret ptr %pq
-}
-define private i32 @tb_bootstrap_prio_q_int_length(ptr %pq) {
-entry:
-  %array.ptr = getelementptr inbounds %tb_bootstrap_prio_q_int, ptr %pq, i32 0, i32 0
-  %array = load ptr, ptr %array.ptr
   %len = call i32 @tb_bootstrap_int_array_length(ptr %array)
+  %heap = call ptr @tb_prio_heap_new(i32 %len, ptr %cmp)
+  br label %loop
+loop:
+  %index = phi i32 [0, %entry], [%next, %item]
+  %done = icmp eq i32 %index, %len
+  br i1 %done, label %build, label %item
+item:
+  %value = call i64 @tb_bootstrap_int_array_get(ptr %array, i32 %index)
+  call void @tb_prio_heap_seed(ptr %heap, i32 %index, i64 %value)
+  %next = add i32 %index, 1
+  br label %loop
+build:
+  call void @tb_prio_heap_build(ptr %heap, i32 %len, ptr %cmp)
+  ret ptr %heap
+}
+
+define private i32 @tb_bootstrap_prio_q_int_length(ptr %heap) {
+entry:
+  %len = call i32 @tb_prio_heap_length(ptr %heap)
   ret i32 %len
 }
-define private i1 @tb_bootstrap_prio_q_int_is_empty(ptr %pq) {
+
+define private i1 @tb_bootstrap_prio_q_int_is_empty(ptr %heap) {
 entry:
-  %len = call i32 @tb_bootstrap_prio_q_int_length(ptr %pq)
+  %len = call i32 @tb_prio_heap_length(ptr %heap)
   %empty = icmp eq i32 %len, 0
   ret i1 %empty
 }
-; Keep the queue reverse-sorted and insert new equal values before old ones.
-define private i32 @tb_bootstrap_prio_q_int_push(ptr %pq, i64 %value) {
+
+define private ptr @tb_bootstrap_create_prio_q_int_desc(ptr %array) {
 entry:
-  %value.slot = alloca i64
-  store i64 %value, ptr %value.slot
-  %array.ptr = getelementptr inbounds %tb_bootstrap_prio_q_int, ptr %pq, i32 0, i32 0
-  %array = load ptr, ptr %array.ptr
-  %cmp.ptr = getelementptr inbounds %tb_bootstrap_prio_q_int, ptr %pq, i32 0, i32 1
-  %cmp = load ptr, ptr %cmp.ptr
-  %len = call i32 @tb_bootstrap_int_array_length(ptr %array)
-  %data.ptr = getelementptr inbounds %tb_bootstrap_int_array, ptr %array, i32 0, i32 2
-  %data = load ptr, ptr %data.ptr
-  br label %search
-search:
-  %low = phi i32 [ 0, %entry ], [ %low.next, %probe ]
-  %high = phi i32 [ %len, %entry ], [ %high.next, %probe ]
-  %remaining = icmp slt i32 %low, %high
-  br i1 %remaining, label %probe, label %insert
-probe:
-  %distance = sub i32 %high, %low
-  %half = lshr i32 %distance, 1
-  %middle = add i32 %low, %half
-  %item.ptr = getelementptr inbounds i64, ptr %data, i32 %middle
-  %order = call i32 %cmp(ptr %item.ptr, ptr %value.slot)
-  %after = icmp sgt i32 %order, 0
-  %past.middle = add i32 %middle, 1
-  %low.next = select i1 %after, i32 %past.middle, i32 %low
-  %high.next = select i1 %after, i32 %high, i32 %middle
-  br label %search
-insert:
-  %index64 = zext i32 %low to i64
-  %new.len = call i32 @tb_bootstrap_int_array_insert(ptr %array, i64 %index64, i64 %value)
-  ret i32 %new.len
+  %heap = call ptr @tb_bootstrap_create_prio_q_int_by(ptr %array, ptr @tb_bootstrap_cmp_int_desc)
+  ret ptr %heap
 }
-define private i64 @tb_bootstrap_prio_q_int_pop(ptr %pq) {
+
+define private i32 @tb_bootstrap_prio_q_int_push(ptr %heap, i64 %value) {
 entry:
-  %array.ptr = getelementptr inbounds %tb_bootstrap_prio_q_int, ptr %pq, i32 0, i32 0
-  %array = load ptr, ptr %array.ptr
-  %len = call i32 @tb_bootstrap_int_array_length(ptr %array)
-  %len64 = sext i32 %len to i64
-  %last = sub i64 %len64, 1
-  %value = call i64 @tb_bootstrap_int_array_remove_at(ptr %array, i64 %last)
+  %len = call i32 @tb_prio_heap_push(ptr %heap, i64 %value)
+  ret i32 %len
+}
+
+define private i64 @tb_bootstrap_prio_q_int_pop(ptr %heap) {
+entry:
+  %value = call i64 @tb_prio_heap_pop(ptr %heap)
   ret i64 %value
 }
-define private i64 @tb_bootstrap_prio_q_int_peek(ptr %pq) {
+
+define private i64 @tb_bootstrap_prio_q_int_peek(ptr %heap) {
 entry:
-  %array.ptr = getelementptr inbounds %tb_bootstrap_prio_q_int, ptr %pq, i32 0, i32 0
-  %array = load ptr, ptr %array.ptr
-  %len = call i32 @tb_bootstrap_int_array_length(ptr %array)
-  %empty = icmp eq i32 %len, 0
-  br i1 %empty, label %empty.result, label %last.item
-empty.result:
-  ret i64 0
-last.item:
-  %last.index = sub i32 %len, 1
-  %value = call i64 @tb_bootstrap_int_array_get(ptr %array, i32 %last.index)
+  %value = call i64 @tb_prio_heap_peek(ptr %heap)
   ret i64 %value
 }
 define private ptr @tb_bootstrap_int_array_clone(ptr %array) {
@@ -472,49 +432,78 @@ copy:
   call void @llvm.memcpy.p0.p0.i64(ptr %clone.data, ptr %data, i64 %bytes, i1 false)
   ret ptr %clone
 }
-define private i32 @tb_bootstrap_int_array_push(ptr %array, i64 %value) {
+; Reserve a nonempty suffix and return its first slot for immediate initialization.
+define private ptr @tb_int_array_append_slots(ptr %array, i32 %count) {
 entry:
-  %len.ptr = getelementptr inbounds %tb_bootstrap_int_array, ptr %array, i32 0, i32 0
-  %len = load i32, ptr %len.ptr
+  %len = load i32, ptr %array
+  %remaining = sub i32 2147483647, %len
+  %too.large = icmp ugt i32 %count, %remaining
+  br i1 %too.large, label %fail, label %check.growth
+check.growth:
+  %next.len = add i32 %len, %count
   %cap.ptr = getelementptr inbounds %tb_bootstrap_int_array, ptr %array, i32 0, i32 1
   %cap = load i32, ptr %cap.ptr
   %data.ptr = getelementptr inbounds %tb_bootstrap_int_array, ptr %array, i32 0, i32 2
   %data.old = load ptr, ptr %data.ptr
-  %at.limit = icmp eq i32 %len, 2147483647
-  br i1 %at.limit, label %length.failed, label %check.growth
-length.failed:
-  call void @abort()
-  unreachable
-check.growth:
-  %need.grow = icmp eq i32 %len, %cap
-  br i1 %need.grow, label %grow, label %store
+  %fits = icmp ule i32 %next.len, %cap
+  br i1 %fits, label %append, label %grow
 grow:
-  %cap64 = sext i32 %cap to i64
-  %doubled.cap64 = mul i64 %cap64, 2
-  %cap.too.large = icmp sgt i64 %doubled.cap64, 2147483647
-  %bounded.cap64 = select i1 %cap.too.large, i64 2147483647, i64 %doubled.cap64
-  ; Empty arrays have no backing storage.
-  %cap.empty = icmp eq i32 %cap, 0
-  %new.cap64 = select i1 %cap.empty, i64 4, i64 %bounded.cap64
-  %new.cap = trunc i64 %new.cap64 to i32
-  %new.bytes = mul i64 %new.cap64, 8
-  %new.data = call ptr @realloc(ptr %data.old, i64 %new.bytes)
-  %new.data.null = icmp eq ptr %new.data, null
-  br i1 %new.data.null, label %allocation.failed, label %update.storage
-allocation.failed:
+  %cap64 = zext i32 %cap to i64
+  %doubled = mul i64 %cap64, 2
+  %large = icmp ugt i64 %doubled, 2147483647
+  %bounded = select i1 %large, i64 2147483647, i64 %doubled
+  %empty = icmp eq i32 %cap, 0
+  %target = select i1 %empty, i64 4, i64 %bounded
+  %required = zext i32 %next.len to i64
+  %short = icmp ult i64 %target, %required
+  %capacity = select i1 %short, i64 %required, i64 %target
+  %bytes = mul i64 %capacity, 8
+  %data.new = call ptr @realloc(ptr %data.old, i64 %bytes)
+  %failed = icmp eq ptr %data.new, null
+  br i1 %failed, label %fail, label %install
+fail:
   call void @abort()
   unreachable
-update.storage:
+install:
+  %new.cap = trunc i64 %capacity to i32
   store i32 %new.cap, ptr %cap.ptr
-  store ptr %new.data, ptr %data.ptr
-  br label %store
-store:
-  %data.current = load ptr, ptr %data.ptr
-  %slot = getelementptr inbounds i64, ptr %data.current, i32 %len
+  store ptr %data.new, ptr %data.ptr
+  br label %append
+append:
+  %data = phi ptr [%data.old, %check.growth], [%data.new, %install]
+  %slot = getelementptr inbounds i64, ptr %data, i32 %len
+  store i32 %next.len, ptr %array
+  ret ptr %slot
+}
+define private i32 @tb_bootstrap_int_array_push(ptr %array, i64 %value) {
+entry:
+  %slot = call ptr @tb_int_array_append_slots(ptr %array, i32 1)
   store i64 %value, ptr %slot
-  %next.len = add i32 %len, 1
-  store i32 %next.len, ptr %len.ptr
+  %next.len = load i32, ptr %array
   ret i32 %next.len
+}
+; Read the source pointer after growth because self-extension can move it.
+define private void @tb_int_array_extend(ptr %result, ptr %chunk) {
+entry:
+  %count = call i32 @tb_bootstrap_int_array_length(ptr %chunk)
+  %empty = icmp eq i32 %count, 0
+  br i1 %empty, label %done, label %copy
+copy:
+  %dest = call ptr @tb_int_array_append_slots(ptr %result, i32 %count)
+  %data.ptr = getelementptr inbounds %tb_bootstrap_int_array, ptr %chunk, i32 0, i32 2
+  %data = load ptr, ptr %data.ptr
+  %count64 = zext i32 %count to i64
+  %bytes = mul i64 %count64, 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %dest, ptr %data, i64 %bytes, i1 false)
+  br label %done
+done:
+  ret void
+}
+define private void @tb_int_array_consume_chunk(ptr %result, ptr %chunk) {
+entry:
+  call void @tb_int_array_extend(ptr %result, ptr %chunk)
+  call void @tb_bootstrap_int_array_free(ptr %chunk)
+  ret void
 }
 define private i32 @tb_bootstrap_int_array_insert(ptr %array, i64 %index, i64 %value) {
 entry:
@@ -624,6 +613,12 @@ done:
 }
 define private i32 @tb_bootstrap_print_int_array(ptr %array) {
 entry:
+  %printed = call i32 @tb_bootstrap_print_int_array_with_close(ptr %array, ptr @.fmt.array.close)
+  ret i32 %printed
+}
+
+define private i32 @tb_bootstrap_print_int_array_with_close(ptr %array, ptr %closing) {
+entry:
   %open = call i32 (ptr, ...) @printf(ptr @.fmt.array.open)
   %len = call i32 @tb_bootstrap_int_array_length(ptr %array)
   br label %loop.cond
@@ -645,7 +640,7 @@ loop.step:
   %next.index = add i32 %index, 1
   br label %loop.cond
 done:
-  %close = call i32 (ptr, ...) @printf(ptr @.fmt.array.close)
+  %close = call i32 (ptr, ...) @printf(ptr %closing)
   ret i32 %close
 }
 
@@ -661,4 +656,28 @@ free:
   br label %done
 done:
   ret void
+}
+
+define private i1 @tb_bootstrap_int_array_equals(ptr %left, ptr %right) {
+entry:
+  %left.len = call i32 @tb_bootstrap_int_array_length(ptr %left)
+  %right.len = call i32 @tb_bootstrap_int_array_length(ptr %right)
+  %len.match = icmp eq i32 %left.len, %right.len
+  br i1 %len.match, label %loop.cond, label %false
+loop.cond:
+  %index = phi i32 [0, %entry], [%next.index, %loop.step]
+  %keep.loop = icmp slt i32 %index, %left.len
+  br i1 %keep.loop, label %loop.body, label %true
+loop.body:
+  %left.item = call i64 @tb_bootstrap_int_array_get(ptr %left, i32 %index)
+  %right.item = call i64 @tb_bootstrap_int_array_get(ptr %right, i32 %index)
+  %item.match = icmp eq i64 %left.item, %right.item
+  br i1 %item.match, label %loop.step, label %false
+loop.step:
+  %next.index = add i32 %index, 1
+  br label %loop.cond
+true:
+  ret i1 true
+false:
+  ret i1 false
 }

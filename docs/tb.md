@@ -60,6 +60,9 @@ Build and invocation details are documented in the repository or release `README
 - Top-level variable declarations are allowed, including `const` globals; they run in the generated entry wrapper.
 - Known scalar global initializers and simple assignments validate matching `int`, `bool`, `num`, and `string` types before LLVM generation. An `int` may initialize or replace a `num`; const qualifiers and the existing exception/enum string representation are normalized, and unknown source types remain deferred. A mismatch reports the global name and expected/actual scalar types.
 - A global `num` may be initialized by a decimal literal such as `num RATE = 1.25` or an integer literal such as `num COUNT = 5`. Decimal literals keep their written scale; integer literals use scale zero. Runtime initializers remain supported.
+- Global record constructor fields may use expressions, including named
+  constants and arithmetic. When those fields need evaluation, the constructor
+  runs in the normal global initialization order before `main`.
 - Top-level executable statements are rejected: executable code belongs inside `main` or other functions.
 
 Imports are expanded relative to the importing source file. Unmarked top-level
@@ -86,6 +89,11 @@ A private record does not hide a same-named public record or enum, or a private
 enum declared in the other file. Within its own file the private record takes
 precedence. A private enum likewise does not hide a same-named public record
 or enum in another file; its own file uses the private enum.
+Lambda parameter types follow the same visibility rules, including both
+parameters of an inline comparator. For example, a file declaring
+`private record Item(int value);` can sort its own `Item[]` with
+`items.sort((Item a, Item b) -> b.value - a.value)`. Importing that file
+does not make its private `Item` available to a caller's comparator.
 Private records and enums cannot appear in public function signatures, globals,
 or record fields.
 Private cached functions keep the existing parameter and return restrictions
@@ -103,18 +111,38 @@ int main():
 
 The local helper can call itself and sibling local helpers, and its name is
 visible throughout the enclosing function body. It can use its own parameters
-and locals plus module-visible names. It can also read enclosing `int` and
-`bool` parameters and direct-body locals, including const bindings. The current
-values are passed at each call, and captures are read-only inside the helper;
-the helper's own parameters and locals shadow outer names. Recursive and
-sibling calls forward the captured values. Enclosing `string` parameters and
-direct-body locals, including const bindings, can also be captured as read-only
-values; each call uses the current string value. Enclosing `int[]`, `bool[]`,
-`string[]`, `int[][]`, `bool[][]`, and `string[][]` parameters and direct-body
-locals, including const bindings, can also be captured as read-only values.
-Each call borrows the current array or grid, so caller mutation or reassignment
-is visible to later calls; a helper cannot reassign the captured name, write an
-element, or call a mutating array method.
+and locals plus module-visible names. A helper can read enclosing parameters
+and direct-body locals of the following types, including const bindings.
+
+- `int`, `bool`, and `string`
+- Arrays and two-dimensional grids of those types
+- Maps and sets
+
+Each call uses the current values. Collections are borrowed, so changes
+or reassignment by the caller are visible to later calls. The helper's own
+parameters and locals shadow outer names. Recursive and sibling calls
+forward the captures.
+
+Captures follow the rules for const parameters. A helper cannot reassign
+a capture, write an element, or call a mutating operation such as
+`visited.add(id)` or `counts.get_or_insert(id, 0)`.
+
+```tb
+int main():
+    set<int> visited = {1}
+    map<int, int> costs = {1: 5, 2: 8}
+
+    int cost(int id):
+        if (visited.contains(id)):
+            return costs[id]
+        return 0
+
+    print(cost(2))  # 0
+    visited.add(2)
+    print(cost(2))  # 8
+    return 0
+```
+
 Other managed captures are not supported. A helper whose
 name is shadowed by an enclosing local cannot read that local in place of a
 same-named global. Local function declarations inside deeper blocks, local
@@ -128,13 +156,27 @@ import cycle is a compiler error.
 - void — no return value; valid for function return types such as `void log(string s) { ... }`.
 - num — fixed-point numeric type (decimal stored as integer value + scale).
 - Numeric comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) compare the represented decimal values exactly across scales. `min` and `max` use the same comparison and preserve the selected operand's scale; equal values select the right operand.
-- string — immutable text value (single-quoted literal).
+- string — immutable text value (single-quoted literal). String indexing reads an element. To change the text, build a new string and assign it to the binding.
 - bool — compile-time and runtime boolean values (`true`, `false`).
 - file — runtime file handle produced by `open(...)`.
 - T[] — arrays of T (e.g. `string[]`, `int[]`, `string[][]`).
 - map<K, V> — use `{}` or `{'key': value}` in a typed context such as `map<string, int> counts = {};`.
+  - `map<int, set<int>>` stores a set of unique integers per key. A literal,
+    assignment or map copy takes an independent snapshot of each set. Reading
+    `graph[id]` returns a copy, or an empty set without inserting a missing key.
+    To change the stored set directly, use `graph.get_or_insert(id, {}).add(neighbor)`.
+    For example, adding the same neighbor twice leaves one edge. Replacing
+    `graph[id]` leaves any previously read sets unchanged.
+  - Maps with declared record keys support `int`, `bool` and `string` values.
+    Key fields can be integers,
+    booleans, strings, or nested records of the same kinds. Equality and hashing use
+    field values. Insertion snapshots the key, and `keys()` and iteration
+    yield independent keys in insertion order. For example, calling
+    `labels.entries()` on a `map<Pos, string>` returns an independent
+    `Entry<Pos, string>[]` in insertion order. Replacing a value keeps its
+    position and leaves earlier snapshots unchanged.
   - `counts.entries()` returns a snapshot of type `Entry<K, V>[]`. Both `Entry<K, V>` and `.entries()` are built in. Each record keeps its typed `key` and `value` together during sorting or reversal. For example, a `map<string, int[]>` produces `Entry<string, int[]>[]`. String and array keys follow insertion order. Integer keys follow `int_keys()` order.
-  - The native backend supports `int`, `string`, and `int[]` keys, plus direct `int[][]` keys with `bool`, `int`, `string`, `bool[]`, `int[]`, or `string[]` values. `map<int[], bool>`, `map<int[], int>`, `map<int[], string>`, `map<int[], bool[]>`, `map<int[], int[]>`, and `map<int[], string[]>` compare keys by length and ordered signed integer elements. `map<int[][], bool>`, `map<int[][], int>`, `map<int[][], string>`, `map<int[][], bool[]>`, `map<int[][], int[]>`, and `map<int[][], string[]>` compare keys by ordered deep integer contents. The map stores an independent snapshot of each inserted key; later changes to the source array or rows do not change the stored key. Duplicate keys replace the value and keep the first key's insertion position. Direct `int[]` key maps support indexing, membership, copying, and `keys()` snapshots; direct `int[][]` key maps support indexing, membership, and copying. `map<int[], bool>` stores primitive boolean values and `values()` returns an independent `bool[]` snapshot. `map<int[][], int>` returns an independent ordered `int[]` snapshot from `values()`, `map<int[][], int[]>` returns an ordered independent `int[][]` snapshot, `map<int[][], string[]>` returns an ordered independent `string[][]` snapshot, and `map<int[][], bool[]>` returns an ordered independent `bool[][]` snapshot. `map<int[], string>` and `map<int[][], string>` retain managed borrowed strings, copy unmanaged borrowed text, and transfer owned string temporaries; replacement prepares the new value before releasing the previous one. `map<int[], bool[]>`, `map<int[], int[]>`, `map<int[], string[]>`, `map<int[][], int[]>`, and `map<int[][], string[]>` copy borrowed rows when stored, transfer owned rows, and return an owned independent row snapshot on indexed reads. A missing array-valued read returns a new empty owned row; changing that array does not insert a key, so use `contains` to distinguish a missing key. A missing direct string read returns the existing null string value; use `contains` to distinguish a missing key from a stored empty string. Indexed `+=` on direct array-key string-valued maps accepts a string or integer right-hand side and treats a missing value as empty text. Its old value is retained before the right-hand side runs, so that side may safely replace the same entry. A bare empty `[]` used directly as a key in indexing, membership, `contains`, or a typed map literal receives the appropriate `int[]` or `int[][]` key type in the matching direct map context. `keys()` returns an owned `int[][]` snapshot for `int[]` keys; it is not supported for `int[][]` keys because the language cannot represent the required `int[][][]` result. `values()` returns ordered snapshots for `map<int[], int[]>` and `map<int[][], int[]>` (`int[][]`), `map<int[], bool[]>` and `map<int[][], bool[]>` (`bool[][]`), `map<int[], string[]>` and `map<int[][], string[]>` (`string[][]`); every row is an independent copy. The `bool[][]` result supports local and global bindings or function return, length and `is_empty` queries, row indexing and boolean indexing/assignment. Function parameters borrow the grid: mutations affect the caller, callees do not free the parameter, and returning a parameter creates an independent deep snapshot. Owned temporary arguments are released after a normal helper call. Record fields are supported; thread-pool transfer of boolean grids remains unsupported. These array-key map forms are supported as direct bindings, globals, function types, or record fields. Some nested combinations are accepted by existing generic map handling, but arbitrary nesting is not guaranteed; thread-pool transfer remains unsupported. Global maps follow process-lifetime retention, including replacement.
+  - The native backend supports `int`, `string`, and `int[]` keys, plus direct `int[][]` keys with `bool`, `int`, `string`, `bool[]`, `int[]`, or `string[]` values. `map<int[], bool>`, `map<int[], int>`, `map<int[], string>`, `map<int[], bool[]>`, `map<int[], int[]>`, and `map<int[], string[]>` compare keys by length and ordered signed integer elements. `map<int[][], bool>`, `map<int[][], int>`, `map<int[][], string>`, `map<int[][], bool[]>`, `map<int[][], int[]>`, and `map<int[][], string[]>` compare keys by ordered deep integer contents. The map stores an independent snapshot of each inserted key; later changes to the source array or rows do not change the stored key. Duplicate keys replace the value and keep the first key's insertion position. Direct `int[]` key maps support indexing, membership, copying, and `keys()` snapshots; direct `int[][]` key maps support indexing, membership, and copying. `map<int[], bool>` stores primitive boolean values and `values()` returns an independent `bool[]` snapshot. `map<int[][], int>` returns an independent ordered `int[]` snapshot from `values()`, `map<int[][], int[]>` returns an ordered independent `int[][]` snapshot, `map<int[][], string[]>` returns an ordered independent `string[][]` snapshot, and `map<int[][], bool[]>` returns an ordered independent `bool[][]` snapshot. `map<int[], string>` and `map<int[][], string>` retain managed borrowed strings, copy unmanaged borrowed text, and transfer owned string temporaries; replacement prepares the new value before releasing the previous one. `map<int[], bool[]>`, `map<int[], int[]>`, `map<int[], string[]>`, `map<int[][], int[]>`, and `map<int[][], string[]>` copy borrowed rows when stored, transfer owned rows, and return an owned independent row snapshot on indexed reads. A missing array-valued read returns a new empty owned row; changing that array does not insert a key, so use `contains` to distinguish a missing key. A missing direct string read returns the existing null string value; use `contains` to distinguish a missing key from a stored empty string. Indexed `+=` on direct array-key string-valued maps accepts a string or integer right-hand side and treats a missing value as empty text. Its old value is retained before the right-hand side runs, so that side may safely replace the same entry. A bare empty `[]` used directly as a key in indexing, membership, `contains`, or a typed map literal receives the appropriate `int[]` or `int[][]` key type in the matching direct map context. `keys()` returns an owned `int[][]` snapshot for `int[]` keys; it is not supported for `int[][]` keys because the language cannot represent the required `int[][][]` result. `values()` returns ordered snapshots for `map<int[], int[]>` and `map<int[][], int[]>` (`int[][]`), `map<int[], bool[]>` and `map<int[][], bool[]>` (`bool[][]`), `map<int[], string[]>` and `map<int[][], string[]>` (`string[][]`); every row is an independent copy. The `bool[][]` result supports local and global bindings or function return, length and `is_empty` queries, row indexing and boolean indexing/assignment. Function parameters borrow the grid: mutations affect the caller, callees do not free the parameter, and returning a parameter creates an independent deep snapshot. Owned temporary arguments are released after a normal helper call. Record fields are supported. These array-key map forms are supported as direct bindings, globals, function types, or record fields. Some nested combinations are accepted by existing generic map handling, but arbitrary nesting is not guaranteed; thread-pool transfer remains unsupported. Global maps follow process-lifetime retention, including replacement.
   - A scalar integer-backed enum used as a map key or value has the same `int` representation as an ordinary integer, so enum maps interoperate with maps that use the equivalent `int` type. One- and two-dimensional integer-backed enum arrays are supported as map values using the existing `int[]` and `int[][]` representations. One-dimensional enum arrays can also be keys in the direct `map<Opcode[], bool>`, `map<Opcode[], int>`, `map<Opcode[], string>`, `map<Opcode[], bool[]>`, `map<Opcode[], int[]>`, and `map<Opcode[], string[]>` forms. Two-dimensional enum arrays can be keys in direct `map<Opcode[][], bool>`, `map<Opcode[][], int>`, `map<Opcode[][], string>`, `map<Opcode[][], bool[]>`, `map<Opcode[][], int[]>`, and `map<Opcode[][], string[]>` forms; `map<int[][], bool>`, `map<int[][], int>`, `map<int[][], string>`, `map<int[][], bool[]>`, `map<int[][], int[]>`, `map<int[][], string[]>`, `map<Opcode[][], bool>`, `map<Opcode[][], int>`, `map<Opcode[][], string>`, `map<Opcode[][], bool[]>`, `map<Opcode[][], int[]>`, and `map<Opcode[][], string[]>` keys use deep content equality and snapshot the outer array and each non-null row when stored, so later source mutation does not change a key. Null rows compare equal only to null rows and differ from empty rows. Integer and enum array keys with equal contents address the same entry. Other value types, nested maps, and deeper-rank array keys remain unsupported. These rules apply to local and global bindings, function parameters and results, and direct record fields. Map subscript reads and writes require the key expression to match `K`; assignments require the stored expression to match `V`. A bare empty `[]` assigned to an array-valued map value receives the array type from the target, including integer-backed enum arrays. A bare empty `{}` assigned to a map value receives that map type from the target. Empty rows inside a map literal receive the appropriate array type, including normalized `int[]` rows inside a `Code[][]` value, when the literal initializes or reassigns a typed map, initializes or replaces a matching record map field, or is returned directly from a function declared to return the corresponding map type. This applies to local and global declarations, including const maps. Const string and integer keys and const stored values use their underlying types for matching. Const maps support reads but cannot be mutated.
   - Native array bindings require matching known types when initialized or reassigned, including mutable parameters and globals. Top-level `const` is ignored for matching, integer-backed enum arrays use their integer representation, and supported empty array literals receive their existing context. Unknown types remain deferred. For example, an `int[]` binding cannot take a `bool[]` value.
 - A known map used to initialize or reassign a map binding must have the same complete normalized type, including key, value, nested container, array rank, and declared record identity. A top-level `const` qualifier is ignored. This applies to local and global bindings and mutable parameters; an unknown type remains deferred. Empty maps and supported empty map-literal rows first receive their existing target context, then undergo the same type check. For example, `map<int, int> numbers = source;` rejects a known `map<int, string>` source.
@@ -278,6 +320,35 @@ captures resolve to the nearest binding visible when submission occurs.
 
   `int add(int a, int b): return a + b`
 
+  Public top-level functions can share a name if their parameter types or
+  argument counts differ. Direct calls and UFCS use the same overloads.
+  The receiver is the first argument.
+
+  ```tb
+  record Pos(int r, int c)
+
+  int solve(Pos p, string[] rows):
+      return p.r + p.c + rows.length()
+
+  int solve(Pos[] points, string[] rows):
+      int total = 0
+      for (Pos p : points):
+          total += p.solve(rows)
+      return total
+  ```
+
+  For a `Pos[] points`, both `solve(points, rows)` and `points.solve(rows)`
+  select the second function. Parameter names, `const` and return types
+  do not distinguish overloads. Enum types use their underlying types.
+  An empty array literal can take its type from a unique matching signature.
+  If both `size(int[])` and `size(string[])` exist, `size([])` is ambiguous.
+  Declare a typed array first to select one.
+
+  Overloading applies to named calls. Use distinct names for callbacks,
+  private functions in one file, local functions and the program entry point.
+  Builtins retain their existing priority. For example, `text.length()`
+  uses the native string operation even when `length(string)` is declared.
+
   When an explicit return value has a known type, it must match the declared
   function return type after `const` and enum normalization. A mismatch reports
   the function name, expected type, and actual type before LLVM is emitted. For
@@ -303,10 +374,14 @@ captures resolve to the nearest binding visible when submission occurs.
   parameter. Populated literals still need matching element types and nesting
   depth. The same empty-literal context is available for unambiguous UFCS calls
   to named tb functions, with the receiver checked as the first parameter,
-  including one-dimensional record arrays. For UFCS calls named `copy` or
-  `fill`, this context applies when a declared user function is selected and no
-  same-named record is declared. Other UFCS names that collide with builtins
-  remain excluded. Nested record-array ranks still do not receive
+  including one-dimensional record arrays.
+  When a named function shares a builtin name, a matching signature can
+  supply the array type before dispatch. For example, with a declared
+  `int last(string[] values)`, both `last([])` and `[].last()` infer
+  `string[]`. A typed `int[]` can still use the builtin `last()`.
+  The argument count and all other argument types must match. Multiple
+  matching overloads remain ambiguous. UFCS calls sharing a record name
+  are excluded from this inference. Nested record-array ranks still do not receive
   empty-literal argument context; builtin and record-constructor dispatch
   retain their existing behavior.
 
@@ -314,6 +389,12 @@ captures resolve to the nearest binding visible when submission occurs.
   declared number of arguments. A UFCS receiver counts as the first argument.
   A mismatch is reported before argument type checks, for example
   `call combine expects 2 arguments, got 1`.
+
+  For an argument type mismatch, the compiler points to the source token
+  when available. A UFCS receiver is argument 1, so a mismatch in
+  `value.scale(factor)` at argument 2 highlights `factor`. For an indexed
+  binding or field the diagnostic points to its base name. For a populated
+  array literal it can point to the first element.
 
   At those same resolved direct and UFCS calls, when both an argument and its
   parameter normalize to primitive scalar types (`int`, `bool`, `num`, or
@@ -348,20 +429,49 @@ captures resolve to the nearest binding visible when submission occurs.
 
   `cached int fib(int n): ...`
 
-  `cached` memoizes `int`-returning helper functions. The current implementation supports a single cacheable parameter such as `int`, `string`, `bool`, enums, and cacheable record values. Cached record parameters may contain scalar fields, nested cacheable records, and nested cacheable arrays such as `int[]`, `int[][]`, `string[]`, or `bool[][]`.
+  A cached function can return `int`, `bool` or `set<int>`. Its arguments
+  can be one or more integers, a single string, or a single nonempty
+  record whose fields are all integers. For example, `cached int paths(int
+  row, int column)` stores a separate result for each ordered pair.
 
-  Native memoization currently covers one `int` parameter or a simple record with one or two `int` fields. These tables are synchronized across workers. The function body runs outside the cache lock, so recursive calls and exceptions remain supported. Simultaneous misses may evaluate the body more than once. A full native cache evaluates missing keys without storing them.
+  Each function uses a native map with room for up to 65,536 entries.
+  String keys compare by content. Multiple integers and record fields
+  form an ordered key that compares all 64 bits of every component.
+  Cached sets are private snapshots retained for the lifetime of the
+  program. Each call returns an independent mutable set.
+
+  Cache tables are synchronized across workers. The function body runs outside
+  the cache lock, so recursive calls and exceptions remain supported.
+  Simultaneous misses may evaluate the body more than once. A full table
+  evaluates missing keys without storing them.
+
+The compiler reports the source file, line, and column for undeclared names,
+type mismatches in declarations and assignments, indexed writes to strings,
+and non-boolean loop and branch conditions. It also locates common index type
+errors, invalid receivers for `to_int()` and `to_num()`, and incorrect
+argument types in `substring` and `split` calls and the string methods
+`char_at`, `replace`, `contains`, `index_of`, `starts_with`, `starts_with_at`,
+and `ends_with`. When the compiler can identify a single-line argument
+token, it marks its first character with `^` and the rest with `~`. Lexer and parser
+errors on source tokens use the original file and position, including in
+imported modules. When source text is available, the diagnostic shows the line
+and a caret. File paths within the entry file's directory are displayed
+relative to that directory.
 
 6. Expressions and operators
 
 - Arithmetic: `+`, `-`, `*`, `/`, `%`. Unary `-` accepts `int` and `num` values, including `const` values, and preserves the operand type.
 - Known operands for binary `+`, `-`, `*`, and `/` are checked before LLVM generation. Numeric arithmetic accepts `int` and `num` pairs; `+` also concatenates `string` with `string` or `int` in either order. Other known operand pairs receive a compiler diagnostic. An operand whose type is still unknown keeps the existing deferred behavior.
 - Integer `%`, `&`, `|`, `^`, `<<`, and `>>` require `int` operands when their types are known; `const int` operands use their underlying `int` type. Other known types, including `num` values with scale zero, are rejected. The same rule applies to ordinary compound assignments such as `values[0] ^= mask` and `point.value %= divisor`.
-- Integer `/` and `%` use signed truncating division. Division rounds toward zero, and the remainder keeps the sign of the left operand. Examples: `(0 - 5) / 3` is `-1`, `(0 - 5) % 3` is `-2`, `5 % (0 - 3)` is `2`, and `(0 - 5) % (0 - 3)` is `-2`. A zero divisor, or `INT64_MIN` divided or remaindered by `-1`, aborts the process. The same rule applies in integer-array `map` operations; an empty source array performs no element operation.
+- Integer `/` and `%` use signed truncating division. Division rounds toward zero, and the remainder keeps the sign of the left operand. Examples: `(0 - 5) / 3` is `-1`, `(0 - 5) % 3` is `-2`, `5 % (0 - 3)` is `2`, and `(0 - 5) % (0 - 3)` is `-2`. A zero divisor, or `INT64_MIN` divided or remaindered by `-1`, aborts the process. Integer remainder with a zero divisor prints `integer remainder by zero` to standard output before aborting. The same rule applies in integer-array `map` operations; an empty source array performs no element operation.
 - Compile-time `num` arithmetic keeps the highest operand precision for `+`, `-`, `*`, and `/`. For example, `1.5 + 2.50` yields `4.00`, `2.50 * 1.5` yields `3.75`, and `2.50 / 1.5` yields `1.67`.
 - Bitwise integers: `&`, `|`, `^`, `<<`, `>>`.
 - Integer shifts require a non-negative shift count; a negative runtime count aborts. Counts `>= 64` shift all bits out: `x << 64` becomes `0`, and `x >> 64` becomes `0` for non-negative `x` or `-1` for negative `x`.
 - Comparison: `==`, `!=`, `<`, `<=`, `>`, `>=`.
+- `==` compares matching `int[]` or `int[][]` operands by length and element
+  order, stopping at the first difference. Nested arrays compare row by row.
+  `!=` returns the inverse. An empty array literal can take its type from
+  the other operand, and skipped rows in a grown grid compare as empty rows.
 - Relational comparisons support matching `string` operands as well as the existing numeric operands. Strings compare lexically and case-sensitively by the sign of the bytewise `strcmp` result; this is not locale-aware or Unicode collation. A string may only be ordered against another string. This also applies to submitted string-task expressions and blocks.
 - Boolean: `&&`, `||`, unary `!` (and aliases `and`, `or`, `not`). Logical operators and boolean negation require `bool` operands and return `bool`. `const` qualifiers are ignored. Known incompatible operands are rejected during type checking, including inside an expression arm that is not selected at runtime. Logical operators evaluate the left operand once, then evaluate the right operand only when needed: `&&` / `and` skip it when the left is false, and `||` / `or` skip it when the left is true. This also applies in global initializers and workers. Both operands are type checked even when the right operand is skipped at runtime. For example, `values.length() > 0 && values[0] > 0` safely guards an empty array.
 - Assignment: `=`, with compound operators `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, and `>>=`, plus postfix `++` / `--` shorthand for identifier assignments.
@@ -372,11 +482,44 @@ captures resolve to the nearest binding visible when submission occurs.
 - Conditional expression: `condition ? whenTrue : whenFalse`. The condition must be `bool` and is evaluated once; only the selected arm runs. Both arms are checked statically and must have matching underlying types. Native result types include `int`, `bool`, `num`, `string`, `bool[]`, `int[]`, `string[]`, `int[][]`, `string[][]`, `set<int>`, `set<string>`, maps, and records. Matching `num` arms keep the selected value and its scale. Matching `set<int>` and `set<string>` arms preserve the selected set; ordinary binding and return rules copy borrowed sets and release or transfer owned sets as appropriate. Nested conditionals keep their usual precedence. Submitted lambdas support conditional expressions with `int`, `bool`, `string`, `int[]`, `int[][]`, or `string[]` results; `num`, `bool[]`, and other array ranks remain unsupported there. Borrowed array or record results refer to the selected value; ordinary binding and return ownership rules still apply.
 - Lambdas: single-parameter lambdas such as `int x -> x * 2`, block lambdas such as `int[] row -> { return row[0] < 0; }`, and multi-parameter comparator lambdas such as `(int a, int b) -> a - b`.
 - UFCS (parser sugar): `value.method(args)` lowers to `method(value, args)` — parser-only sugar, no dynamic dispatch.
-- Native `contains` builtins return `bool` for strings, `int[]`, `bool[]`, `string[]`, maps, and sets. A matching declared `contains` function takes precedence when its parameter types exactly match the arguments; otherwise, native builtin dispatch applies. UFCS is parser sugar, so it follows the same rule. Direct calls and UFCS both support set membership, including `set<int>`, `set<string>`, and `set<Record>`. String set membership compares string contents. For example, an `int[]` with no matching user function uses native membership for both `contains(values, item)` and `values.contains(item)`.
+- Native `contains` builtins return `bool` for strings, searchable arrays and grids, maps, and sets. A matching declared `contains` function takes precedence when its parameter types exactly match the arguments; otherwise, native builtin dispatch applies. UFCS is parser sugar, so it follows the same rule. Direct calls and UFCS both support set membership, including `set<int>`, `set<string>`, and `set<Record>`. String set membership compares string contents. For example, an `int[]` with no matching user function uses native membership for both `contains(values, item)` and `values.contains(item)`.
 - Native maps abort if allocation of the map header or a backing table fails during construction or growth. Linear maps abort before inserting a new key if the entry count would exceed 2,147,483,647. Hash-backed maps grow only when inserting a new key. Updating an existing key preserves capacity. An insertion aborts if the load threshold requires growing beyond 2147483647 slots.
+- FIFO and priority queues accept `int` and declared records. Both check
+  the element type on `push`. To queue a `bool`, a `string` or an array,
+  wrap it in a record such as `record Job(int rank, string name)`.
+- A FIFO `queue<int>` or `queue<Record>` can be initialized with `[]` or
+  a list of items, such as `queue<int> pending = [1, 2]`. Use `push(item)`
+  to enqueue and get the new length, `pop_left()` to remove and return the
+  oldest item, and `length()` or `is_empty()` to query the queue. Popping
+  from an empty queue aborts. Popping takes constant time, and pushing takes
+  amortized constant time. Queue bindings share the same queue. Inserting a
+  borrowed record copies it, and popping a record transfers ownership to the
+  caller. Unpopped records are released when the last queue binding goes away.
+  Queue types are supported for local variables, parameters, and function
+  results.
 - Native `set<int>` supports up to 2147483647 distinct values. Adding another distinct value at that limit aborts. Adding an existing value preserves the length. Construction and growth also abort if a required allocation fails.
 - `set<int>.remove(item)`, `set<string>.remove(item)`, and `set<Record>.remove(item)` remove one matching value and return `true` when it was present, or `false` when it was absent. String sets compare string contents. Record values use the same structural field equality as `contains`; set record fields may be `int`, `bool`, or `string`. The remaining values keep their insertion order. For example, `pending.remove(node_id)` reports whether the node was still pending. A matching user-defined `remove` method takes precedence. Const sets cannot be mutated.
 - Native `set<string>` values support `add(item) -> int`, `contains(item) -> bool`, `remove(item) -> bool`, `length() -> int`, `is_empty() -> bool`, `union(other)`, `intersection(other)`, and `difference(other)`. Membership, duplicate detection, removal, and set algebra compare string contents. Results keep insertion order and own independent string storage; `add` returns the set length, and adding a duplicate leaves its order unchanged. Borrowed strings are copied into the set, while owned strings transfer to it. Direct `contains(values, item)` and UFCS `values.contains(item)` both use the native set operation when no matching declared function takes precedence.
+- Use `item in seen` and `item not in seen` with a `set<Record>` when the
+  item has the set's declared record type. Membership compares the fields
+  structurally, using the same equality as native record-set `contains`.
+- Native `set<int[]>` supports literals, `add(item)`, `contains(item)`,
+  `in`, `not in`, `length()`, and `is_empty()`. Array elements are compared
+  by contents and order. The set copies arrays on insertion, so changing the
+  original array leaves the stored key intact. `add` returns the number of
+  distinct arrays in the set.
+  - `rows.remove(item)` returns `true` if it removed an equal row. Remaining
+    rows keep their order. Adding the removed row again places it last.
+    Successful removal rebuilds the table and copies the remaining rows.
+  - `rows.to_array()` and `to_array(rows)` return an independent `int[][]`
+    snapshot in insertion order. Editing a snapshot row leaves the set unchanged.
+  - `union`, `intersection` and `difference` take another `set<int[]>` and
+    return an independent set. Union appends previously unseen rows from the
+    second set. Intersection and difference keep matching and nonmatching
+    rows respectively, in receiver order. For example, `[1, 2]` and `[2, 1]`
+    are distinct rows in all three operations.
+- `values.to_array()` and `to_array(values)` copy a `set<int>` to an independent mutable `int[]` in insertion order. For example, `values.to_array().sum()` sums the unique elements.
+- `print(values)` displays integer, string, and record sets in insertion order, enclosed in braces. Record elements print their field names and values.
 - `set<Record>.union(other)` returns a new set containing the receiver's values followed by values from `other` that are not structurally equal to an earlier value. Both operands must have the same declared record type; record fields supported by set equality are `int`, `bool`, and `string`. The result owns cloned records, so adding or removing result values does not change either input. A const receiver is allowed, and a matching user-defined `union` method takes precedence.
 - `set<int>`, `set<string>`, and `set<Record>` support `intersection(other)` and
   `difference(other)`. Intersection keeps receiver values also present in
@@ -392,42 +535,104 @@ captures resolve to the nearest binding visible when submission occurs.
 
 ### Thread pools and futures
 
-- A zero-argument `pool.submit(() -> expression)` worker may capture one visible `string[]` binding with any number of `int` or `bool` values, or one `bool[]` binding by itself. The captured values become read-only worker inputs and are copied synchronously during submission, so later mutation or scope exit does not change them. The worker may index the string-array snapshot, query it, iterate it, or pass it to a matching declared helper. A `bool[]` capture cannot be combined with other values; other managed captures cannot be combined with a `string[]` capture.
-- `thread_pool(n)` creates an explicit pool with exactly `n` worker threads. `n` must be from `1` to `2147483647`. If allocation, synchronization initialization, or worker creation fails during startup, any started workers are stopped and joined, initialized resources are released, and the process exits with `thread_pool startup failed`. A partially started pool is never returned. If the thread runtime cannot allocate a submitted task, future, or supported task-argument snapshot, the process exits with `thread_pool submission failed` before a worker can access a missing allocation.
+- A zero-argument `pool.submit(() -> expression)` worker may capture one or more visible `string[]` bindings with any number of `string`, `int` or `bool` values, or one `bool[]` binding by itself. The captured values become read-only worker inputs and are copied synchronously during submission, so later mutation or scope exit does not change them. The worker may index the string-array snapshot, query it, iterate it, or pass it to a matching declared helper. A `bool[]` capture cannot be combined with other values.
+- `thread_pool(n)` creates an explicit pool with exactly `n` worker threads. `n` must be from `1` to `2147483647`. If allocation, synchronization initialization, or worker creation fails during startup, any started workers are stopped and joined, initialized resources are released, and the process exits with `thread_pool startup failed`. A partially started pool is never returned. The runtime checks worker table and array snapshot sizes before allocation. If the thread runtime cannot allocate a submitted task, future, or supported task-argument snapshot, the process exits with `thread_pool submission failed` before a worker can access a missing allocation.
 - `pool.submit(work)` or `pool.submit(work, value)` queues a top-level named function and returns `future<T>` immediately. When a value is supplied, its type must match the worker's single parameter type. Passing a `const` binding uses its underlying value type.
-- Named workers may also use the exact signature `T fn(string, int[])`, with `T` equal to `int`, `bool`, or `string`, submitted as `pool.submit(work, text, values)`. Submission retains the string and copies the integer array synchronously; a named worker may mutate its private array copy. A zero-argument inline lambda may capture one visible `string` together with any number of visible `int` and `bool` bindings. Its string is retained, scalar values are copied into a private read-only worker environment, and later caller changes do not affect the task. It may also capture two or more visible strings when all captures are strings; these become a read-only `string[][]` snapshot and may not be combined with scalars or arrays. Both forms use the existing future result handling, including repeatable awaits and worker exceptions. The separate `string[]` plus scalar capture form above follows the existing string-array task result rules. Mixed capture combinations involving `bool[]` or nested grids remain unsupported. Existing `int[]` plus scalar lambda captures are unchanged.
-- Named workers may also use the exact signature `T fn(string[], int[])`, with `T` equal to `int`, `bool`, or `string`, submitted as `pool.submit(work, lines, options)`. Submission copies both arrays synchronously, and the named worker may mutate its private copies.
-- An explicit `string[]` lambda task may capture any number of visible `int` and `bool` bindings with the same scalar results, one or more visible `string` bindings when every capture is a string, or one or more visible `string[]` bindings when every capture is a `string[]`. The task input and captured arrays are snapshotted synchronously into a read-only `string[][]` environment; string captures are retained in the same form. Caller mutation or reassignment does not change the worker's values. Expression and scalar-block bodies support matching declared helper calls, repeatable awaits, and worker exceptions. String captures and `string[]` captures cannot be mixed with scalars or each other; other managed captures remain unsupported.
-- A zero-argument worker can capture two or more `string[]` bindings when all its captures are string arrays. For example, `pool.submit(() -> compare_lines(left, right))` snapshots both arrays at submission. Captured bindings are read-only in the lambda. The worker may return `int`, `bool`, or `string`.
-- Named `int fn(bool[][])` and `bool fn(bool[][])` workers are supported. Submission deep-copies the grid and every row, so later caller mutation or scope exit does not change the worker's input. Named `int fn(string[])` and `bool fn(string[])` workers retain their existing string snapshot behavior.
-- Named `int fn(string[][])`, `bool fn(string[][])`, and `string fn(string[][])` workers receive a private deep snapshot of the outer grid and each row; the runtime retains each string until the worker finishes. The worker may mutate its private grid. Inline `string[][]` task parameters and a zero-argument lambda capturing one visible `string[][]` binding by itself support `int`, `bool`, and `string` results; lambda inputs are read-only, cannot be combined with other captures, and may be indexed, queried, or passed to matching `const string[][]` and `const string[]` helpers. Submission copies the grid synchronously, so caller mutation and scope exit do not change the worker input. Other result types and mixed captures remain unsupported.
+- Named workers may also use the exact signature `T fn(string, int[])`, with `T` equal to `int`, `bool`, or `string`, submitted as `pool.submit(work, text, values)`. Submission retains the string and copies the integer array synchronously; a named worker may mutate its private array copy. A zero-argument inline lambda may capture one visible `string` together with any number of visible `int` and `bool` bindings. Its string is retained, scalar values are copied into a private read-only worker environment, and later caller changes do not affect the task. It may also capture two or more visible strings when all captures are strings; these become a read-only `string[][]` snapshot. The combinations with string arrays are described below. Both forms use the existing future result handling, including repeatable awaits and worker exceptions. The separate `string[]` plus scalar capture form above follows the existing string-array task result rules. Mixed captures involving `bool[]` remain unsupported. Existing `int[]` plus scalar lambda captures are unchanged.
+- Named workers may also use the exact signature `T fn(string[], int[])`, with `T` equal to `int`, `bool`, `string` or `string[]`, submitted as `pool.submit(work, lines, options)`. Submission copies both arrays synchronously, and the named worker may mutate its private copies.
+- A zero-argument worker can capture multiple `string[]` bindings and mix
+  them with `string`, `int` and `bool` bindings. For example,
+  `pool.submit(() -> enabled ? prefix + words[i] : fallback)`
+  snapshots all five bindings. A worker with an explicit
+  `string[]` parameter can use the same mix, as in
+  `pool.submit(string[] row -> prefix + row[i] + words[1], input)`.
+  These workers may return `int`, `bool`, `string` or `string[]`.
+- Submission copies each array and retains the strings before returning.
+  The worker reads these snapshots even if the caller changes an element,
+  reassigns a string, or leaves scope. Captured bindings are read-only.
+  An explicit `string[]` argument is evaluated once before the captures.
+- A submitted lambda can mix `int[][]`, `bool[][]` and `string[][]` grids
+  with `int` and `bool` values. It can take an explicit argument of any of
+  those five types. For example, `pool.submit(int i -> flags[i][0] ? names[i][0] : 'off', row)`
+  evaluates `row` once before reading the captures.
+- Workers combining different grid types may return `int`, `bool`, `string`
+  or a one- or two-dimensional array of any of those types. For example,
+  `pool.submit(() -> names[indexes[0][0]])` selects a string row using
+  an integer grid and returns a `future<string[]>`. The future keeps the
+  row alive after the worker finishes. Each `await()` copies the result,
+  including every row of a returned grid.
+- A named worker taking `(int[][], bool[][], string[][])` in that order
+  supports the same results. For example,
+  `pool.submit(check, numbers, flags, words)` snapshots all three grids
+  before returning. Workers using only one grid type keep the result
+  types supported for that input.
+- Submission copies each grid independently, including empty and ragged
+  rows. Even when two bindings refer to the same grid, a helper changing
+  one private snapshot leaves the other unchanged. Repeated reads of one
+  binding see the same snapshot. Named workers can take `(bool[][], int[])`
+  or `(string[][], int[])` with the same result types as their single-grid
+  counterparts. Both arguments are private snapshots.
+- Workers returning `bool[][]` or `string[][]` can take no arguments,
+  a grid matching the result type, or a matching grid followed by an
+  `int[]`. A lambda can capture grids of the result type together with
+  `int` and `bool` values. For example, `pool.submit(() -> flags)` returns
+  a `future<bool[][]>` when `flags` is a boolean grid. Each `await()`
+  copies the outer grid and every row, including empty rows. Editing a
+  result leaves the submitted grid and later results unchanged.
+- Named `int fn(bool[][])`, `bool fn(bool[][])`, `bool[] fn(bool[][])` and `bool[][] fn(bool[][])` workers are supported. Submission deep-copies the grid and every row, so later caller mutation or scope exit does not change the worker's input. Named `int fn(string[])` and `bool fn(string[])` workers retain their existing string snapshot behavior.
+- Named `int fn(string[][])`, `bool fn(string[][])`, `string fn(string[][])`, `string[] fn(string[][])` and `string[][] fn(string[][])` workers receive a private deep snapshot of the outer grid and each row; the runtime retains each string until the worker finishes. The worker may mutate its private grid. Inline `string[][]` task parameters and zero-argument lambdas capturing visible `string[][]` bindings support `int`, `bool`, `string`, `string[]` and `string[][]` results when all grids contain strings; lambda inputs are read-only, may be combined with other grids and `int` and `bool` captures, and may be indexed, queried, or passed to matching `const string[][]` and `const string[]` helpers. Submission copies the grid synchronously, so caller mutation and scope exit do not change the worker input. Other result types and captures of other managed types remain unsupported.
 - In a submitted lambda block, `for (const string[] row in batches)` iterates a direct `string[][]` binding. Each row is a loop-local copy. A nested loop can iterate its strings with a `string` or `const string` iterator. A declared helper call returning `string[][]` can supply the iterable. The helper runs once, and the owned grid is released when traversal ends or the worker exits.
 - A named `num` worker may return `num` with `num fn()`, `num fn(num)`, `num fn(int)`, or `num fn(int[])`; a `const` parameter uses its underlying value type. An `int[]` argument is copied when submitted, so later caller mutation or scope exit does not change the worker input. These calls return `future<num>` and support `await()`, `is_done()`, and `wait_for()`. Other named `num` task signatures remain unsupported.
 - Submitted lambdas may return `num` from fixed-point expressions or scalar blocks. An `int` or `int[]` task parameter may return `num`; a `num` task parameter must return `num`. An `int[]` task parameter is read-only and receives a submission-time snapshot, so caller mutation and scope exit do not change the worker input. Numeric literals, negation, arithmetic, comparisons, and declared helper calls follow the ordinary `int`/`num` rules. Blocks retain the existing scalar local and assignment rules and support initialized managed locals as described below; `num` locals and assignment to a `num` parameter are unsupported. A zero-argument lambda may return `num` with no captures, one captured `int` or `bool`, or multiple captured `int`/`bool` values. Multiple captures are packed into an `int[]` snapshot; booleans use 0 or 1, and later caller changes do not change the worker values. Strings and managed captures remain unsupported. A `num` result with an explicit task parameter cannot capture values. The existing future result scale and repeated `await()` behavior are used.
 - In block workers, a lambda returning `num` may capture any number of `int` or `bool` bindings; captures of strings, arrays, and other types are unsupported.
 - A local or global binding initialized or reassigned from a future-producing expression must match the exact `future<T>` type. This check applies when either the declared binding or produced value is a future, including const-qualified bindings; for example, assigning `future<bool>` to `future<int>` reports the binding name and both types.
-- Submitted lambda blocks may declare initialized local `string`, `int[]`, `bool[]`, `string[]`, `int[][]`, `bool[][]`, and `string[][]` bindings when an existing worker expression infers the exact declared type. A declaration is available after its initializer. Locals may be read, queried, passed to matching declared helpers, indexed, and iterated where the current worker rules allow it. Mutable `string`, `int[]`, `bool[]`, `string[]`, `int[][]`, `bool[][]`, and `string[][]` locals may be reassigned from supported expressions of the same type, using the ordinary local copy and transfer rules; direct self-assignment is allowed. Constructors, records, maps, sets, thread pools, futures, nested closures, and new initializer expression forms remain unsupported. Boolean-grid reassignment accepts only expressions whose type is already supported in a worker, such as an in-scope grid binding. The compiler releases owned managed local slots on normal worker return and when an exception escapes the worker; expression temporaries that were not stored in a slot remain outside this cleanup.
-- `pool.submit(() -> expression)` accepts an inline zero-argument worker. Its body may use literals, calls to declared top-level helpers, and captured `int` or `bool` bindings visible from the enclosing function or uniquely declared top-level globals. It may also capture exactly one `string`, `int[][]`, `bool[][]`, or `string[][]` binding by itself, one or more `int[]` bindings together with any number of scalar captures. The nearest binding visible at the submission point is captured, including a parameter, a preceding local, or an enclosing loop or branch binding. A declaration enters scope after its initializer, and bindings in completed or sibling scopes do not hide an outer binding. A uniquely declared global remains available wherever no nearer local or parameter is visible. Captures are snapshotted when `submit` runs: strings retain their submitted value and arrays receive private deep copies, so later caller reassignment or mutation does not change the worker's view. Each captured array binding gets an independent snapshot, even when distinct bindings refer to the same caller array; repeated references to one binding share its worker-private array. Captured bindings are read-only, though a declared helper may mutate an array snapshot passed to it. A captured `int[]` may be indexed, passed to a matching declared helper, queried with `length()` or `is_empty()`, and iterated directly in a block. Captured strings and nested integer arrays support the same queries and matching helper calls; captured boolean and string grids may be indexed, queried, and passed to matching const helpers. Any number of scalar captures may produce direct `int` or `bool` results. A submitted lambda may also return an in-scope `string`, `int[]`, `int[][]`, or `string[]` identifier, or a matching declared helper call that produces one of those types, including nested helper calls and existing queries or indexing over helper results. For example, a helper returning `string[]` may supply an argument to another helper inside a submitted lambda, and a helper-produced `string[]` may be indexed to a `string`. An `int[]` helper result may be indexed to an `int`. Direct indexing of an owned `int[][]` result from a helper call is also supported when that temporary has only that row-index use in the same block: the selected row is copied before the outer array is released. Named and borrowed nested arrays continue to yield borrowed rows. Across submitted blocks, foreach accepts a direct `int[]` task parameter or capture, direct `bool[]` or `string[]` task parameters, and a direct `int[][]` task parameter with a `const int[]` row iterator. Nested scalar iteration over each row is supported. Each `const int[]` row iterator is a loop-local copy. Indexed scalar reads from an in-scope `int[][]` parameter or capture remain supported. In worker blocks, foreach also accepts a selected row from a direct in-scope `int[][]` or `bool[][]` binding, including task parameters and captures. The row is copied once before iteration, so helper mutation or replacement of the source row cannot invalidate the loop. A nonempty inline int[] literal can also be used as a foreach iterable in a submitted worker block; each element must have a known int type, the literal is evaluated once, and its temporary is released on normal completion, break, return, or an escaping worker exception. Empty untyped literals, nested-grid literals, literals with non-int elements, and literals in array-callback blocks remain unsupported; existing helper-call and indexed-row foreach rules are unchanged. These results use the existing future result handling, so returned strings remain valid and each await of an array result yields an independent mutable snapshot. A block form `pool.submit(() -> { ... })` supports scalar locals, scalar-local assignments, the managed local declarations described above, control flow, and returns. The lambda takes no task argument. Lambda results may be `future<int>`, `future<bool>`, `future<num>`, `future<string>`, `future<int[]>`, `future<int[][]>`, or `future<string[]>` when all return expressions have the same exact type and each path returns or throws. Other managed capture combinations, arbitrary direct global access, builtin-only calls, other method calls, constructors, function values, and nested closures remain unsupported.
-- `pool.submit(int x -> expression, value)` and `pool.submit(bool flag -> expression, value)` accept a single-parameter inline scalar worker. The supplied value must match the parameter type; const `int` and `bool` values are accepted. The body may also read captured `int` and `bool` bindings visible from the enclosing function or uniquely declared globals, using the nearest binding at the submission point. The task argument is evaluated once before capture values are read, and captures are copied when `submit` runs. The explicit parameter may be assigned inside a block; captured values are read-only. The parameter shadows an enclosing binding with the same name. The body may return `int`, `bool`, `string`, `int[]`, `int[][]`, or `string[]`, using the parameter, captures, literals, and calls to declared top-level helpers. Matching conditional expressions may also return `string`, `int[]`, `int[][]`, or `string[]` values. Helper calls support exact arity and argument checking, nested and forward calls, and cached functions; helper parameters may be `int`, `bool`, `string`, `int[]`, `int[][]`, or `string[]`. Managed helper results may be passed to matching helpers, queried with existing `length()` or `is_empty()` calls, or indexed using the existing array rules. An `int[]` helper result can be indexed to an `int`. Direct indexing of an owned `int[][]` result from a helper call is also supported when that temporary has only that row-index use in the same block: the selected row is copied before the outer array is released. Named and borrowed nested arrays, including indexed rows from an in-scope `int[][]` parameter or capture, continue to yield borrowed rows. Across submitted blocks, foreach accepts a direct `int[]` task parameter or capture, direct `bool[]` or `string[]` task parameters, and a direct `int[][]` task parameter with a `const int[]` row iterator. Nested scalar iteration over each row is supported. Each `const int[]` row iterator is a loop-local copy. Integer arithmetic, bitwise and shift operators require `int` operands; ordered comparisons accept two `int` operands or two `string` operands, with mixed pairs rejected; equality requires matching `int`, `bool`, or `string` operands. Boolean negation and logical operators require `bool` operands. The expression determines the result type, so `int x -> x > 0` returns `bool`. Builtin-only calls, other method calls, constructors, function values, and nested closures remain unsupported.
-- `pool.submit(bool[] flags -> expression, value)` accepts an explicit boolean-array task parameter with an `int` or `bool` result. The task argument must have type `bool[]`; the worker receives the existing private snapshot made at submission, so later caller mutation does not affect it. The read-only parameter can be indexed, queried with `length()` or `is_empty()`, or passed to a declared helper that accepts `bool[]`. Expression and scalar block bodies are supported. Additional captures and `bool[]` lambda results are unsupported. Fixture 269 covers a `length()` expression; fixture 595 covers helper calls, indexing, block control flow, empty arrays, mutation after submit, and repeated awaits; fixture 596 preserves the capture rejection. A scalar block may also iterate this direct task parameter with `for (bool flag : flags)` or a `const bool` iterator; other bool-array expressions remain unsupported (fixtures 630/631).
-- `pool.submit(bool[][] grid -> expression, value)` accepts an explicit boolean-grid task parameter with an `int` or `bool` result. Submission deep-copies the grid and every row, so later caller mutation does not affect the worker. The read-only parameter can be indexed, queried, or passed to a matching declared helper. A block worker may iterate the grid with a `const bool[]` row iterator and then iterate each row with a `bool` or `const bool` iterator. Additional captures and `bool[][]` lambda results are unsupported. Fixture 781 covers a boolean result; fixture 788 covers row iteration, ragged and empty rows, and snapshot isolation; fixtures 789–792 preserve the mixed-capture, read-only, result-type, and const-row boundaries.
-- A submitted lambda may take a `string`, `int[]`, or `int[][]` task parameter and return `int`, `bool`, or a managed value produced by a matching declared helper, using either an expression or the scalar block form described below. String-valued workers may use the existing no-argument, `int`, `bool`, `string`, `int[]`, `int[][]`, and `string[]` task signatures. Named workers and lambdas may return strings from `int[]`, `int[][]`, or `string[]` task arguments. A zero-argument lambda may capture the combinations described above; an explicit scalar task parameter may combine with scalar captures in an `int[]` environment, and an explicit `int[]` task parameter may combine with scalar captures and additional `int[]` captures in an `int[][]` environment. Explicit `string` and `int[][]` task parameters cannot capture additional bindings. Array task parameters or extra captures may also concatenate strings inside `int` or `bool` results. A worker may pass through its managed parameter as a result, and an `int[][]` parameter may return an indexed `int[]` row. All block return expressions must have the same exact type and every path must return or throw. The parameter may be passed whole to a declared top-level helper whose matching parameter has the same managed type; helpers may also take scalar arguments and return `int`, `bool`, `string`, `int[]`, or `int[][]`. Managed helper results can be passed to further helpers and queried with `length()` or `is_empty()`. An `int[]` helper result may be indexed to an `int`. Direct indexing of an owned `int[][]` result from a helper call is also supported when that temporary has only that row-index use in the same block: the selected row is copied before the outer array is released. Named and borrowed nested arrays, including an in-scope `int[][]` parameter, continue to yield borrowed rows. Across submitted blocks, foreach accepts a direct `int[]` task parameter or capture, direct `bool[]` or `string[]` task parameters, and a direct `int[][]` task parameter with a `const int[]` row iterator. Nested scalar iteration over each row is supported. Each `const int[]` row iterator is a loop-local copy. Managed lambda parameters are read-only in the worker. Const caller bindings and const helper parameters are accepted. Strings remain valid for the task, and submitted arrays are private snapshots; a helper may mutate its array parameter without changing the caller's array. An `int[]` task parameter may also capture read-only `int` or `bool` bindings and one or more `int[]` bindings from the enclosing function or eligible globals. The task argument is evaluated once before capture values are read; the task array and each captured array binding are snapshotted when `submit` runs, so later caller changes do not affect the worker. Distinct bindings receive independent snapshots even when they refer to the same source array; repeated references to one binding share its worker snapshot. Array task and capture bindings are read-only in the worker, though a declared helper may mutate a private snapshot passed to it. Captured arrays may be indexed, passed to matching helpers, queried with `length()` or `is_empty()`, and iterated directly in a block. Other managed captures, direct mutation, and nested closures remain unsupported for lambdas with an explicit task parameter; string-array indexing is supported for an explicit `string[]` parameter, as described below. A worker may directly index `int[]` to read an `int`, or `int[][]` to read a borrowed `int[]` row and then an `int`; index expressions must have type `int` and are evaluated once. It may call zero-argument `length()` and `is_empty()` on a string, an `int[]`, an `int[][]`, or a borrowed row from a nested array. These reads can appear in expression and scalar block workers, and borrowed rows can be passed to matching declared helpers. Fixtures 311 and 312 cover managed parameter reads and helpers; fixture 314 covers scalar captures, array and capture snapshots, scope exit, helper mutation, and repeated success and error awaits.
-- An explicit `string[]` task parameter in a submitted lambda may return `int` or `bool` through the supported scalar expression and block forms, return `string` from a string expression, indexed element, or matching declared helper, or return `string[]` from its `string[]` parameter or a matching declared helper. It supports `length()`, `is_empty()`, indexing, and matching declared helper calls. The read-only parameter is copied when `submit` runs, and its elements remain valid until the worker finishes. This path does not add captures; initialized managed locals in blocks follow the rule above. Fixtures 600 and 907 cover named and lambda workers, source mutation and scope exit, empty arrays, repeated awaits, and task exceptions.
-- A zero-argument submitted lambda may return a `string[]` from a matching declared helper call. The future owns the result, and every `await()` returns a new deep snapshot.
+- Submitted lambda blocks may declare initialized local `string`, `int[]`, `bool[]`, `string[]`, `int[][]`, `bool[][]`, and `string[][]` bindings when an existing worker expression infers the exact declared type. A declaration is available after its initializer. Locals may be read, queried, passed to matching declared helpers, indexed, and iterated where the current worker rules allow it. Mutable `string`, `int[]`, `bool[]`, `string[]`, `int[][]`, `bool[][]`, and `string[][]` locals may be reassigned from supported expressions of the same type, using the ordinary local copy and transfer rules; direct self-assignment is allowed. Constructors, records, maps, thread pools, futures, nested closures, and new initializer expression forms remain unsupported. Boolean-grid reassignment accepts only expressions whose type is already supported in a worker, such as an in-scope grid binding. The compiler releases owned managed local slots on normal worker return and when an exception escapes the worker; expression temporaries that were not stored in a slot remain outside this cleanup.
+- `pool.submit(() -> expression)` accepts an inline zero-argument worker. Its body may use literals, calls to declared top-level helpers, and captured `int` or `bool` bindings visible from the enclosing function or uniquely declared top-level globals. It may also capture one `string` binding by itself. Grids or one or more `int[]` bindings may be combined with any number of `int` and `bool` captures. The nearest binding visible at the submission point is captured, including a parameter, a preceding local, or an enclosing loop or branch binding. A declaration enters scope after its initializer, and bindings in completed or sibling scopes do not hide an outer binding. A uniquely declared global remains available wherever no nearer local or parameter is visible. Captures are snapshotted when `submit` runs: strings retain their submitted value and arrays receive private deep copies, so later caller reassignment or mutation does not change the worker's view. Each captured array binding gets an independent snapshot, even when distinct bindings refer to the same caller array; repeated references to one binding share its worker-private array. Captured bindings are read-only, though a declared helper may mutate an array snapshot passed to it. A captured `int[]` may be indexed, passed to a matching declared helper, queried with `length()` or `is_empty()`, and iterated directly in a block. Captured strings and nested integer arrays support the same queries and matching helper calls; captured boolean and string grids may be indexed, queried, and passed to matching const helpers. Any number of scalar captures may produce direct `int` or `bool` results. A submitted lambda may also return an in-scope `string`, `int[]`, `int[][]`, or `string[]` identifier, or a matching declared helper call that produces one of those types, including nested helper calls and existing queries or indexing over helper results. For example, a helper returning `string[]` may supply an argument to another helper inside a submitted lambda, and a helper-produced `string[]` may be indexed to a `string`. An `int[]` helper result may be indexed to an `int`. Direct indexing of an owned `int[][]` result from a helper call is also supported when that temporary has only that row-index use in the same block: the selected row is copied before the outer array is released. Named and borrowed nested arrays continue to yield borrowed rows. Across submitted blocks, foreach accepts a direct `int[]` task parameter or capture, direct `bool[]` or `string[]` task parameters, and a direct `int[][]` task parameter with a `const int[]` row iterator. Nested scalar iteration over each row is supported. Each `const int[]` row iterator is a loop-local copy. Indexed scalar reads from an in-scope `int[][]` parameter or capture remain supported. These results use the existing future result handling, so returned strings remain valid and each await of an array result yields an independent mutable snapshot. A block form `pool.submit(() -> { ... })` supports scalar locals, scalar-local assignments, the managed local declarations described above, control flow, and returns. The lambda takes no task argument. Lambda results may be `future<int>`, `future<bool>`, `future<num>`, `future<string>`, `future<int[]>`, `future<bool[]>`, `future<int[][]>`, `future<bool[][]>`, `future<string[][]>`, or `future<string[]>` when all return expressions have the same exact type and each path returns or throws. Other managed capture combinations, arbitrary direct global access, builtin-only calls, other method calls, constructors, function values, and nested closures remain unsupported.
+- `pool.submit(int x -> expression, value)` and `pool.submit(bool flag -> expression, value)` accept a single-parameter inline scalar worker. The supplied value must match the parameter type; const `int` and `bool` values are accepted. The body may also read grids and captured `int` and `bool` bindings visible from the enclosing function or uniquely declared globals, using the nearest binding at the submission point. The task argument is evaluated once before capture values are read, and captures are copied when `submit` runs. The explicit parameter may be assigned inside a block; captured values are read-only. The parameter shadows an enclosing binding with the same name. The body may return `int`, `bool`, `string`, `int[]`, `int[][]`, or `string[]`, using the parameter, captures, literals, and calls to declared top-level helpers. Matching conditional expressions may also return `string`, `int[]`, `int[][]`, or `string[]` values. Helper calls support exact arity and argument checking, nested and forward calls, and cached functions; helper parameters may be `int`, `bool`, `string`, `int[]`, `int[][]`, or `string[]`. Managed helper results may be passed to matching helpers, queried with existing `length()` or `is_empty()` calls, or indexed using the existing array rules. An `int[]` helper result can be indexed to an `int`. Direct indexing of an owned `int[][]` result from a helper call is also supported when that temporary has only that row-index use in the same block: the selected row is copied before the outer array is released. Named and borrowed nested arrays, including indexed rows from an in-scope `int[][]` parameter or capture, continue to yield borrowed rows. Across submitted blocks, foreach accepts a direct `int[]` task parameter or capture, direct `bool[]` or `string[]` task parameters, and a direct `int[][]` task parameter with a `const int[]` row iterator. Nested scalar iteration over each row is supported. Each `const int[]` row iterator is a loop-local copy. Integer arithmetic, bitwise and shift operators require `int` operands; ordered comparisons accept two `int` operands or two `string` operands, with mixed pairs rejected; equality requires matching `int`, `bool`, or `string` operands. Boolean negation and logical operators require `bool` operands. The expression determines the result type, so `int x -> x > 0` returns `bool`. Builtin-only calls, other method calls, constructors, function values, and nested closures remain unsupported.
+- A worker returning `bool[]` can take no arguments, a `bool[]`, a
+  `bool[][]`, or a `bool[][]` followed by an `int[]`. For example,
+  `future<bool[]> selected = pool.submit(bool[][] rows -> rows[i], grid)`
+  uses the grid and index from submission time. The future keeps the
+  selected row alive. Each `await()` returns a new mutable array, so
+  changes to one result leave the original grid and later results intact.
+- `pool.submit(bool[] flags -> expression, value)` accepts an explicit boolean-array task parameter with an `int`, `bool` or `bool[]` result. The task argument must have type `bool[]`; the worker receives the existing private snapshot made at submission, so later caller mutation does not affect it. The read-only parameter can be indexed, queried with `length()` or `is_empty()`, or passed to a declared helper that accepts `bool[]`. Expression and scalar block bodies are supported. Additional captures are unsupported with this parameter. Fixture 269 covers a `length()` expression; fixture 595 covers helper calls, indexing, block control flow, empty arrays, mutation after submit, and repeated awaits; fixture 596 preserves the capture rejection. A scalar block may also iterate this direct task parameter with `for (bool flag : flags)` or a `const bool` iterator; other bool-array expressions remain unsupported (fixtures 630/631).
+- `pool.submit(bool[][] grid -> expression, value)` accepts an explicit boolean-grid task parameter with an `int`, `bool`, `bool[]` or `bool[][]` result. Submission deep-copies the grid and every row, so later caller mutation does not affect the worker. The read-only parameter can be indexed, queried, or passed to a matching declared helper. A block worker may iterate the grid with a `const bool[]` row iterator and then iterate each row with a `bool` or `const bool` iterator. The worker can also capture other grids and `int` and `bool` bindings. Fixture 781 covers a boolean result; fixture 788 covers row iteration, ragged and empty rows, and snapshot isolation; fixture 789 covers an integer capture and fixtures 790–792 preserve the read-only, result-type, and const-row boundaries.
+- A submitted lambda may take a `string`, `int[]`, or `int[][]` task parameter and return `int`, `bool`, or a managed value produced by a matching declared helper, using either an expression or the scalar block form described below. String-valued workers may use the existing no-argument, `int`, `bool`, `string`, `int[]`, `int[][]`, and `string[]` task signatures. Named workers and lambdas may return strings from `int[]`, `int[][]`, or `string[]` task arguments. A zero-argument lambda may capture the combinations described above; an explicit scalar task parameter may combine with scalar captures in an `int[]` environment, and an explicit `int[]` task parameter may combine with scalar captures and additional `int[]` captures in an `int[][]` environment. A worker with an explicit `int[][]` task parameter may capture other grids and `int` and `bool` bindings. For example, `pool.submit(int[][] rows -> rows[i][0] + offset, grid)` evaluates the grid argument once before reading the captures. Submission snapshots every row and both scalars, preserving empty and ragged grids. Explicit `string` task parameters cannot capture additional bindings. Array task parameters or extra captures may also concatenate strings inside `int` or `bool` results. A worker may pass through its managed parameter as a result, and an `int[][]` parameter may return an indexed `int[]` row. All block return expressions must have the same exact type and every path must return or throw. The parameter may be passed whole to a declared top-level helper whose matching parameter has the same managed type; helpers may also take scalar arguments and return `int`, `bool`, `string`, `int[]`, or `int[][]`. Managed helper results can be passed to further helpers and queried with `length()` or `is_empty()`. An `int[]` helper result may be indexed to an `int`. Direct indexing of an owned `int[][]` result from a helper call is also supported when that temporary has only that row-index use in the same block: the selected row is copied before the outer array is released. Named and borrowed nested arrays, including an in-scope `int[][]` parameter, continue to yield borrowed rows. Across submitted blocks, foreach accepts a direct `int[]` task parameter or capture, direct `bool[]` or `string[]` task parameters, and a direct `int[][]` task parameter with a `const int[]` row iterator. Nested scalar iteration over each row is supported. Each `const int[]` row iterator is a loop-local copy. Managed lambda parameters are read-only in the worker. Const caller bindings and const helper parameters are accepted. Strings remain valid for the task, and submitted arrays are private snapshots; a helper may mutate its array parameter without changing the caller's array. An `int[]` task parameter may also capture read-only `int` or `bool` bindings and one or more `int[]` bindings from the enclosing function or eligible globals. The task argument is evaluated once before capture values are read; the task array and each captured array binding are snapshotted when `submit` runs, so later caller changes do not affect the worker. Distinct bindings receive independent snapshots even when they refer to the same source array; repeated references to one binding share its worker snapshot. Array task and capture bindings are read-only in the worker, though a declared helper may mutate a private snapshot passed to it. Captured arrays may be indexed, passed to matching helpers, queried with `length()` or `is_empty()`, and iterated directly in a block. Other managed captures, direct mutation, and nested closures remain unsupported for lambdas with an explicit task parameter; string-array indexing is supported for an explicit `string[]` parameter, as described below. A worker may directly index `int[]` to read an `int`, or `int[][]` to read a borrowed `int[]` row and then an `int`; index expressions must have type `int` and are evaluated once. It may call zero-argument `length()` and `is_empty()` on a string, an `int[]`, an `int[][]`, or a borrowed row from a nested array. These reads can appear in expression and scalar block workers, and borrowed rows can be passed to matching declared helpers. Fixtures 311 and 312 cover managed parameter reads and helpers; fixture 314 covers scalar captures, array and capture snapshots, scope exit, helper mutation, and repeated success and error awaits.
+- An explicit `string[]` task parameter in a submitted lambda may return `int` or `bool` through the supported scalar expression and block forms, return `string` from a string expression, indexed element, or matching declared helper, or return `string[]` from its `string[]` parameter or a matching declared helper. It supports `length()`, `is_empty()`, indexing, and matching declared helper calls. The read-only parameter is copied when `submit` runs, and its elements remain valid until the worker finishes. Workers with additional string, string-array or scalar captures may also return `string[]`. Fixtures 600 and 907 cover named and lambda workers, source mutation and scope exit, empty arrays, repeated awaits, and task exceptions.
+- A worker can return a string array from a helper or select a row with
+  `future<string[]> selected = pool.submit(string[][] rows -> rows[i], grid)`.
+  The worker reads the grid and index as they were at submission. The
+  future keeps the result alive after the worker finishes, and each
+  `await()` returns an independent array. Editing one result leaves the
+  caller's grid and later results unchanged.
 - Submitted lambda expressions and scalar blocks may use string literals, compare matching strings with `==`, `!=`, `<`, `<=`, `>`, or `>=`, and index a scalar `string` with an `int` index. String ordering uses the same case-sensitive bytewise ordering as ordinary expressions. These expressions can form `bool` predicates or return a `string` through the existing `future<string>` path. Matching string, `int[]`, and `int[][]` conditional results are also supported when each arm is a valid worker expression, including declared helper calls. Nonempty `int[]` literals with `int` elements and nonempty `int[][]` literals with `int[]` elements are supported in submitted expressions and returns; rows may be nonempty literals, helper results (including a typed empty-row helper), typed `int[]` identifiers, or indexed rows. A bare empty outer or row literal has no inferred type. Mixed scalar/row elements, `bool[]`, string arrays, and three-dimensional literals remain unsupported. Negative string indices count from the end; out-of-range and empty-string indices yield an empty string, matching ordinary string indexing. Submitted workers support `+` between two strings or between a string and an integer in either order; at least one operand must be a string, while integer plus integer remains arithmetic. String-array indexing is supported for a `string[]` task parameter; string-array literals remain unsupported. Managed local declarations and reassignment follow the rules described above.
-- A submitted scalar lambda block may declare initialized `int`, `bool`, `const int`, and `const bool` locals, assign to mutable scalar locals or its parameter (including compound assignment), and use in-scope locals in expressions, helper arguments, conditions, and returns. Initializers and assignment values follow the same exact scalar rules as expression lambdas. A lambda may read captured `int` or `bool` bindings; they are read-only inside the worker. A zero-argument lambda may capture one managed `string` or `int[][]` by itself, or one or more `int[]` bindings together with scalar captures. Managed captures are read-only and snapshotted at submission. Captures are copied at submission, and assignment to a captured name is rejected. Any number of scalar captures may produce direct `int` or `bool` results. Managed helper results extend the supported result types as described above. Captured `int[]` bindings may be used as direct foreach iterables. A local enters scope after its initializer; locals declared in a branch or loop remain private to that body. Every local name must be unique across the whole lambda, including its parameter or captured bindings and declarations in nested or sibling branches and loops. `while` loops accept bool conditions and may nest. C-style `for` loops require an initialized scalar declaration or assignment, a `bool` condition, and a scalar assignment update; an omitted condition means `true`. The initializer's local is visible only inside the loop. Updates are checked before the body, so body locals cannot be referenced there. `break` and `continue` target the nearest enclosing `while` or `for`, including when used inside an `if` branch; `continue` runs a `for` update and `break` skips it. A block may throw a string literal, for example `if (value < 0) { throw 'negative'; }`; computed strings and other throw values are rejected. A throw terminates that path, but at least one value return is required to infer the future result type. Conditions remain `bool` expressions under the existing scalar condition rules; returned expressions follow the lambda result rules above. Every reachable path must return or throw. The compiler does not count loops as guaranteeing termination, even when their condition is `true`, so a fallback return or throw after a loop is required. Every return expression, including unreachable returns and returns inside loops, must have the same exact type. For example, `pool.submit(int value -> { int doubled = twice(value); doubled += 1; const int result = doubled; if (result > 0) { return result; } else { return 0; } }, input)` returns `future<int>`. Managed results may also come from matching declared helper calls, including nested calls and existing queries. An `int[]` helper result may be indexed to an `int`. Direct indexing of an owned `int[][]` result from a helper call is also supported when that temporary has only that row-index use in the same block: the selected row is copied before the outer array is released. Named and borrowed nested arrays continue to yield borrowed rows. Across submitted blocks, foreach accepts a direct `int[]` task parameter or capture, direct `bool[]` or `string[]` task parameters, and a direct `int[][]` task parameter with a `const int[]` row iterator. Nested scalar iteration over each row is supported. Each `const int[]` row iterator is a loop-local copy. Direct declared `int[]`, `bool[]`, `string[]`, `int[][]`, and `bool[][]` helper calls are supported as foreach iterables; helper-produced grids require a `const int[]` or `const bool[]` row iterator matching the grid, and owned helper results remain alive through the loop. Other helper-produced arrays and selected `int[][]` rows remain unsupported. Nonempty `int[]` literals with `int` elements and nonempty `int[][]` literals with `int[]` elements are accepted as worker expressions and return values. Bare empty outer and row literals have no inferred type; mixed scalar/row elements, `bool[]`, string arrays, and three-dimensional literals remain unsupported. Other constructed values remain unsupported. Helper calls use ordinary function behavior: helper bodies may have side effects, read globals, or throw, and task exceptions are rethrown by `await()`. Callers remain responsible for safe access to mutable globals across worker threads. Access to any additional global, builtin-only calls, other method calls, constructors, function values, nested closures, and other unsupported statements remain unsupported.
+- A submitted scalar lambda block may declare initialized `int`, `bool`, `const int`, and `const bool` locals, assign to mutable scalar locals or its parameter (including compound assignment), and use in-scope locals in expressions, helper arguments, conditions, and returns. Initializers and assignment values follow the same exact scalar rules as expression lambdas. A lambda may read captured `int` or `bool` bindings; they are read-only inside the worker. A zero-argument lambda may capture one managed `string` by itself, or combine scalar captures with grids or one or more `int[]` bindings. Managed captures are read-only and snapshotted at submission. Captures are copied at submission, and assignment to a captured name is rejected. Any number of scalar captures may produce direct `int` or `bool` results. Managed helper results extend the supported result types as described above. Captured `int[]` bindings may be used as direct foreach iterables. A local enters scope after its initializer; locals declared in a branch or loop remain private to that body. Every local name must be unique across the whole lambda, including its parameter or captured bindings and declarations in nested or sibling branches and loops. `while` loops accept bool conditions and may nest. C-style `for` loops require an initialized scalar declaration or assignment, a `bool` condition, and a scalar assignment update; an omitted condition means `true`. The initializer's local is visible only inside the loop. Updates are checked before the body, so body locals cannot be referenced there. `break` and `continue` target the nearest enclosing `while` or `for`, including when used inside an `if` branch; `continue` runs a `for` update and `break` skips it. A block may throw a supported string expression, for example `if (value < 0) { throw 'negative: ' + value; }`. A throw terminates that path, but at least one value return is required to infer the future result type. Conditions remain `bool` expressions under the existing scalar condition rules; returned expressions follow the lambda result rules above. Every reachable path must return or throw. The compiler does not count loops as guaranteeing termination, even when their condition is `true`, so a fallback return or throw after a loop is required. Every return expression, including unreachable returns and returns inside loops, must have the same exact type. For example, `pool.submit(int value -> { int doubled = twice(value); doubled += 1; const int result = doubled; if (result > 0) { return result; } else { return 0; } }, input)` returns `future<int>`. Managed results may also come from matching declared helper calls, including nested calls and existing queries. An `int[]` helper result may be indexed to an `int`. Direct indexing of an owned `int[][]` result from a helper call is also supported when that temporary has only that row-index use in the same block: the selected row is copied before the outer array is released. Named and borrowed nested arrays continue to yield borrowed rows. Across submitted blocks, foreach accepts a direct `int[]` task parameter or capture, direct `bool[]` or `string[]` task parameters, and a direct `int[][]` task parameter with a `const int[]` row iterator. Nested scalar iteration over each row is supported. Each `const int[]` row iterator is a loop-local copy. Direct declared `int[]`, `bool[]`, `string[]`, `int[][]`, and `bool[][]` helper calls are supported as foreach iterables; helper-produced grids require a `const int[]` or `const bool[]` row iterator matching the grid, and owned helper results remain alive through the loop. Other helper-produced arrays and selected `int[][]` rows remain unsupported. Nonempty `int[]` literals with `int` elements and nonempty `int[][]` literals with `int[]` elements are accepted as worker expressions and return values. Bare empty outer and row literals have no inferred type; mixed scalar/row elements, `bool[]`, string arrays, and three-dimensional literals remain unsupported. Other constructed values remain unsupported. Helper calls use ordinary function behavior: helper bodies may have side effects, read globals, or throw, and task exceptions are rethrown by `await()`. Callers remain responsible for safe access to mutable globals across worker threads. Access to any additional global, builtin-only calls, other method calls, constructors, function values, nested closures, and other unsupported statements remain unsupported.
 - Submitted scalar blocks also support `switch` with an `int` subject, `int` case expressions, and at most one optional `default`. The subject and case expressions use the current outer scalar scope and declared scalar helpers. Case and default bodies have private local scopes, while local names remain unique across the whole lambda. Case expressions are evaluated in source order until the first match; only the matching body runs, with no fallthrough. A switch does not create a break target: `break` and `continue` inside it keep targeting the nearest enclosing `while` or `for`. Switch branches do not guarantee termination, even with a default, so a fallback return or throw after the switch is required. At least one value return is needed to infer the future result type. Return expressions in every branch, including unreachable branches, must have the same exact type.
-- Submitted scalar blocks support `for (int i : range(end))`, `for (int i : range(start, end))`, and `for (int i : range(start, end, step))` with int bounds from in-scope scalar values and declared scalar helpers. Bounds are evaluated once, from left to right, before the loop; the end is exclusive. One- and two-bound ranges use ascending unit steps. Three-bound ranges accept positive or negative steps; a direction mismatch produces no iterations, and a zero step fails as for ordinary stepped ranges. Each iteration initializes a fresh iterator from the current counter, so assigning to the iterator does not change progression. The iterator is scoped to the loop body, and its name remains unique across the whole lambda. These loops use scalar bounds directly and do not allocate the array produced by an ordinary `range(...)` call. A direct `int[]`, `bool[]`, or `string[]` task parameter may be iterated with a matching `int`, `bool`, or `string` iterator, respectively; direct declared helper calls returning `int[]`, `bool[]`, or `string[]` may also be iterated with a matching scalar iterator, helpers returning `int[][]` or `bool[][]` may be iterated with a `const int[]` or `const bool[]` row iterator, respectively. `const` iterators are supported for both forms. Array loops evaluate the iterable once and use ordinary array iteration: the current length is checked each iteration and the current element is read, so mutations made by helper calls can affect later iterations. Task-array bindings remain private submission snapshots. Owned helper results remain alive through the loop and are released on normal completion, `break`, early `return`, or an escaping throw. A string iterator is a loop-local binding, so assigning to it does not replace an element in the task array. Other foreach iterables, including literals and indexed rows of an `int[][]` parameter, remain unsupported in submitted scalar blocks. Neither range nor array loops guarantee a return, so a fallback return or throw is required after them.
-- Submitted scalar worker foreach loops also accept direct declared helper calls returning `set<int>` or `set<string>`, with matching `int` or `string` iterators; const iterators are also accepted. The helper runs once; the owned set remains alive through the loop and is released on normal completion, `break`, early return, or an escaping throw. Set helper results remain unsupported in other worker expressions and as worker task arguments or captures.
+- Submitted scalar blocks support `for (int i : range(end))`, `for (int i : range(start, end))`, and `for (int i : range(start, end, step))` with int bounds from in-scope scalar values and declared scalar helpers. Bounds are evaluated once, from left to right, before the loop; the end is exclusive. One- and two-bound ranges use ascending unit steps. Three-bound ranges accept positive or negative steps; a direction mismatch produces no iterations, and a zero step fails as for ordinary stepped ranges. Each iteration initializes a fresh iterator from the current counter, so assigning to the iterator does not change progression. The iterator is scoped to the loop body, and its name remains unique across the whole lambda. These loops use scalar bounds directly and do not allocate the array produced by an ordinary `range(...)` call. A direct `int[]`, `bool[]`, or `string[]` task parameter may be iterated with a matching `int`, `bool`, or `string` iterator, respectively; direct declared helper calls returning `int[]`, `bool[]`, or `string[]` may also be iterated with a matching scalar iterator, helpers returning `int[][]` or `bool[][]` may be iterated with a `const int[]` or `const bool[]` row iterator, respectively. `const` iterators are supported for both forms. Array loops evaluate the iterable once and use ordinary array iteration: the current length is checked each iteration and the current element is read, so mutations made by helper calls can affect later iterations. Task-array bindings remain private submission snapshots. Owned helper results remain alive through the loop and are released on normal completion, `break`, early `return`, or an escaping throw. A string iterator is a loop-local binding, so assigning to it does not replace an element in the task array. Neither range nor array loops guarantee a return, so a fallback return or throw is required after them.
+- Submitted scalar worker foreach loops also accept direct declared helper calls returning `set<int>` or `set<string>`, with matching `int` or `string` iterators; const iterators are also accepted. The helper runs once; the owned set remains alive through the loop and is released on normal completion, `break`, early return, or an escaping throw. Workers may store a set helper result in a local binding for iteration. Sets cannot be task arguments or captures.
 - Const pool bindings support `submit`; const future bindings support `await`, `is_done`, and `wait_for`. Const still prevents reassignment.
-- Assigning a borrowed named `thread_pool` or `future<T>` handle to a local binding retains it, so both bindings remain usable. Fresh pool and submitted-future results transfer into the binding. This applies to mutable and const aliases and all supported futures: `future<int>`, `future<bool>`, `future<num>`, `future<string>`, `future<int[]>`, `future<int[][]>`, and `future<string[]>`.
-- Submitted functions may return `int`, `bool`, `string`, `int[]`, `int[][]`, or `string[]`; they may accept zero arguments or one `int`, `bool`, `string`, `int[]`, `bool[]`, `int[][]`, or `string[][]` argument. A `string[]` result is supported with `string[] fn()` and `string[] fn(string[])`. A `string[]` task argument also supports `int`, `bool`, and `string` results; other result types keep their existing signatures. A `bool[]` task argument is currently supported for `int` and `bool` results. A `string[][]` task argument also supports only `int` and `bool` results.
-- `future.await()` blocks until completion and returns the task result. A task exception is rethrown by `await()` on the calling thread. The future preserves its message independently of submitted argument bindings; repeated awaits each produce a catch-owned message.
+- Assigning a borrowed named `thread_pool` or `future<T>` handle to a local binding retains it, so both bindings remain usable. Fresh pool and submitted-future results transfer into the binding. This applies to mutable and const aliases and all supported futures: `future<int>`, `future<bool>`, `future<num>`, `future<string>`, `future<int[]>`, `future<bool[]>`, `future<int[][]>`, `future<bool[][]>`, `future<string[][]>`, and `future<string[]>`.
+- A global future binding owns one reference. Assigning a borrowed future
+  retains it before releasing the previous handle, so aliases and
+  self-assignment remain valid. A fresh submission transfers its reference.
+  Finish all concurrent reads of the binding before reassigning it.
+- Submitted functions may return `int`, `bool`, `string`, `int[]`, `bool[]`, `string[]`, `int[][]`, `bool[][]` or `string[][]`; they may accept zero arguments or one `int`, `bool`, `string`, `int[]`, `bool[]`, `int[][]`, or `string[][]` argument. A worker returning `string[]` can take no arguments, a `string[]` or a `string[][]`. Either array input can be followed by an `int[]` argument. A `string[]` task argument also supports `int`, `bool`, and `string` results; other result types keep their existing signatures. A `bool[]` task argument supports `int`, `bool` and `bool[]` results. A `string[][]` task argument supports `int`, `bool`, `string`, `string[]` and `string[][]` results.
+- `future.await()` blocks until completion and returns the task result. A task exception is rethrown by `await()` on the calling thread. The future preserves its message independently of submitted argument bindings; repeated or concurrent awaits each give the caller an owned reference to the message. A caught message remains valid after the final future handle is released.
 - `future.is_done()` returns whether the task has completed without blocking.
 - `future.wait_for(milliseconds)` waits for the requested timeout using the system wall clock and returns whether the task completed; clock adjustments can affect the elapsed duration. It does not consume the result; call `await()` afterward. Nonpositive durations only check the current completion state. Avoid pool dependency deadlocks: tasks must not all block waiting for work queued to the same fixed-size pool.
 - String task arguments and results share immutable managed values across workers; repeated awaits preserve the result. Literals and borrowed string parameters forwarded through helpers are copied into a managed value before submission retains them. Some managed bindings may also be copied at this boundary; owned string temporaries keep their existing path. Internal string reference counts, character caching, runtime counters, and native memoization tables for `cached` functions are synchronized. The scoped audit and concurrency/lifetime checks cover these runtime paths on macOS arm64; they do not establish safety for arbitrary user code or foreign libraries. User globals and mutable containers, including accesses made inside cached function bodies, are not synchronized.
 - `int[]`, `bool[]`, `string[]`, `int[][]`, and `bool[][]` arguments cross the queue as snapshots. Named `int` and `bool` workers may accept `bool[]`; named `bool` workers may also accept `int[]` or `int[][]`. Nested integer and boolean grid snapshots copy the outer array and each row before the task is queued, so later caller mutation cannot change the worker input. Array task arguments are released after success or failure. For a `string[]` worker that returns its input, the future takes ownership of that exact snapshot. `int[]`, `int[][]`, and `string[]` results are retained by their futures and each `await()` returns a fresh snapshot. Records, maps, sets, priority queues, files, pools, futures, and closures cannot yet be returned or otherwise passed across a task boundary.
-- Do not start worker tasks from global initializers if they may read globals that have not finished initializing. Initialize shared state before starting tasks, preferably from `main`.
+- Multiple workers may await the same initialized, read-only future binding.
+  Keep the binding alive and unchanged until all readers finish. For
+  array and grid results, the future keeps its completed result
+  alive while each reader copies it. These copies can run concurrently.
+  Mutating a returned array or grid row does not affect other readers or
+  later awaits. Use a separate producer pool if waiting would occupy every
+  worker needed to complete the task.
+- Releasing the last pool handle drains queued work and joins the workers
+  before returning. Leaving a scope provides this guarantee only if no
+  other pool handle remains. A retained future can still be awaited after
+  the pool shuts down. Wait for tasks in other pools separately.
 
 ```tb
 int worker_id():
@@ -440,7 +645,145 @@ int main(string[] args):
     return 0
 ```
 
-Submitted scalar lambda blocks also support `try` / `catch` with brace-delimited bodies. The try and catch branches start from the same outer scalar scope, so locals declared in one branch stay private. A catch binding must have type `exception` or `string`; its name is unique across the whole lambda but its message is not available as a scalar expression or assignment target. Either branch may update an outer mutable scalar local. `break` and `continue` inside try/catch keep targeting the nearest enclosing loop. A try guarantees termination only when both branches return or throw; a literal throw in a catch can propagate to an outer catch. Return types merge across both branches, including unreachable returns, and at least one scalar return is still required to infer the future result type. Scalar range loops inside either branch lower to loops with scalar bounds and do not allocate a range array.
+#### Iterating collections in submitted blocks
+
+A worker can iterate a nonempty, homogeneous literal of type `int[]`,
+`bool[]`, `string[]`, any corresponding two-dimensional grid, `set<int>`
+or `set<string>`. Use a matching scalar iterator or a const row iterator
+for a grid. Empty untyped literals and mixed element types are rejected.
+These literal rules apply to worker loops only.
+
+```tb
+future<int> task = pool.submit(() -> {
+    set<int> numbers = {2, 2, 3}
+    int total = 0
+    for (int n : numbers) {
+        total += n
+    }
+    for (string word : [['one'], ['two']][0]) {
+        total += word.length()
+    }
+    return total
+})
+```
+
+The example returns 8. Local sets can be initialized from matching
+nonempty literals, set helpers or other local sets. A loop borrows a
+named collection. A direct literal or helper result is evaluated once
+and released when the loop exits, including on break, return or throw.
+
+For `grid[i]`, the worker evaluates the grid and integer index once,
+in that order, then copies the selected row for the loop. Later changes
+to the source leave the iteration unchanged. A helper or literal grid
+is held in a managed local until replacement or worker cleanup.
+
+#### Calling void helpers in submitted lambdas
+
+A submitted block can call a declared `void` helper as a statement. For
+example, given `void check(int value)`, a worker can validate its input
+before computing a result.
+
+```tb
+future<int> task = pool.submit(int value -> {
+    check(value)
+    return value * 2
+}, 7)
+```
+
+Use direct calls with the same argument types and count as the helper
+declaration. A standalone call cannot discard a value. If an argument or
+the helper throws, the nearest worker handler can catch the error.
+Otherwise, `await()` raises it. Temporary arguments are released on either
+path.
+
+#### Exceptions in submitted lambdas
+
+A submitted block can throw a string literal, a string binding, a computed
+message, or the string result of a declared helper. A catch binding declared
+as `exception` or `string` is a read-only string visible only inside that
+handler. You can inspect it, return it, rethrow it with `throw message`, or
+add context before throwing again.
+
+```tb
+future<int> checked = pool.submit(int value -> {
+    try {
+        if (value < 0) {
+            throw 'negative: ' + value
+        }
+        return value
+    } catch (exception message) {
+        throw 'input error: ' + message
+    }
+}, -3)
+```
+
+Each `checked.await()` raises `input error: negative: -3`. Both branches
+start from the same outer scope and may update mutable scalar locals
+declared there. Branch-local declarations stay private, and names must be
+unique across the lambda. A `try` guarantees termination only when both
+branches return or throw. At least one value return is required to infer
+the future type, and all returns must agree, including unreachable ones.
+Loop control inside either branch follows the enclosing loop. Scalar range
+loops still use scalar bounds without allocating an array.
+
+#### Global reads and nested lambdas
+
+Where a global name appears determines when a worker reads it.
+
+- **Inside a submitted lambda**, a supported global binding used by name
+  is captured when `submit` runs. The nearest local or parameter takes
+  precedence. Keep the source stable while the caller takes the snapshot.
+  After `submit` returns the caller may change the captured value or leave scope. The task
+  keeps its own inputs through return or exception. Captured bindings are
+  read-only in the lambda.
+- **Inside a named worker or a helper it calls**, a global read accesses
+  the shared binding when that code runs. This also applies to a helper
+  called from a submitted lambda. Capturing a global in the outer expression
+  does not redirect reads inside the helper to the snapshot. Pass a value
+  as a helper argument when it should come from the snapshot.
+
+```tb
+int limit = 3
+
+int read_limit():
+    return limit
+
+int main():
+    thread_pool pool = thread_pool(2)
+    future<int> copy = pool.submit(() -> limit)
+    limit = 5
+    future<int> shared = pool.submit(() -> read_limit())
+    print(copy.await())    # 3
+    print(shared.await())  # 5
+    limit = 7
+    return 0
+```
+
+Initialize shared state before submitting readers. Submitting from `main`
+lets all global initializers finish first. The pool synchronizes task
+delivery and future completion. It does not lock globals, their contents,
+or resources reached through aliases. Keep shared values alive and
+unchanged until all readers finish. Await every reader, including tasks in
+other pools, before replacing a binding, updating a row, or closing a
+resource. If a reader throws, handle that exception and still wait for
+the others. Neither a timeout nor dropping a future establishes completion.
+
+A submitted lambda cannot contain another lambda, including an array
+callback or another inline submission. No reference to a worker local can
+escape through a nested closure. For synchronous work, put the callback
+in a named helper and pass the inputs explicitly. For example,
+`pool.submit(() -> adjusted_total(weights, offset))` can call this helper.
+
+```tb
+int adjusted_total(int[] values, int extra):
+    return values.map(int value -> value + extra).sum()
+```
+
+A separate task submitted by a named helper has its own input snapshots
+and future. The outer task can finish while that separate task is
+still running. A helper that starts another task must arrange for any shared
+resources to remain valid until that task finishes too. Avoid waiting on
+a pool whose workers are all blocked on tasks queued to it.
 
 7. Statements and control flow
 
@@ -460,6 +803,7 @@ Submitted scalar lambda blocks also support `try` / `catch` with brace-delimited
 - `for (int key in counts)` iterates a native `map<int, V>` using an independent snapshot in `counts.int_keys()` order. Each iteration yields an integer key. Keys inserted during the loop are visible on the next traversal.
 - `for (const int[] key in cells)` iterates the keys of a native `map<int[], V>`. The loop uses one independent `int[][]` snapshot in `cells.keys()` order.
 - A foreach iterator may be declared const with an explicit type, for example `for (const string line : lines) { ... }` or `for (const int value in values): ...`. The binding is read-only in the loop body; the source container and other aliases keep their existing mutability. Const iterators are also supported for range loops inside submitted scalar workers.
+- Prefix a loop with a label, such as `candidate: for (int i = 0; i < n; i++):` or `scan: while searching:`. The label can also appear on its own line at the same indentation. Inside that loop, `continue candidate` advances the named loop and runs its update, if any. `break candidate` exits it. An unlabeled jump targets the innermost loop. Labels are visible inside their loop bodies, and nested labels must have distinct names.
 - An ordinary direct `for (int i : range(n))`, `for (int i : range(start, end))`, or `for (int i : range(start, end, step))` can iterate without constructing an array. Bounds are evaluated once from left to right; assigning to the iterator does not change the loop's progression. The existing range length limit and stepped-range zero-step check still apply. Non-direct uses of `range(...)` produce the usual independent array.
 - Values changed in a runtime loop use their current iteration values, including in reads that appear before the write in the loop body. Unmodified constants remain eligible for compile-time folding.
 - Switch: `switch (expr) { case value: { ... } default: { ... } }` or:
@@ -513,7 +857,16 @@ Submitted scalar lambda blocks also support `try` / `catch` with brace-delimited
 8. Arrays and slices
 
 - Array literal: `['a', 'b', 'c']`.
-- Local and module-level `bool[][]` variables can be initialized with nested boolean-array literals, for example `bool[][] grid = [[true, false], [], [false]];`. Empty outer grids and empty rows use the declared type context. Borrowed rows are snapshotted independently; owned row literals transfer into the new grid. Globals keep their process-lifetime storage behavior. Boolean grids can be returned from functions and stored in record fields; record construction, copying and replacement keep independent snapshots of borrowed grids. Thread-pool transfer of `bool[][]` remains unsupported. Boolean-grid local declarations and reassignment of locals or mutable parameters deep-copy borrowed grids and transfer owned grid results; direct self-assignment preserves the value. Assigning a borrowed grid to a global also snapshots it, and global replacements retain the previous process-lifetime storage.
+- Declared records support two-dimensional arrays. For example, with
+  `record Pos(int r, int c)`, a queue of configurations can use
+  `Pos[][] pending = [[Pos(1, 2)], []]`. Read a field with
+  `pending[0][0].r`. The outer `length()` counts rows, including empty ones.
+  Array literals, row assignment, and `pending.push(row)` copy borrowed rows
+  and take ownership of temporary rows. `Pos[] first = pending.remove_at(0)`
+  transfers the removed row to the caller. It remains valid after clearing
+  the grid. Indexing borrows a row. Use `pending[0].copy()` for an independent
+  snapshot. Arrays of records support up to two dimensions.
+- Local and module-level `bool[][]` variables can be initialized with nested boolean-array literals, for example `bool[][] grid = [[true, false], [], [false]];`. Empty outer grids and empty rows use the declared type context. Borrowed rows are snapshotted independently; owned row literals transfer into the new grid. Globals keep their process-lifetime storage behavior. Boolean grids can be returned from functions and stored in record fields; record construction, copying and replacement keep independent snapshots of borrowed grids. Thread-pool submissions and awaits copy each boolean grid and its rows. Boolean-grid local declarations and reassignment of locals or mutable parameters deep-copy borrowed grids and transfer owned grid results; direct self-assignment preserves the value. Assigning a borrowed grid to a global also snapshots it, and global replacements retain the previous process-lifetime storage.
 - When an array, set, or map literal infers its type, const and mutable members with the same underlying type share one inferred type. For example, `[n, fixed]` infers `int[]` when `fixed` is `const int`, and `{key: fixed}` infers `map<string, int>` when `key` is `const string` and `fixed` is `const int`.
 - Const still prevents writes through the source binding. A newly constructed container has its normal mutability and ownership behavior.
 - Empty array literals are allowed in a typed context, for example `int[] nums = [];`, `string[] words = [];`, or `box.values = [];` when `values` is an array-valued record field. The field's declared array type determines the empty array's element type. In `int[][]` and `string[][]`, indexed row assignment also supplies that context, so `rows[0] = [];` creates an empty row of the matching element type.
@@ -532,7 +885,7 @@ Submitted scalar lambda blocks also support `try` / `catch` with brace-delimited
   - Example (string): `string s = 'hello'; string sub = s[1:4];  // 'ell'`
 - Function-local `int[]` declarations and reassignment copy borrowed arrays, including const arrays, parameters, globals, indexed rows, and record fields. Mutating the copy leaves its source unchanged. Owned array literals and call results transfer into the local binding. Record construction and field replacement snapshot borrowed `int[]` arrays, and record cloning copies owned `int[]` fields; owned array temporaries transfer into the field. Returning an `int[]` field from a local record snapshots it before the record is released, while returning an owned local array transfers it directly to the caller.
 - Function-local `set<int>` and `set<string>` declarations and reassignment copy borrowed sets, including const bindings, parameters, globals, and record fields. Mutating the copy leaves its source unchanged. Owned set literals and call or method results transfer into the local binding. Direct self-assignment remains valid. String-set copies own their stored strings independently, and indexing retains the selected string so it remains valid when the receiver is a temporary set.
-- Built-in `int[]`, `bool[]`, `string[]`, and record-array sort results borrow their receiver. Comparator-free `int[]` and `bool[]` sorts order values ascending (signed integer order for `int`, `false` before `true` for `bool`); comparator-free `string[]` sort uses ascending bytewise lexicographic order. Assigning a sort result back to that same local or parameter is redundant because `sort()` already mutates the receiver in place; the compiler keeps the receiver's current owner. Record-field replacement uses the normal array snapshot path. Indexed row replacement in `int[][]` and `string[][]` also snapshots a borrowed row before releasing the old slot, so forms such as `rows[i] = rows[i]` and `rows[i] = rows[i].sort(compare)` keep valid independent rows. The replacement row must have the matching `int[]` or `string[]` type; a bare empty literal such as `rows[i] = [];` receives that type from the target. Owned row literals and call results transfer into the slot.
+- Built-in array sort results borrow their receiver, including when sorting rows. Comparator-free `int[]` and `bool[]` sorts order values ascending (signed integer order for `int`, `false` before `true` for `bool`); comparator-free `string[]` sort uses ascending bytewise lexicographic order. Assigning a sort result back to that same local or parameter is redundant because `sort()` already mutates the receiver in place; the compiler keeps the receiver's current owner. Record-field replacement uses the normal array snapshot path. Indexed row replacement in `int[][]` and `string[][]` also snapshots a borrowed row before releasing the old slot, so forms such as `rows[i] = rows[i]` and `rows[i] = rows[i].sort(compare)` keep valid independent rows. The replacement row must have the matching `int[]` or `string[]` type; a bare empty literal such as `rows[i] = [];` receives that type from the target. Owned row literals and call results transfer into the slot.
 - Function-local `bool[]` declarations and reassignment also copy borrowed arrays, including const arrays, parameters, globals, and record fields. Mutating the copy leaves its source unchanged. Owned array literals and call results transfer into the local binding.
 - Native record-field replacement for `string`, `int[]`, `bool[]`, `string[]`, `int[][]`, `string[][]`, maps, declared records with fields, `set<int>`, and `set<string>` prepares a borrowed value according to its type-specific copy or retain behavior before releasing the old owned field. Managed strings are retained and unmanaged strings are copied; owned literals and call results transfer into the field. This keeps direct self-assignment valid. String elements inside copied arrays may share their immutable values.
 - Constructing a record with a `set<int>` or `set<string>` field snapshots a borrowed set, so later mutation of the source does not change the field. Owned set literals and call results transfer to the field. Replacing a set field prepares the new value before releasing the old one, including for direct self-assignment; copying a record clones its owned set fields.
@@ -541,20 +894,49 @@ Submitted scalar lambda blocks also support `try` / `catch` with brace-delimited
 - Assigning to a global `set<int>` or `set<string>` snapshots borrowed locals, parameters, record fields, and other globals before their owners can be changed or cleaned up. Owned literals and helper results transfer to the global. Direct self-assignment keeps the existing global value; replacing a global continues to retain its previous value under the existing global lifetime policy.
 - Function-local `string[][]` declarations and reassignment copy borrowed arrays by cloning the outer array and its child `string[]` arrays. Strings remain shared immutable values. Owned literals and call results transfer into the local binding.
 - Function-local `int[][]` declarations and reassignment copy borrowed arrays by cloning the outer array and its child `int[]` arrays. Owned literals and call results transfer into the local binding.
-- After an ordinary tb function call returns normally, the caller releases recognized owned `string`, `record`, `int[]`, `bool[]`, `string[]`, `int[][]`, or `string[][]` temporaries passed as arguments. String producers include concatenations and supported direct tb call or UFCS method results; recognized record producers are direct constructors, direct tb function calls, and ordinary user-defined UFCS methods returning a declared record; array producers include literals, supported slices, and existing supported tb call and method results. Cleanup applies to direct calls and UFCS calls that resolve to tb functions, including void calls and calls that return a scalar, record, string, or array. Borrowed locals, parameters, globals, and fields remain available to their owners. Record cleanup releases the record's owned fields. Returned values remain valid after argument cleanup, including a returned string that aliases its string argument and record or array results containing that argument. A record-array temporary is also released after a direct named call with exactly one argument when the callee is a single-block scalar read over unmanaged scalar fields and the argument comes from a straight-line owned literal of fresh record constructors. That literal may construct records with managed fields, including owned `int[]` fields. This proof excludes forwarding, stores, throwing consumers, borrowed arrays, method calls, and producers that reuse a binding. A constructor call itself is outside this ordinary-call cleanup path. Recognized array method-result producers include `string.split()`, `split_lines()`, and supported array results from ordinary user-defined UFCS methods, in addition to existing map `keys()`/`values()` handling. Built-in `int[]` and record-array `sort()` results alias their receiver. A named-comparator built-in `int[] sort()` result is typed as borrowed even when a user function shares its name; binding or returning that result follows the normal `int[]` snapshot rules. Builtin and foreign calls and exceptional unwinding remain outside this cleanup path. Other inline temporaries used by builtins still need separate cleanup support.
+- After an ordinary tb function call returns normally, the caller releases recognized owned `string`, `record`, `int[]`, `bool[]`, `string[]`, `int[][]`, or `string[][]` temporaries passed as arguments. String producers include concatenations and supported direct tb call or UFCS method results; recognized record producers are direct constructors, direct tb function calls, and ordinary user-defined UFCS methods returning a declared record; array producers include literals, supported slices, and existing supported tb call and method results. Cleanup applies to direct calls and UFCS calls that resolve to tb functions, including void calls and calls that return a scalar, record, string, or array. Borrowed locals, parameters, globals, and fields remain available to their owners. Record cleanup releases the record's owned fields. Returned values remain valid after argument cleanup, including a returned string that aliases its string argument and record or array results containing that argument. A constructor call itself is outside this ordinary-call cleanup path. Recognized array method-result producers include `string.split()`, `split_lines()`, and supported array results from ordinary user-defined UFCS methods, in addition to existing map `keys()`/`values()` handling. Built-in `int[]` and record-array `sort()` results alias their receiver. A named-comparator built-in `int[] sort()` result is typed as borrowed even when a user function shares its name; binding or returning that result follows the normal `int[]` snapshot rules.
+- A direct or UFCS call can release a single-use record-array temporary when the compiler verifies that the callee keeps no reference to it. The array can be an inline literal of fresh record constructors or the result of a function that directly returns such a literal. The callee can take additional `int`, `bool` or `num` arguments, including an integer index.
+- Supported single-block functions can read and update scalar fields. For example, `make_items().read_id(1)` qualifies when `read_id` returns `items[index].id` and `id` is an integer. A chain of wrappers also qualifies if each wrapper only forwards its sole array parameter and the last function passes the scalar-returning checks. The compiler stops at a cycle or an unverified call.
+- The caller can release the temporary after the callee prepares an independent return value from the array parameter, an indexed record, or its `string` or `int[]` field. Borrowed arrays remain with their owners. A function may replace a `string` or `int[]` field with a matching literal or another such field from the same array. The compiler checks that the replacement copies the borrowed value or transfers a fresh array before releasing the temporary. Stores into other containers and arbitrary aliases remain outside this rule. If a later argument throws, the caller also releases the qualifying temporary.
+- When a direct or UFCS tb call unwinds to an active exception handler, the caller releases recognized owned string, record, and one- or two-dimensional `int`, `bool`, and `string` array arguments. If a later argument throws, earlier owned arguments are released in reverse order. This includes throws inside a later ternary branch or short-circuit condition. Borrowed and moved values are excluded.
+- When a later operand calls a function that throws, the same cleanup applies to completed fields of a record constructor, elements of a string array, primitive grid or record array literal, and the left operand of string concatenation. For example, if `load_tag()` throws in `[prefix + '-', load_tag()]`, tb releases the temporary string and leaves `prefix` intact. This rule covers individual owned record elements. Whole record-array arguments follow the narrower query rules above. Foreign resources have separate ownership rules.
+- Map and set literals follow the same rule. If a later call throws, tb releases earlier owned keys, values and set elements in reverse order, including nested maps and record arrays used as map values. For example, in `{prefix + '-1': load_tag()}`, the temporary key is released if `load_tag()` throws. Borrowed keys and values remain with their owners.
+- Built-in and foreign calls use their own cleanup paths. Unwinding a tb call does not close foreign handles or invoke foreign destructors. Code that acquires an external resource must arrange its release on both success and failure.
 - For native `int[]`, `bool[]`, and `string[]`, a recognized owned array temporary used only as the receiver of a scalar `contains(...)`, `index_of(...)`, `in`, or `not in` query is released after the query has read it. The boolean or index result remains available, and a managed string needle remains valid for later use. Named, borrowed, global, field, and otherwise reused arrays remain with their owners.
 - Returning `int[][]` or `string[][]` snapshots a borrowed parameter, global, or record field before local cleanup. Returning an owned local transfers it to the caller; nested array structure is independent while immutable strings are shared.
 - `copy(array)` and `array.copy()` return an independent mutable snapshot for `int[]`, `bool[]`, `string[]`, `int[][]`, `bool[][]`, and `string[][]`. For one-dimensional arrays of a declared record type, they return a new owned array, clone owned record elements, and preserve borrowed record elements as borrowed aliases; higher-rank record arrays are unsupported. Nested array copies clone both array structure levels, and record fields follow the existing record-clone ownership rules. Const sources are accepted.
 - A copied array can be queried or copied again in the same expression. For example, `make_values(seed).copy().sum()` sums a snapshot of an `int[]` result, and `flags.copy().sum()` counts the `true` values in a `bool[]` snapshot.
+- `values.all(predicate)` and `values.any(predicate)` accept a named function,
+  an expression lambda, or a block lambda on `int[]`, `bool[]`, `string[]`,
+  record arrays, and grids of those types. The predicate takes one element
+  (a whole row for a grid) and returns `bool`. A block must return on every
+  path. Lambda parameter types can be inferred, and lambdas can capture
+  visible `int`, `bool`, and `string` values.
+  For example, `distances.all(d -> d == first)` checks that every distance
+  matches `first`, `items.any(item -> item.active)` tests a record field,
+  and `rows.all(nonempty)` can call `bool nonempty(const int[] row)`.
+  Use a distinct name for each named predicate. Predicates can nest, as in
+  `rows.any(row -> row.all(x -> x > 0))`.
+  Predicates run in array order. `all` stops at the first false result, and
+  `any` stops at the first true result. An empty array yields true for `all`
+  and false for `any` without calling the predicate.
 - Runtime arrays are heap-backed when mutation or runtime flow requires it. Helpers: `push`, `pop`, `insert`, `remove_at`, `clear`, `sort`, `map`, `filter`, and `flat_map`.
+- `destination.extend(source)` appends the elements of a matching array in order and returns `void`. The statement `destination += source` performs the same mutation. A self-extension appends the original elements once. Appended managed elements follow the same ownership rules as `push()`.
+  - For `int[]`, `bool[]`, `string[]`, record arrays and the three grid types
+    (`int[][]`, `bool[][]`, `string[][]`), both forms check the combined length
+    before appending. If the result would exceed 2,147,483,647 elements, the runtime aborts.
+    Integer and boolean arrays use a bulk copy. String arrays retain managed
+    strings and copy borrowed strings so either array can be cleared independently.
+    Record arrays and grids reserve space once and clone each appended record or row.
 - `array.push(value)` requires exactly one value whose type matches the array element type. This is supported for `int[]`, `bool[]`, `string[]`, `int[][]`, `bool[][]`, `string[][]`, and arrays of any declared record type, including zero-field records; const values of the matching type are accepted. Native `int[]`, `bool[]`, and `string[]` lengths are limited to `2147483647`; growth checks the limit before increasing the length and aborts if required storage cannot be allocated. Their constructors also abort on invalid negative lengths or failed required allocations; an empty `bool[]` does not require backing storage. String-array growth doubles capacity without exceeding the length limit, and splitting a string into characters aborts if its length exceeds that limit. Integer-array `insert` and integer priority-queue `push` use the same checked growth path. Array `push` resolves to the built-in method even when a user function has the same name; scalar and record-field UFCS calls can still resolve to a same-named user function.
 - `filter` keeps the elements whose predicate returns `true` and returns a new array of the same item type.
-- `prio_q<T>` is supported for runtime element types such as `int`, `bool`, `string`, enums, records, and arrays. Create one with `create_prio_q(values, comparator)` or UFCS form `values.create_prio_q(comparator)`, mutate it with `pq.push(value)`, test with `is_empty(pq)` or `pq.is_empty()`, and remove the highest-priority item with `pop(pq)` or `pq.pop()`. For native `int[]` and record-array queue methods, a named comparator must be an `int`-returning function with exactly two parameters matching the array element type, for example `int compare(int left, int right)`. Inline comparator lambdas remain supported. Record-array `create_prio_q` also accepts the inline descending integer-field form `(Item left, Item right) -> right.priority - left.priority` when `priority` is a declared `int` field; field offsets follow the record layout. Invalid named comparators and missing or non-`int` inline comparator fields produce a compiler diagnostic before LLVM is passed to clang. The queue copies the source array, so later mutations of the original array do not affect the queue. If the native integer or record queue header cannot be allocated, construction aborts before copying or sorting the input.
+- Create a `prio_q<int>` or `prio_q<Record>` with `values.create_prio_q(comparator)`. Named comparators also support `create_prio_q(values, comparator)`. Mutate it with `pq.push(value)`, test with `is_empty(pq)` or `pq.is_empty()`, and remove the highest-priority item with `pop(pq)` or `pq.pop()`. For native `int[]` and record-array queue methods, a named comparator must be an `int`-returning function with exactly two parameters matching the array element type, for example `int compare(int left, int right)`. Inline comparator lambdas remain supported. For record arrays, `items.create_prio_q((a, b) -> a.priority - b.priority)` pops the lowest priority value first. Use `(a, b) -> b.priority - a.priority` for the highest value first. The field must be an `int`. Both parameter types can be inferred or explicitly declared to match the element record. Invalid named comparators and missing or non-`int` inline comparator fields produce a compiler diagnostic before LLVM is passed to clang. The queue copies the source array, so later mutations of the original array do not affect the queue. Native integer and record queues use a binary heap with linear-time construction, amortized logarithmic push, and logarithmic pop. Items with equal priority are popped in insertion order, including items in the initial array. If the native integer or record queue header cannot be allocated, construction aborts before copying or sorting the input.
 - `pq.length()` and `length(pq)` return the current number of items in a native integer or record priority queue in constant time.
 - Direct `pop(pq)` now uses the native implementation for `prio_q<int>` and queues of declared record types, matching `pq.pop()` for those queue item types.
 - `peek(pq)` and `pq.peek()` return the item that the next `pop()` would remove without changing the queue. This is supported for `prio_q<int>` and queues of declared record types. Empty integer queues return `0`; empty record queues return null, so check `is_empty()` before reading record fields. A record result is an independent deep copy, including managed fields. A declared function named `peek` keeps normal direct and UFCS precedence.
 - For known arguments to calls that resolve to named tb functions, `prio_q<T>` must match the parameter's complete queue type, including its element type. Const-qualified matching queues are accepted; different element types, nominal record types, or queue/non-queue pairs are rejected before LLVM generation. Existing unknown and untyped-array argument handling is unchanged.
 - `fill(array, value)` and `array.fill(value)` replace every element in a mutable `int[]`, `bool[]`, or `string[]`, preserve the array length, and return `void`. For mutable `int[][]`, `bool[][]`, and `string[][]`, the value is a matching row copied independently into every slot; later row or source changes do not affect the others. The input row is copied before replacement, so it may alias a row in the destination grid. Empty outer arrays are unchanged, and typed empty rows are supported. Const scalar and row values are accepted, while const array receivers cannot be mutated. String values retain their immutable text safely, including when the value aliases an array element being replaced. A user-defined function named `fill` takes precedence.
+- For `Record[]` and `Record[][]`, each slot receives an independent deep copy of the record or row, including mutable array fields. For example, after `items.fill(items[0])`, changing `items[0].ids` leaves the other records unchanged. Use `rows.fill([])` to replace each row with a separate empty record array.
 - `import union_find;` provides mutable disjoint sets for dense integer IDs. Create a set with `union_find_new(count)`, query its representative with `union_find_find(parents, item)`, and merge two sets with `union_find_union(parents, left, right)`, which returns `true` only when it merges distinct components. `union_find_connected(parents, left, right)` checks connectivity, and `union_find_component_size(parents, item)` returns a component's size. Negative counts throw `union_find: count must be non-negative`; invalid IDs throw `union_find: index out of range`. The returned `int[]` is mutable module state: keep it intact and use the module functions to operate on it. The implementation stores negative component sizes at roots and parent IDs elsewhere, merges by size, and compresses paths during find/query operations.
   - `union_find_component_count(parents)` counts the current components with one linear scan. It accepts read-only bindings, leaves the array unchanged, and returns `0` for an empty set of IDs. The UFCS form is `parents.union_find_component_count()`.
   - `union_find_component_sizes(parents)` returns a new array with one size per component, ordered by ascending representative ID. The query scans the parent array once, accepts read-only bindings, and returns an empty array for an empty set of IDs. The UFCS form is `parents.union_find_component_sizes()`.
@@ -567,7 +949,7 @@ Submitted scalar lambda blocks also support `try` / `catch` with brace-delimited
   - `parents.union_find_union_all(edges)` merges a batch of pairs from an `int[][]` and returns the number of successful merges. Every row must contain two valid item IDs. Validation completes before any merge. Repeated edges and self-loops do not increase the count.
 - `sort` is in-place and mutates the target array. It accepts either a named comparator function `int compare(T a, T b)` or an inline comparator lambda `(T a, T b) -> ...`, where negative means left-first, zero means equal, and positive means right-first.
 - `map` transforms each element with a single-parameter lambda and returns a new array of the lambda result type. Prefer it over hand-written “create result, loop, push” helpers when one array maps directly to another.
-- `flat_map` transforms each element into an array and flattens one level. Native `int[]` receivers support expression and block callbacks returning `int[]`; they also support expression callbacks returning `string[]` chunks from nonempty string-array literals or declared helper results. String chunks are copied into an independent result before each chunk is released. A captured scalar `int`, `bool`, or `string` remains a read-only snapshot. An untyped empty `[]` keeps its existing `int[]` meaning for an integer receiver; use a declared `string[]` helper when a string chunk is empty. Native `int[]` block paths may return an array literal, a direct declared helper result, or a helper-produced local. Native `string[]` receivers support expression callbacks returning `string[]` and expression or block callbacks returning `int[]`. String-result blocks may return a string-array literal, a direct declared helper result, or a helper-produced local; integer-result blocks may return `int[]` chunks. In a block, `[]` adopts the type of another returned chunk; when all chunks are empty, the existing `string[]` inference applies. A `string[]` expression callback may also return an `int[]` literal or a direct declared helper result, producing an independent `int[]`; this supports parsing text into numbers, for example `lines.flat_map(string line -> parse_fields(line))`. Both receiver types may capture visible scalar `int`, `bool`, and `string` values as read-only snapshots. Each nonthrowing block path must return the selected array type, and explicit throws remain valid. If a callback throws, partial results and a recognized owned receiver are released before rethrow. Results are independent arrays. Managed array captures and global initializer callbacks are not supported, and other input or output array types remain unsupported. Integer-result blocks use the existing scalar-capture and exception-cleanup paths. The existing `int[] -> Edge[]` graph helper remains supported. For example, `range(n).flat_map(int i -> edges_for_point(points, i))`, `values.flat_map(int i -> [i-radius, i+radius])`, and `lines.flat_map(string line -> words(line))`.
+- `flat_map` transforms each element into an array and flattens one level. Both `int[]` and `string[]` receivers accept expression and block callbacks returning `int[]`, `string[]` or `bool[]`. For example, `numbers.flat_map(n -> [n < 0, n > 0])` produces two flags per number in input order. The specialized `range(n).flat_map(i -> edges_for_point(points, i))` graph helper also supports `Edge[]` results.
 
 9. Records and fields
 
@@ -616,10 +998,23 @@ Submitted scalar lambda blocks also support `try` / `catch` with brace-delimited
 11. Built-in calling and printing
 
 - `print(...)` is a built-in function, not a keyword.
+- `print(graph)` displays a `map<int, int[]>` in insertion order, for example
+  `{2: [3, 5], -1: []}`. Replacing a value keeps its key in place. Empty maps
+  display as `{}`.
 - Native string concatenation and in-place append terminate the program if the
   required allocation size is out of range or storage cannot be allocated.
 - Integer printing uses `printf` with `%lld\n` via an emitted LLVM format string.
-- Runtime string concatenation with `int` and `num` values is supported; the compiler automatically converts numeric values to strings when concatenating or printing. Explicit `to_string()` is also available for supported types.
+- `print(value)`, `value.to_string()`, and `to_string(value)` use the same
+  representation. Only `print` adds a newline. With a string on either side,
+  `+` converts the other operand automatically. For example, `'Graph: ' + graph`
+  and `graph + '!'` both use the map representation above.
+- Arrays use brackets. Sets and maps use braces. Records show their type and
+  named fields in declaration order. Nested strings use single quotes.
+  Formatting a collection leaves it intact and follows its iteration order.
+  A FIFO queue displays front first. A priority queue displays its heap array
+  with the next item first. The remaining items need not be sorted.
+- Resource handles display their type, such as `<file>`, `<thread_pool>`, or
+  `<future<int>>`. Formatting a future does not wait for its result.
 - A runtime string concatenation produces an owned string value. The compiler releases owned string operands after copying their text into the independent result; borrowed operands remain available to their owners. Returning the result transfers it to the caller, while an unused result is released when its expression is dropped.
 - When both operands refer to the same string, as in `text = text + text`, the original contents are duplicated.
 - `print` releases a recognized owned string temporary after writing it when the print is its only use in the producing block. Named, borrowed, const, global, record-field, moved, or reused strings remain with their owners.
@@ -631,6 +1026,14 @@ Submitted scalar lambda blocks also support `try` / `catch` with brace-delimited
 - Lexer and parser errors include exact line and column. Runtime errors print a diagnostic and exit non-zero when uncaught; the message format depends on the failing operation.
 - The self-hosted compiler writes generated LLVM before resolving all foreign-module build metadata. A later metadata failure can leave LLVM in the requested output path, so output preservation is not guaranteed for every compiler failure.
 - The `raylib` foreign module searches Homebrew roots under `/opt/homebrew/opt/raylib` and `/usr/local/opt/raylib`. Set `TB_RAYLIB_ROOT` to override discovery; the bundle does not include raylib or its external dependencies.
+- The compiler checks raylib argument counts and types at the call site before generating LLVM. For example, `raylib.DrawTextureSized(texture, x, y, width, height, tint)` requires six integers, including the texture handle and tint.
+- `raylib.DrawTextureRegion(texture, sx, sy, sw, sh, x, y, width, height, tint)`
+  draws a rectangular part of a texture scaled to the destination rectangle.
+  All arguments are integers. Source pixels are measured from the top left
+  of the sheet. For example, `raylib.DrawTextureRegion(sheet, 48, 0, 48, 48, 10, 20, 32, 32, raylib.WHITE)`
+  draws the second 48-pixel tile at (10, 20) at 32 by 32 pixels. Invalid handles,
+  out-of-bounds source rectangles and nonpositive sizes draw nothing. The call
+  returns void. Load the sheet once and unload it after the last draw.
 - `raylib.GetCharPressed()` returns the next typed Unicode code point, or `0` when the input queue is empty. Use it for shortcuts based on characters such as `+` and `-` so they follow the active keyboard layout.
 - On macOS, run `TB_RAYLIB_STATIC=1 ./tb.sh program.tb` to link raylib from `lib/libraylib.a` in the selected installation. The executable still uses macOS system frameworks.
 
@@ -663,8 +1066,11 @@ Process execution
   `run_process_with_input_and_timeout(argv, input, timeout_ms)`, and
   `run_process_in_directory_with_timeout(argv, working_directory, timeout_ms)`.
   Each executes the argument vector directly without a shell and searches
-  caller's `PATH`, capturing stdout and stderr separately. Existing forms
-  inherit the caller's environment. The environment form replaces it with the
+  caller's `PATH`, capturing stdout and stderr separately. On Windows, the
+  quoted command line must fit in 32,767 UTF-16 code units, including spaces,
+  escape characters and the terminating NUL.
+
+  By default the child inherits the caller's environment. The environment form replaces it with the
   supplied `NAME=VALUE` entries; use unique names. A supplied `PATH` is visible
   to the child but does not change executable lookup for that invocation.
   Calls without supplied input inherit stdin, while the input forms supply the
@@ -689,22 +1095,48 @@ Process execution
   or empty executable name raises `run_process: empty command`; an empty
   working directory raises `run_process_in_directory: empty working directory`.
   Spawn, input staging (when supplied), or capture failure raises
-  `run_process: unable to run <executable>`. Result strings are owned through
+  `run_process: unable to run <executable>`. Each output stream must fit in
+  a tb string, including space for its header and terminator. If a capture
+  buffer cannot grow, the runtime discards both partial streams and reports
+  a capture failure. Result strings are owned through
   ordinary record field lifetime rules. This synchronous API has no streaming
-  input. Input and captured output are text in tb strings; embedded NUL bytes
-  cannot be represented.
+  input. The text APIs use tb strings, which cannot represent embedded NUL
+  bytes.
+
+- For NUL-delimited stdout, use `run_process_nul(argv)` or
+  `run_process_nul_with_timeout(argv, timeout_ms)` from `process`. Both return
+  `NulProcessResult(int exit_code, string[] stdout, string stderr, bool timed_out)`.
+  Each NUL terminates one record. Consecutive NULs preserve empty records.
+  Empty output gives `[]`, and a final delimiter adds no extra record.
+  A nonempty unterminated tail is included, even on timeout. Check
+  `timed_out` before using a potentially incomplete list. Spaces, tabs,
+  quotes, backslashes and newlines within records are preserved. Stderr
+  remains text.
+
+  ```tb
+  import process;
+
+  int main():
+      NulProcessResult files = run_process_nul(['git', 'ls-files', '-z'])
+      if (files.exit_code == 0):
+          for (string path : files.stdout):
+              print(path)
+      return files.exit_code
+  ```
 
 Core IO and string helpers
 
 - print(value) -> void
-  - Print representation of `value` followed by newline. Works with `int`, `num`, `string`, `bool`, arrays and records (stringified).
+  - Print the same text as `value.to_string()` followed by a newline.
   - Native `num` printing and `num.hash()` format decimal scales from zero through 2,147,483,647. Negative scales or scales above that limit abort before formatting. Large scales produce proportionally long output; the general runtime allocation-failure behavior is unchanged.
   - For `int[]`, `string[]`, and `set<int>`, a recognized owned temporary used only by `print` is released after the full container is printed. Named, borrowed, const, global, field, moved, reused, sort-result aliases, and borrowed future-array results remain with their owners.
 
 - list_dir(path: string) -> string[]
   - Return a fresh owned array with the immediate entry names, including hidden
     files and subdirectories, sorted in bytewise lexicographic order. The result
-    excludes `.` and `..` and does not recurse. Open, read, or close failures raise
+    excludes `.` and `..` and does not recurse. The result is limited to
+    2,147,483,647 entries. Open, read, close, size overflow, or allocation
+    failures while collecting names raise
     `list_dir: unable to read <path>`; partial results are discarded. A
     same-named user function does not replace this builtin. It uses the host's
     POSIX directory APIs.
@@ -712,7 +1144,8 @@ Core IO and string helpers
 - walk_dir(path: string) -> string[]
   - Return a fresh owned array containing every descendant path, including
     files, directories, hidden entries, and symlinks, sorted in bytewise
-    lexicographic order. The supplied root is not included. Child names are
+    lexicographic order. The result is limited to 2,147,483,647 entries.
+    The supplied root is not included. Child names are
     joined with one `/` at the root boundary; other spelling in the supplied
     root is retained. A root symlink is opened normally, while symlinks found
     below the root are listed but not traversed. Open, read, metadata, close,
@@ -743,6 +1176,29 @@ Core IO and string helpers
     caught with `try` / `catch`. This builtin takes precedence over a same-named
     user function.
 
+- With `import filesystem;`, `file_times(path)` and `path.file_times()` return
+  a `FileTimes` record. One metadata query reads both timestamps for a file
+  or directory, following symbolic links.
+  - `modified_seconds` and `created_seconds` are integer seconds since the Unix
+    epoch (UTC). Add the corresponding `modified_nanoseconds` or
+    `created_nanoseconds` field (0 through 999,999,999) as a fractional second.
+    Actual precision depends on the filesystem. Windows reports 100 ns units.
+  - `has_creation_time` indicates whether a creation timestamp is available.
+    If unavailable, both creation fields are zero. Linux uses `statx` birth
+    time where available and falls back to modification time only on systems
+    without `statx`. Inode change time is never used as creation time.
+  - Missing paths, dangling links and other lookup failures raise the catchable
+    error `file_times: unable to inspect <path>`.
+
+  ```tb
+  import filesystem;
+
+  int main(string[] args):
+      FileTimes times = args[1].file_times()
+      print(times.has_creation_time ? times.created_seconds : times.modified_seconds)
+      return 0
+  ```
+
 - path_exists(path: string) -> bool, is_file(path: string) -> bool, and
   is_dir(path: string) -> bool
   - Inspect the path at runtime using POSIX `stat`, following symbolic links.
@@ -756,14 +1212,18 @@ Core IO and string helpers
   - Read lines in one pass and return them in a `string[]`, including from
     non-seekable inputs such as `/dev/stdin`. A terminal LF is removed from
     each line; blank lines are kept, CR in CRLF input is preserved, and a final
-    line without LF is returned. Read or close errors raise `read_lines: unable to read <path>`; failed
-    reads discard any partial array.
+    line without LF is returned.
+  - If reading stops before EOF, including when the line buffer cannot grow,
+    or closing the file fails, the reader discards the partial array and
+    raises `read_lines: unable to read <path>`.
 
 - read_file(path: string) -> string
   - Read the entire file contents at runtime and return them as one string.
-  - The reader grows a private string buffer as it reads.
-  - Return file contents as a single string. Read or close errors raise
-    `read_file: unable to read <path>`; failed reads discard partial text.
+  - The reader reuses a private buffer across lines, normally doubling its
+    capacity when needed. The returned string can retain unused capacity.
+  - If reading stops before EOF, including when the line buffer cannot grow,
+    or closing the file fails, the reader discards the partial text and
+    raises `read_file: unable to read <path>`.
 
 - split_lines(text: string) -> string[]
   - Split at each LF, preserving empty lines and any preceding CR. A final LF ends the last line. Empty input returns an empty array.
@@ -773,6 +1233,24 @@ Core IO and string helpers
   - The exact path `/dev/stderr` writes to inherited standard error, including when redirected to a file or pipe. It preserves existing output and leaves the stream open for subsequent writes.
   - Opening, writing, or closing failures raise `write_all: unable to write <path>`; an uncaught failure prints that message and exits with status 1.
   - It borrows both strings, accepts const string bindings, and supports UFCS as `path.write_all(text)`. A user-defined function named `write_all` takes precedence over the builtin.
+  - For a small versioned save with a single writer, put a format name and
+    version on the first line. Use one line per integer field. Write a
+    temporary file alongside the save so a failed write leaves the previous
+    save intact. A failed operation can leave the temporary file behind.
+
+    ```tb
+    void save_progress(string path, int wave, int stone):
+        string[] fields = ['progress 2', wave.to_string(), stone.to_string()]
+        string pending = path + '.tmp'
+        pending.write_all(fields.join('\n'))
+        rename_path(pending, path)
+    ```
+
+    On load, use `read_lines(path)` and check both the header and field count
+    before indexing. For example, if version 1 stored only the wave, supply
+    a default stone count for that version. Reject unknown versions. Convert
+    fields with `to_int()` and check their ranges before replacing live state.
+    This format requires escaping if text fields can contain newlines.
 
 - append_all(path: string, text: string) -> void
   - Append `text` to `path` at runtime without adding a newline. Create the file when it does not exist. Empty text leaves existing contents unchanged and creates an empty file when needed.
@@ -814,12 +1292,19 @@ Conversion and numeric helpers
   - Parse an ASCII decimal at runtime into a signed 64-bit coefficient and decimal scale, preserving fractional trailing zeroes. The input allows an optional `+` or `-`, digits, and at most one decimal point; at least one digit is required. Whitespace and exponents are not accepted. Invalid input, an out-of-range coefficient, or a scale above 2,147,483,647 raises `to_num: invalid number`. A declared function or record named `to_num` keeps precedence over the builtin.
   - The same conversion is available as `s.to_num()` with no explicit arguments.
 
+- `to_hex(value)` and `to_oct(value)` convert an `int` to a string in base 16 or base 8. They also work as `value.to_hex()` and `value.to_oct()`. Results use lowercase digits, omit base prefixes, and put a minus sign before negative magnitudes. Zero returns `'0'`.
 - to_string(value) -> string
-  - Convert supported values to strings. Current overloads cover `string`, `int`, `num`, `bool`, `int[]`, `string[]`, `bool[]`, and `set<int>`.
+  - Convert a scalar, record, collection, or resource handle to a string. The result is a snapshot, so later mutations do not change it.
+  - A matching user-defined `to_string` for a record takes precedence in both direct and method calls. Printing and concatenation still use the built-in representation.
   - `to_string(n)` and `n.to_string()` accept `num` values and preserve their decimal scale, including trailing zeroes. Numeric UFCS forms `int_value.to_string()` and `num_value.to_string()` take no explicit arguments.
 
 - popcount(value: int) -> int
   - Count the set bits in the 64-bit two's-complement representation of `value`.
+
+- `n.floor()` and `n.ceil()` return an `int` from a `num`. Floor rounds
+  toward negative infinity and ceil rounds toward positive infinity. For
+  example, `(-3.8).floor()` is `-4` and `(-3.8).ceil()` is `-3`.
+  The methods take no arguments and leave whole numbers unchanged.
 
 - round(n: num, target_scale: int) -> num
   - Round `num` to `target_scale` using half-away-from-zero tie handling. The
@@ -923,17 +1408,20 @@ Array helpers
   - Direct nested pushes accept typed empty rows, preserve borrowed rows as independent snapshots, and transfer owned row literals or call results. A direct call uses a declared user function or lowercase `push` record constructor before the native builtin. For native `int[]`, `bool[]`, and `string[]` receivers, the UFCS method uses the native builtin ahead of a same-named user function. Record-array pushes snapshot borrowed record items and transfer owned record items. A recognized sole-use owned temporary used as the receiver of a direct or UFCS builtin is released after the new length is read for `int[]`, `bool[]`, `string[]`, `int[][]`, `bool[][]`, and `string[][]`, and for record arrays; named, borrowed, global, record-field, moved, or reused arrays remain with their owners. Borrowed strings are retained before growth, and owned string values transfer into the array.
 
 - pop(arr: T[]) -> T
+  - For `Record[]`, `values.pop()` removes and returns the last record. An empty array aborts because there is no default record. For `Record[][]`, `rows.pop()` removes the last row or returns a fresh empty row if the grid is empty. Owned values transfer to the caller and borrowed values are copied. The direct form `pop(values)` works the same way. Both forms require a mutable receiver.
   - Remove and return the last element. For `bool[]`, `pop(flags)` and `flags.pop()` return the last boolean and reduce the array length by one. Popping an empty `bool[]` returns `false` and leaves it empty. For `string[]`, both forms return the last string; popping an empty array returns an empty string. The popped value remains valid after the array is cleared or reused. A sole-use owned inline `bool[]` or `string[]` receiver is released after `pop()` returns; named and reused receivers remain available to their owners. A user-defined function named `pop` takes precedence for direct and UFCS calls. A lowercase `pop` record constructor takes precedence for `pop(words)` while `words.pop()` still invokes the builtin.
   - For `int[]`, `pop(values)` and `values.pop()` remove and return the last integer. Popping an empty array returns `0` and leaves it empty. An owned inline receiver used only by `pop()` is released after the integer result is read; named and reused receivers remain available to their owners. A user-defined function or lowercase `pop` record constructor keeps precedence for direct calls; `values.pop()` keeps its native array-method precedence.
   - For `int[][]`, `bool[][]`, and `string[][]`, `pop(rows)` and `rows.pop()` remove and return the last mutable row. An owned row transfers to the caller; a borrowed row is copied before removal. Popping an empty outer array returns a new typed empty row and leaves the outer array empty. The returned row remains usable after the array is destroyed. A lowercase `pop` record remains a direct-call constructor, while `rows.pop()` invokes the array method. Results from nested-array `pop()` are owned: storing, returning, inserting, or passing them to a normal tb function transfers or releases the row through the usual array ownership rules. A popped row used only by a scalar query such as `rows.pop().sum()`, `rows.pop().length()`, or `rows.pop().is_empty()` is released after that query. An inline owned `bool[]`, `string[]`, `int[]`, `int[][]`, `bool[][]`, or `string[][]` receiver used only by `pop()` is released after the element has been detached; named and reused receivers remain available to their owners.
 
 - last(arr: T[]) -> T
+  - For `Record[]` and `Record[][]`, `values.last()` and `last(values)` return an independent deep copy of the last record or row, including its managed fields. A const receiver is allowed. An empty receiver aborts. A grid whose last row is empty returns an empty row.
   - For native `int[]` and `bool[]`, return the last element without changing the array. For `string[]`, return an independent string copy of the last element without changing the array; the copy remains valid after the source slot is popped or the array is cleared or destroyed. Also available as `arr.last()`, including for const arrays. Calling either form on an empty array aborts before reading an element.
   - For `int[][]`, `bool[][]`, and `string[][]`, return an independent mutable copy of the last row. The outer array is unchanged, and an empty selected row is valid. Calling either form on an empty outer array aborts before reading an element; immutable strings in a copied `string[]` row may be shared.
   - A recognized owned native-array temporary used only as the direct or UFCS receiver is released after `last` has produced its result. Named or reused arrays remain available, and string receivers keep their existing lifetime behavior.
   - A matching same-name user function or lowercase `last` record constructor takes precedence; a different parameter signature does not block the builtin. Record constructors can be called directly or through UFCS.
 
-- insert(arr: T[], index: int, value: T) -> int for `int[]`; `void` for `bool[]` and `string[]`
+- insert(arr: T[], index: int, value: T) -> int for `int[]`, void for other supported arrays
+  - For record arrays and grids (`Record[]`, `Record[][]`, `int[][]`, `bool[][]`, and `string[][]`), use `values.insert(index, value)` or `insert(values, index, value)` as a statement. A grid takes a whole row of the matching type, including `[]`. Negative indices insert at the front and indices beyond the end append. Borrowed records and rows are copied before shifting, so `rows.insert(0, rows[1])` creates an independent row. Owned temporaries transfer into the array. A user function named `insert` takes precedence in both forms.
   - Both direct calls (`insert(values, index, value)`) and array methods (`values.insert(index, value)`) are supported for native `int[]`, `bool[]`, and `string[]`. Insertion shifts the selected element and later values right. The full signed 64-bit index is used: negative indices clamp to the start, and indices past the end append. Inserting at the last occupied index preserves that element in the new final slot. The index must be `int`, and the value must match the array element type. `int[]` insertion returns the new array length; `bool[]` and `string[]` insertion return `void` and must be used as statements. Borrowed strings are retained before mutation; owned string temporaries transfer into the array. A direct user-defined `insert` function or a record named `insert` keeps precedence over the builtin. For UFCS, `int[]` uses the builtin ahead of a same-named user function; `bool[]` and `string[]` preserve user-function precedence. A recognized sole-use owned array temporary passed to the direct builtin call or used as the receiver of a builtin UFCS method call is released after insertion. Named, borrowed, global, record-field, or reused arrays remain with their owners.
 
 - remove_at(arr: T[], index: int) -> T
@@ -941,8 +1429,15 @@ Array helpers
   - A recognized owned `int[]` or `bool[]` temporary used only as the direct or UFCS receiver is released after the scalar result is read; named, borrowed, global, record-field, or reused arrays remain with their owners. Empty arrays and invalid indices keep their existing default results.
   - A direct user-defined `remove_at` function takes precedence over the builtin; a record named `remove_at` remains a direct-call constructor. For UFCS, `int[]` uses the builtin ahead of a same-named function, while `bool[]` and `string[]` preserve user-function precedence.
   - For `string[]`, removal returns the selected string. The index must be an `int`; negative and out-of-range indices, including on an empty array, return an owned empty string without changing the array. The returned string remains valid after the source is cleared or reused. Owned slots transfer their string; borrowed slots return an independent copy. A recognized owned array temporary used only as the direct or UFCS receiver is released after the string has been detached, including on invalid or empty calls. Named, borrowed, global, record-field, or reused arrays remain with their owners.
+  - For `int[][]`, `bool[][]`, `string[][]`, and record grids, `rows.remove_at(index)`
+    and `remove_at(rows, index)` remove one row and shift later rows left.
+    Negative indices count from the end. An out-of-range index fails the
+    bounds check, including on an empty grid. The caller takes ownership of
+    the removed row, copying it first if borrowed. The result remains valid
+    after clearing or reusing the grid.
+  - For declared record arrays, `remove_at(items, index)` and `items.remove_at(index)` remove and return the selected record, shifting later elements left. The result owns the removed record. Negative indices count from the end, and an out-of-range index fails the bounds check.
 
-- fill(arr, value) -> void for matching pairs: `int[]`/`int`, `bool[]`/`bool`, `string[]`/`string`, `int[][]`/`int[]`, `bool[][]`/`bool[]`, or `string[][]`/`string[]`.
+- fill(arr, value) -> void for matching pairs: `int[]`/`int`, `bool[]`/`bool`, `string[]`/`string`, `int[][]`/`int[]`, `bool[][]`/`bool[]`, `string[][]`/`string[]`, `Record[]`/`Record`, or `Record[][]`/`Record[]`.
   - Replace every existing element with `value`, preserving length. The value type must match the array element type. Also available as `arr.fill(value)`. When a declared user function named `fill` is selected, its typed array parameters provide context for bare empty literals in direct and UFCS calls, including the receiver. Same-named record declarations remain excluded from UFCS empty-literal context.
 
 - copy(arr: int[] | bool[] | string[] | int[][] | bool[][] | string[][]) -> same array type
@@ -950,34 +1445,55 @@ Array helpers
   - Nested arrays copy their rows as well as the outer array; immutable strings may be shared. When a declared user function named `copy` is selected, its typed array parameters provide context for bare empty literals in direct and UFCS calls, including the receiver. Same-named record declarations remain excluded from UFCS empty-literal context.
 
 - clear(arr: T[]) -> void
-  - For `string[]`, clear releases owned strings in live slots and keeps the array storage available for reuse. For `bool[]`, it releases the element buffer and resets the length to zero. The array can be filled again with `push` or `insert`. Direct calls support `string[]`, `bool[]`, `int[][]`, `bool[][]`, and `string[][]`; `int[]` supports the UFCS form (`values.clear()`). Also available as `arr.clear()`.
+  - For `string[]`, clear releases owned strings in live slots and keeps the array storage available for reuse. For `bool[]`, it releases the element buffer and resets the length to zero. The array can be filled again with `push` or `insert`. Both `clear(arr)` and `arr.clear()` support all native array types, including record arrays and grids.
+  - For mutable record arrays, `items.clear()` and `clear(items)` release owned records and leave borrowed records valid. The length becomes zero and the array retains its capacity for later pushes. A user-defined `clear` function takes precedence in both forms.
   - For `bool[][]`, clear releases owned rows and outer slot storage and resets the length to zero. Borrowed rows remain valid.
   - For `int[][]` and `string[][]`, clear releases owned live rows, preserves borrowed rows, clears the outer slots, and sets the outer length to zero while keeping its storage available for reuse. Also available as `rows.clear()`. A user-defined `clear` function takes precedence for direct and UFCS calls; a lowercase `clear` record remains a direct-call constructor while `rows.clear()` uses the builtin.
 
 - contains(arr: T[], value: T) -> bool
-  - For `int[]`, `bool[]`, and `string[]`, return `true` when the array contains `value`. Also available via UFCS (`arr.contains(value)`) and membership syntax (`value in arr`). Queries borrow the array and item, preserve the array contents and length, and require the item type to match the array element type.
+  - Return `true` when the array contains `value`. Search supports `int[]`, `bool[]`, `string[]`, `Record[]`, and grids of those types. Also available via UFCS (`arr.contains(value)`) and membership syntax (`value in arr`). Queries borrow the array and item, preserve the array contents and length, and require the item type to match the array element type.
 
 - index_of(arr: T[], value: T) -> int
-  - For `int[]`, `bool[]`, and `string[]`, return the first matching zero-based index or `-1` when no item matches. Also available via UFCS (`arr.index_of(value)`). String items compare by content. Queries borrow the array and item, preserve the array contents and length, and require the item type to match the array element type.
+  - For the same arrays and grids as `contains`, return the first matching zero-based index or `-1` when no item matches. Also available via UFCS (`arr.index_of(value)`). String items compare by content. Queries borrow the array and item, preserve the array contents and length, and require the item type to match the array element type.
+  - `contains`, `index_of`, `in`, and `not in` compare rows by length and element order. For example, if `int[][] rows = [[1, 2], [], [1, 2]]`, then `rows.index_of([1, 2])` returns `0`, `rows.contains([2, 1])` is false, and `[] in rows` is true.
+  - Records must have the same declared type and only `int`, `bool`, or `string` fields. All fields must match, with strings compared by content. This rule also applies to rows of records. These search operations do not change which types support the `==` operator.
 
 - is_empty(x: string | T[] | set<T> | map<K, V> | prio_q<T>) -> bool
   - Return `true` when the value has no items. UFCS sugar such as `arr.is_empty()` and `scores.is_empty()` is supported.
   - Direct calls also support native sets, maps, and priority queues, including `set<Record>` and `prio_q<Record>`.
   - For scalar strings, `is_empty(value)`, `value.is_empty()`, and `value.length()` release a recognized owned string temporary when it is used only by that query. Named, borrowed, const, global, field, moved, and reused strings remain with their owners.
-  - For native `int[]`, `bool[]`, `string[]`, `int[][]`, and `string[][]`, array `length` and `is_empty` queries borrow their receiver. A recognized owned array expression used only for the query is released after the result is computed; a named array remains available for later use.
-  - Direct calls and UFCS queries support `is_empty` for native `int[]`, `bool[]`, `string[]`, `int[][]`, and `string[][]`. Nested-array queries test whether the outer array has rows: `[[]]` is not empty. The query does not change the receiver's length or contents; named, borrowed, const, global, record-field, moved, or reused arrays stay with their owners.
-  - A direct `is_empty(values)` call uses the native built-in for `int[]` and `string[]`, as before. For `bool[]`, `int[][]`, and `string[][]`, a same-named user function or lowercase record constructor keeps normal direct-call precedence.
+  - For native `int[]`, `bool[]`, `string[]`, `int[][]`, `bool[][]`, and `string[][]`, array `length` and `is_empty` queries borrow their receiver. A recognized owned array expression used only for the query is released after the result is computed; a named array remains available for later use.
+  - Direct calls and UFCS queries support `is_empty` for native `int[]`, `bool[]`, `string[]`, `int[][]`, `bool[][]`, and `string[][]`. Nested-array queries test whether the outer array has rows: `[[]]` is not empty. The query does not change the receiver's length or contents; named, borrowed, const, global, record-field, moved, or reused arrays stay with their owners.
+  - A direct `is_empty(values)` call uses the native built-in for `int[]` and `string[]`, as before. For `bool[]`, `int[][]`, `bool[][]`, and `string[][]`, a same-named user function or lowercase record constructor keeps normal direct-call precedence.
   - For arrays of declared record types, both `is_empty(records)` and `records.is_empty()` return `bool` and borrow their receiver. A recognized owned record-array expression used only by the query is released after the boolean result is computed; named bindings (including const bindings), borrowed, global, record-field, moved, or reused receivers remain with their owners.
 
-- `records.reverse()` reverses a record array in place and returns `void`. Empty and single-element arrays keep their order.
-- `print(records)` displays records with their field names in declaration order. Supported field types are `string`, `int`, and `bool`. For example, an array containing `Entry('x', 2)` prints `[Entry(key='x', value=2)]`.
-- sort(arr: T[], compare: (T, T) -> int) -> void
-  - Sort the array in place using the provided comparator.
-  - `string[]` also supports `values.sort()` with no comparator. It sorts in place by ascending bytewise lexicographic order and returns a borrowed reference to the receiver.
-  - `int[]` also supports `values.sort()` with no comparator, sorting in place in ascending signed integer order and returning a borrowed reference to the receiver.
-  - `bool[]` also supports `values.sort()` with no comparator, sorting in place with `false` before `true` and returning a borrowed reference to the receiver.
-  - Record-array sort methods require one comparator. A named comparator must resolve to a function returning `int` with exactly two parameters matching the array element type, such as `int compare(int a, int b)`. An inline lambda such as `(int a, int b) -> a - b` is also supported.
-  - Record arrays also accept inline integer-field comparators such as `(Item left, Item right) -> left.key - right.key` for ascending order and `(Item left, Item right) -> right.key - left.key` for descending order when `key` is a declared `int` field. The backend compares signed field values using their declared record offsets; this form sorts in place and the result borrows the source array. Missing or non-`int` fields produce a compiler diagnostic before LLVM emission.
+- `values.reverse()` and `reverse(values)` reverse an array in place and return `void`. Both support
+  `int[]`, `bool[]`, `string[]`, their two-dimensional forms, and declared
+  record arrays. For two-dimensional arrays, it reverses the order of the rows.
+  Empty and single-element arrays keep their order.
+- `print(records)` displays records with their field names in declaration order. Fields use the same formatting recursively, including arrays and other records. For example, an array containing `Entry('x', 2)` prints `[Entry(key='x', value=2)]`.
+- `values.sort()` and `values.sort(compare)` sort in place and return a
+  borrowed reference to the array. The built-in operation is method-only.
+  - Without a comparator, integers sort in ascending signed order, booleans
+    put `false` first, and strings use ascending bytewise lexicographic order.
+  - Every native array accepts a named comparator `int compare(T a, T b)`.
+    A negative result puts `a` first, a positive result puts `b` first, and
+    zero means equal. Records and rows require an explicit comparator because
+    they have no default ordering. A grid comparator receives two rows and
+    changes the order of whole rows. For example, to put shorter rows first,
+
+    ```tb
+    int shorter(int[] a, int[] b):
+        return a.length() - b.length()
+
+    int main():
+        int[][] rows = [[1, 2], [], [3]]
+        rows.sort(shorter)
+        print(rows)
+        return 0
+    ```
+
+  - Record arrays also accept inline integer-field comparators such as `(Item left, Item right) -> left.key - right.key` for ascending order and `(Item left, Item right) -> right.key - left.key` for descending order when `key` is a declared `int` field. The backend compares signed field values using their declared record offsets; this form sorts in place and the result borrows the source array. Both comparator parameters must match the declared record element type. A mismatched parameter or a missing or non-`int` field produces a compiler diagnostic before LLVM emission.
   - Invalid named comparators for those native array sort methods produce a compiler diagnostic. Scalar functions named `sort` keep normal method-call dispatch, for example `value.sort()` can call `int sort(int value)`.
 
 - Inline callbacks on `map`, `filter`, `flat_map`, `sort`, `reduce`, and `create_prio_q` can omit parameter types when the receiver's array element type is known. For example, `entries.map(e -> e.key)` projects a record field, `entries.sort((a, b) -> b.value - a.value)` sorts by descending value, and `ids.reduce(a, b -> a * b)` multiplies integers. A typed empty array provides an element type. A bare `[]` does not.
@@ -989,8 +1505,7 @@ Array helpers
   - Example: `lines.map(string line -> parse_point(line))`
   - Record arrays support direct field projection for `int`, `string`, and `bool` fields. For example, `entries[0:3].map(Entry<int, int> e -> e.key).sum()` sums the keys in the slice. The projected array is independent and preserves element order.
   - For native `string[]`, a typed `string` parameter may return an integer or string expression using its item, string literals, ordinary string operators and methods, direct calls to declared helpers with matching types, and read-only captures of visible `int`, `bool`, `string`, `int[]`, `bool[]`, and `string[]` bindings inside function bodies. Each captured array is an independent snapshot taken after the receiver and capture expressions are evaluated and before traversal; callbacks may index it and pass it to a matching array helper. A helper with a mutable array parameter can change that private snapshot for later callback invocations; the caller's array remains unchanged. Top-level global initializers cannot use captures. For example, `int[] ids = read_lines(path).map(string line -> line.to_int())` converts each line in order and raises the usual `to_int` exception on invalid input. The result is an independent `int[]` or `string[]`, according to the callback result type; empty input skips the callback, and a callback exception releases captured arrays, the partial result, and any owned temporary source before it is rethrown. Borrowed receivers stay available. Brace blocks may use initialized `int`/`bool` locals, scalar control flow, string comparisons, indexing, concatenation, `length()`/`is_empty()` queries, and compatible declared helper calls. Every returning path must produce the same type (`string` or `int`), and a block may also throw. The item and captured bindings are read-only; local names must be unique. Other string methods in blocks, other managed array captures, and managed locals remain unsupported.
-  - For native `int[]`, the scalar-expression form lets an `int` parameter use integer and boolean literals, that parameter, integer arithmetic/bitwise/shift operators, comparisons, boolean logic, unary `-`, `!`/`not`, nested conditional expressions, and direct calls to declared top-level helpers. Helpers may take zero or more `int`, `bool`, or `string` parameters and return `int` or `bool`; nested, forward-declared, and cached helpers are supported with exact arity and type checks. Helpers run as part of the per-item expression, may read or mutate ordinary program state, and may throw. Boolean operators and conditionals retain lazy evaluation. The expression can also read in-scope `int`, `bool`, and `string` bindings, including const bindings, parameters, and uniquely declared globals. Captured strings support `length()` and `is_empty()` queries and can be passed to declared helpers. Capture values are evaluated after the receiver and before traversal; the nearest visible binding is used, and the lambda parameter shadows an outer binding of the same name. The complete expression must return `int`. For example, `values.map(int item -> item * (item + 1))`, `values.map(int item -> enabled ? scale(item, factor) : item)`, and `values.map(int item -> adjust(adjust(item, 1), offset))` build independent arrays without a manual push loop. Empty arrays do not evaluate the expression or call its helpers. Integer division/remainder and shifts keep their checked runtime behavior. Existing scalar-right-operand forms still evaluate an independent `int` operand once before traversal, and the existing exact same-item and specialized map forms keep their behavior. String captures and string helper parameters are supported. Managed array capture forms are listed below; managed helper results remain unsupported. Brace blocks are also accepted for native `int[]` callbacks. Their expressions use the scalar callback vocabulary above, plus string `length()`/`is_empty()` queries and string arguments to declared helpers. Managed locals and other managed expressions remain unsupported apart from the supported literal throw and catch syntax. Blocks may use initialized `int`/`bool` locals, assignments, the scalar control-flow rules described for submitted workers, and scalar-result helper calls. For `map`, every path must return `int` or `string`; for `filter`, every path must return `bool`. Each block needs at least one value return and may throw. Loops and switches need a fallback return or throw. Local names are unique across the block, including the parameter and captures. The callback parameter is mutable for each item; captures are read-only snapshots. Top-level global initializers may capture uniquely declared global `int` and `bool` bindings using the same receiver-first snapshot rules; other capture types remain unsupported. Runtime initializers retain their existing declaration-order evaluation and ordinary global initialization rules; callback-side global mutations do not change that callback’s captured values. Existing legacy scalar-right-operand global maps remain available.
-  - For native `int[]`, the scalar-expression form lets an `int` parameter use integer and boolean literals, that parameter, integer arithmetic/bitwise/shift operators, comparisons, boolean logic, unary `-`, `!`/`not`, nested conditional expressions, and direct calls to declared top-level helpers. Helpers may take zero or more `int`, `bool`, or `string` parameters and return `int` or `bool`; nested, forward-declared, and cached helpers are supported with exact arity and type checks. Helpers run as part of the per-item expression, may read or mutate ordinary program state, and may throw. Boolean operators and conditionals retain lazy evaluation. The expression can also read in-scope `int`, `bool`, and `string` bindings, including const bindings, parameters, and uniquely declared globals. Captured strings support `length()` and `is_empty()` queries and can be passed to declared helpers. Capture values are evaluated after the receiver and before traversal; the nearest visible binding is used, and the lambda parameter shadows an outer binding of the same name. The complete expression must return `int`. For example, `values.map(int item -> item * (item + 1))`, `values.map(int item -> enabled ? scale(item, factor) : item)`, and `values.map(int item -> adjust(adjust(item, 1), offset))` build independent arrays without a manual push loop. Empty arrays do not evaluate the expression or call its helpers. Integer division/remainder and shifts keep their checked runtime behavior. Existing scalar-right-operand forms still evaluate an independent `int` operand once before traversal, and the existing exact same-item and specialized map forms keep their behavior. String captures and string helper parameters are supported. Managed array capture forms are listed below; managed helper results remain unsupported. Brace blocks are also accepted for native `int[]` callbacks. Their expressions use the scalar callback vocabulary above, plus string `length()`/`is_empty()` queries and string arguments to declared helpers. Managed locals and other managed expressions remain unsupported apart from the supported literal throw and catch syntax. Blocks may use initialized `int`/`bool` locals, assignments, the scalar control-flow rules described for submitted workers, and declared scalar helper calls in expressions. For `map`, every path must return `int` or `string`; for `filter`, every path must return `bool`. Each block needs at least one value return and may throw. Loops and switches need a fallback return or throw. Local names are unique across the block, including the parameter and captures. The callback parameter is mutable for each item; captures are read-only snapshots. Top-level global initializers may capture uniquely declared global `int` and `bool` bindings using the same receiver-first snapshot rules; other capture types remain unsupported. Runtime initializers retain their existing declaration-order evaluation and ordinary global initialization rules; callback-side global mutations do not change that callback’s captured values. Existing legacy scalar-right-operand global maps remain available.
+  - For native `int[]`, the scalar-expression form lets an `int` parameter use integer and boolean literals, that parameter, integer arithmetic/bitwise/shift operators, comparisons, boolean logic, unary `-`, `!`/`not`, nested conditional expressions, and direct calls to declared top-level helpers. Nested, forward-declared, and cached helpers are supported with exact arity and type checks. Helpers run as part of the per-item expression, may read or mutate ordinary program state, and may throw. Boolean operators and conditionals retain lazy evaluation. The expression can also read in-scope `int`, `bool`, and `string` bindings, including const bindings, parameters, and uniquely declared globals. Captured strings support `length()` and `is_empty()` queries and can be passed to declared helpers. Capture values are evaluated after the receiver and before traversal; the nearest visible binding is used, and the lambda parameter shadows an outer binding of the same name. The complete expression must return `int`. For example, `values.map(int item -> item * (item + 1))`, `values.map(int item -> enabled ? scale(item, factor) : item)`, and `values.map(int item -> adjust(adjust(item, 1), offset))` build independent arrays without a manual push loop. Empty arrays do not evaluate the expression or call its helpers. Integer division/remainder and shifts keep their checked runtime behavior. Existing scalar-right-operand forms still evaluate an independent `int` operand once before traversal, and the existing exact same-item and specialized map forms keep their behavior. String captures and string helper parameters are supported. Managed captures, helper results, and locals are described below. Brace blocks are also accepted for native `int[]` callbacks. Their expressions use the scalar callback vocabulary above, plus string `length()`/`is_empty()` queries and string arguments to declared helpers. Blocks may use initialized scalar and managed locals, assignments, the scalar control-flow rules described for submitted workers, and declared helper calls in expressions. For `map`, every path must return `int` or `string`; for `filter`, every path must return `bool`. Each block needs at least one value return and may throw. Loops and switches need a fallback return or throw. Local names are unique across the block, including the parameter and captures. The callback parameter is mutable for each item; captures are read-only snapshots. Top-level global initializers may capture uniquely declared global `int` and `bool` bindings using the same receiver-first snapshot rules; other capture types remain unsupported. Runtime initializers retain their existing declaration-order evaluation and ordinary global initialization rules; callback-side global mutations do not change that callback’s captured values. Existing legacy scalar-right-operand global maps remain available.
 
   - For native `int[]`, a scalar-expression `map` callback may also return
   `string`, producing an independent owned `string[]`. The callback may use
@@ -1016,7 +1531,7 @@ Array helpers
 - filter(arr: T[], item -> bool) -> T[]
   - Keep the items for which the predicate returns `true` and return a new array.
   - For native `string[]`, a typed `string` parameter may return a boolean expression using that item, string, integer, and boolean literals, existing string methods/operators, comparisons, boolean operators, and direct calls to declared helpers with matching types. In a function body, the expression may capture visible `int`, `bool`, `string`, `int[]`, `bool[]`, and `string[]` bindings as read-only snapshots evaluated after the receiver and before traversal; captured arrays may be indexed or passed to matching array helpers, and the lambda parameter shadows an outer binding with the same name. A helper with a mutable array parameter can change its private snapshot for later callback invocations without changing the caller's array. Brace blocks support the same scalar locals, control flow, string expressions, queries, and helper calls as string-array map blocks; every path must return a bool or throw. The item and captures are read-only. Set captures are described below; other managed values and global-initializer captures remain unsupported. Results preserve source order and duplicates in an independent array; empty input skips the callback. If a callback throws, captured arrays, partial output, and an owned temporary source are released before the exception is rethrown.
-  - For native `int[]`, a scalar predicate can use an `int` parameter, integer and boolean literals, arithmetic and bitwise/shift operators, comparisons, boolean operators, unary `-` and `!`/`not`, nested conditionals, and direct calls to declared top-level helpers with `int`/`bool`/`string` parameters and `int`/`bool` results. Nested, forward-declared, and cached helpers are checked for exact arity and types; helper calls run only when the predicate expression evaluates them. The predicate can also read in-scope `int`, `bool`, and `string` bindings with the same snapshot and shadowing rules as `map`. Captured strings support `length()` and `is_empty()` queries and can be passed to declared helpers. It must return `bool`. Filtering preserves source order and duplicates, returns an independent owned `int[]`, and does not evaluate the predicate or its helpers for an empty source. For example, `values.filter(int item -> item > threshold && is_allowed(item))` selects values using scalar captures. String captures and string helper parameters are supported. Managed array capture forms are listed below; managed helper results remain unsupported. Brace blocks are also accepted for native `int[]` predicates. Their expressions use the scalar callback vocabulary above, plus string `length()`/`is_empty()` queries and string arguments to declared helpers. Managed locals and other managed expressions remain unsupported apart from the supported literal throw and catch syntax. Blocks may use initialized `int`/`bool` locals, assignments, the scalar control-flow rules described for submitted workers, and scalar-result helper calls. Every path must return `bool` or throw, with at least one value return. Loops and switches need a fallback return or throw. Local names are unique across the block, including the parameter and captures. The callback parameter is mutable for each item; captures are read-only snapshots. Filtering preserves the original input item even when the block assigns to its local parameter. Top-level global initializers may capture uniquely declared global `int` and `bool` bindings using the same receiver-first snapshot rules; other capture types remain unsupported.
+  - For native `int[]`, a scalar predicate can use an `int` parameter, integer and boolean literals, arithmetic and bitwise/shift operators, comparisons, boolean operators, unary `-` and `!`/`not`, nested conditionals, and direct calls to declared top-level helpers with matching parameter types. Nested, forward-declared, and cached helpers are checked for exact arity and types; helper calls run only when the predicate expression evaluates them. The predicate can also read in-scope `int`, `bool`, and `string` bindings with the same snapshot and shadowing rules as `map`. Captured strings support `length()` and `is_empty()` queries and can be passed to declared helpers. It must return `bool`. Filtering preserves source order and duplicates, returns an independent owned `int[]`, and does not evaluate the predicate or its helpers for an empty source. For example, `values.filter(int item -> item > threshold && is_allowed(item))` selects values using scalar captures. String captures and string helper parameters are supported. Managed captures, helper results, and locals are described below. Brace blocks are also accepted for native `int[]` predicates. Their expressions use the scalar callback vocabulary above, plus string `length()`/`is_empty()` queries and string arguments to declared helpers. Blocks may use initialized scalar and managed locals, assignments, the scalar control-flow rules described for submitted workers, and declared helper calls. Every path must return `bool` or throw, with at least one value return. Loops and switches need a fallback return or throw. Local names are unique across the block, including the parameter and captures. The callback parameter is mutable for each item; captures are read-only snapshots. Filtering preserves the original input item even when the block assigns to its local parameter. Top-level global initializers may capture uniquely declared global `int` and `bool` bindings using the same receiver-first snapshot rules; other capture types remain unsupported.
   - Example: `lines.filter(string line -> !line.trim().is_empty())`
 
 - Native `int[]` `map` and `filter` also accept a bare visible helper name as
@@ -1033,20 +1548,46 @@ Array helpers
 - Native `int[]` `map` and `filter` callbacks can also capture one or more visible `int[][]` bindings. Each capture is a read-only deep snapshot cloned after the receiver is evaluated and before traversal. Callback expressions and blocks may index the snapshots to access integer elements. Snapshots and partial results are released if a callback throws. Whole captures may be passed to matching scalar-result helpers through `const int[][]` parameters; indexed rows may be passed as `const int[]`.
 - Native `int[]` `map` and `filter` callbacks can also capture one or more visible `bool[][]` bindings. Each capture is a read-only deep snapshot cloned after the receiver is evaluated and before traversal. Callback expressions and blocks may index the snapshots to access boolean elements. Snapshots and partial results are released if a callback throws. Whole captures may be passed to matching scalar-result helpers through `const bool[][]` parameters; indexed rows may be passed as `const bool[]`.
 - Native `int[]` `map` and `filter` callbacks can also capture one or more visible `string[][]` bindings. Each capture is a read-only deep snapshot cloned after the receiver is evaluated and before traversal; strings remain shared immutable values. Callback expressions and blocks may index the snapshots to read strings or query rows. Whole captures may be passed to matching scalar-result helpers through `const string[][]` parameters; indexed rows may be passed as `const string[]`. Snapshots and partial results are released if a callback throws. Top-level global initializer captures remain limited to `int` and `bool`.
-- Scalar `map` and `filter` callback helpers may combine any of these read-only array parameters with scalar `int`, `bool`, or `string` parameters, provided all argument types match. Their results must be `int` or `bool`; mutable array parameters, other managed results, and array captures in top-level initializers remain unsupported. The separate `int[] flat_map` expression callback path returns `int[]` chunks as described above.
 
-- Native `int[]` `map` and `filter` callbacks may also capture one or more visible `set<int>` values in ordinary function bodies. Each set is cloned once after the receiver is evaluated and before traversal; callbacks see the clone as read-only and may query `allowed.contains(item)` with an `int` item. The clone and any partial result are released on normal completion or when a callback throws. Capturing sets in top-level global initializers, `set<string>`, and record sets remains unsupported.
+- In ordinary function bodies, integer-array `map` and `filter` callbacks
+  can also capture records, record arrays and grids, maps, and sets of
+  integers, strings, integer arrays, or records. The compiler snapshots
+  these values once after evaluating the receiver. A helper that changes
+  the original collection during traversal does not change the snapshot.
+  Global initializers still allow only `int` and `bool` captures.
+- Helpers can take `int`, `bool`, and `string` arguments. Declare collection
+  and record parameters `const` when passing them from a callback. Helpers
+  can return strings, arrays, grids, records, maps, or sets for use within
+  the callback. A block can store these results in typed locals and reassign
+  a mutable local to another value of the same type. Captures are read-only.
+  The final result must still be `int` or `string` for `map` and `bool` for
+  `filter`.
+
+  ```tb
+  int[] ids = [0, 1, 2]
+  string[] names = ['Ada', 'Bo', 'Cy']
+  set<string> allowed = {'Ada', 'Cy'}
+  int[] selected = ids.filter(i -> allowed.contains(names[i]))
+  string[] labels = selected.map(i -> {
+      string name = names[i]
+      return name + ' #' + i
+  })
+  ```
 
 - Native `string[]` `map` and `filter` callbacks may capture one or more visible `set<string>` values in ordinary function bodies, in expression or block form. Each captured set is cloned once after the receiver is evaluated and before traversal; callback code sees a read-only snapshot and may query `allowed.contains(word)`. The snapshots and any partial result are released on normal completion or when a callback throws. Capturing sets in top-level global initializers, `set<int>`, and record sets remains unsupported.
 
 - flat_map(arr: T[], item -> U[]) -> U[]
   - Transform each element into an array and flatten the results by one level.
+  - For `int[]`, `bool[]`, `string[]` and the specialized `edges_for_point` helper's
+    `Edge[]` results, the runtime checks the combined length before appending
+    each chunk. If the result would exceed 2,147,483,647 elements, it aborts.
   - Example: `range(n).flat_map(int i -> edges_for_point(points, i))`
-  - Native `int[]` receivers support expression and block callbacks returning `int[]`. Blocks may return array literals, direct declared helper results, or helper-produced locals; every nonthrowing path must return `int[]`, while explicit throws remain valid. In ordinary function bodies, both forms may capture visible `int`, `bool`, and `string` bindings as read-only values evaluated after the receiver and before traversal. Expression captures may appear in literals or exact-typed helper arguments. Managed captures and global initializer callbacks remain unsupported.
-  - Native `string[]` receivers support expression and block callbacks returning `string[]`, including `line.split(...)` inside a helper. Blocks may return string-array literals, direct declared helper results, or helper-produced locals; every nonthrowing path must return `string[]`, while explicit throws remain valid. Expression callbacks may also return an `int[]` literal or direct declared helper result, and blocks may return `int[]` chunks, producing an independent flattened `int[]`. In a block, an empty `[]` chunk adopts the type of another returned chunk; if every chunk is empty, the existing `string[]` inference applies. In ordinary function bodies, string-result forms and both integer-result forms may capture visible `int`, `bool`, and `string` bindings as read-only values evaluated after the receiver and before traversal. Expression captures may appear in array elements or exact-typed helper arguments. String chunks are copied into the independent result before release; integer chunks are copied by value and released. Empty input skips the callback; callback exceptions release partial output and owned temporary receivers before rethrowing. Managed captures and global initializer callbacks remain unsupported.
+  - On `int[]` and `string[]`, return array literals or declared helper results. Every nonthrowing block path must return the same chunk type. An empty `[]` adopts the type of the other chunks. If every return is an empty literal, the result defaults to the receiver type.
+  - Callbacks may capture `int`, `bool` and `string` values as read-only snapshots taken after evaluating the receiver. Managed collection captures and callbacks in global initializers are unsupported.
+  - The result is independent of the chunks. Empty input skips the callback. If a callback throws, the runtime releases the partial result and any owned temporary receiver before rethrowing.
 
 - sum(arr: int[] | bool[]) -> int
-  - Aggregate helper for integer and boolean arrays. `true` contributes 1 and `false` contributes 0; empty arrays sum to 0. Runtime calls borrow the array and do not modify it. Constant arrays may be folded at compile time. A recognized owned array temporary used only by a direct or UFCS sum query is released after the scalar result is computed; named or reused arrays remain available.
+  - Only one-dimensional integer and boolean arrays support `sum(values)` and `values.sum()`. Grids are not flattened implicitly. `true` contributes 1 and `false` contributes 0; empty arrays sum to 0. Runtime calls borrow the array and do not modify it. Constant arrays may be folded at compile time. A recognized owned array temporary used only by a direct or UFCS sum query is released after the scalar result is computed; named or reused arrays remain available.
   - When a lowercase record named `sum` is declared, direct `sum(value)` calls construct that record, including when `value` is an `int[]` or `bool[]`. UFCS calls such as `values.sum()` and `flags.sum()` remain native array aggregation. Without a `sum` record, direct `sum(int[])` and `sum(bool[])` keep native builtin precedence over a same-named user function. A matching one-argument `sum` function can provide type context for an empty array literal; native types still use the builtin, while other supported array types call the user function.
 
 - abs(x: int | num) -> int | num — returns the value's magnitude and preserves a `num` value's decimal scale.
@@ -1092,8 +1633,15 @@ Set and map helpers
 - Native maps may also store record arrays. A borrowed `Record[]` value is copied when inserted by literal or subscript assignment; owned array temporaries transfer. Map copies clone stored record arrays, and indexed replacement prepares the new value before releasing the old one. For string-keyed record-array maps, the subscript key is evaluated before the assigned value, so an RHS that replaces the row cannot invalidate a key borrowed from that row. The existing record-array clone copies the array and clones owned records while preserving borrowed record elements. Record-array map values do not add a `values()` result type.
 - For native `map<int, V>` with any supported value type, `counts.int_keys()` returns an independent `int[]` snapshot in the same order as `counts.keys()`. The latter still returns text keys. Snapshot order is based on the map table and can change as the map grows.
 - Native maps with `int` or `string` keys may also store `int[][]` and `string[][]`. Borrowed grids are copied when inserted by literal or subscript assignment; owned grid temporaries transfer. Map copies clone both the outer array and its rows, and indexed replacement prepares the new grid before releasing the old one, including self-assignment. String-keyed grid assignments preserve a key borrowed from a stored grid if the right-hand side replaces that grid. These map values do not add a `values()` result type.
-- Native maps with `int` or `string` keys may store `bool[]`, as does direct `map<int[][], bool[]>`. Borrowed rows are copied when inserted by literal or subscript assignment; owned literals and call results transfer. Map copies clone stored rows, and replacement prepares the new row before releasing the old one, including self-assignment. Duplicate keys in literals keep their first insertion position and use the last row value. `values()` returns an owned `bool[][]` snapshot in insertion order, with independent copies of each row; empty maps return an empty grid. This result supports local and global bindings, compatible function parameters and returns, length and `is_empty` queries, row indexing, boolean indexing/assignment, and independent deep copies with `copy(grid)` or `grid.copy()`. A direct scalar read such as `flags.values()[0][0]` is supported; bind a returned grid before using a row as an array. Record fields are supported; thread-pool transfer of boolean grids remains unsupported.
+- Native maps with `int` or `string` keys may store `bool[]`, as does direct `map<int[][], bool[]>`. Borrowed rows are copied when inserted by literal or subscript assignment; owned literals and call results transfer. Map copies clone stored rows, and replacement prepares the new row before releasing the old one, including self-assignment. Duplicate keys in literals keep their first insertion position and use the last row value. `values()` returns an owned `bool[][]` snapshot in insertion order, with independent copies of each row; empty maps return an empty grid. This result supports local and global bindings, compatible function parameters and returns, length and `is_empty` queries, row indexing, boolean indexing/assignment, and independent deep copies with `copy(grid)` or `grid.copy()`. A direct scalar read such as `flags.values()[0][0]` is supported; bind a returned grid before using a row as an array. Record fields are supported.
 - map.keys() -> `K[]`
+- `map.get_or_insert(key, default)` returns the value already stored for
+  `key`, or inserts and returns the default if the key is absent. The
+  default expression is evaluated once even when the key exists. Mutable
+  defaults are copied on insertion, and the result can be used to mutate the
+  stored value directly, as in `graph.get_or_insert(node, []).push(neighbor)`.
+  The receiver must be mutable and outlive the result. Ordinary subscript
+  reads retain their non-inserting behavior.
 - map.values() -> `V[]`
   - For the native `map<int, int[]>` and `map<string, int[]>` forms, this returns owned `int[][]` snapshots in insertion order. For native `map<int, string[]>`, `map<string, string[]>`, `map<int[], string[]>`, and `map<int[][], string[]>`, this returns owned `string[][]` snapshots; each mutable row is copied, while its immutable managed strings remain valid independently of the map. For native `map<int, bool>` and `map<string, bool>`, it returns an owned `bool[]` snapshot in insertion order. For `map<int, bool[]>`, `map<string, bool[]>`, and `map<int[][], bool[]>`, it returns an owned `bool[][]` snapshot with independently copied rows. These forms support const and empty maps, and later map or snapshot mutations do not affect the other. Other map value families keep their existing behavior.
 - contains(map<K, V>, key: K) -> bool
@@ -1340,7 +1888,8 @@ memory. General NFA work is O(n * m), where n is the input byte length and m is
 the number of compiled states, plus scans of bracket-class members for matching
 active states.
 The compiler embeds the module, so it does not need a separate file at runtime.
-The names `regex`, `random`, and `uuid` are reserved for these built-in modules;
+The names `regex`, `random`, `uuid`, `strings`, `union_find`, `process` and
+`filesystem` are reserved for built-in modules;
 other module imports continue to resolve relative to the importing source file.
 
 14. Examples

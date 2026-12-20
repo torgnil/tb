@@ -20,6 +20,49 @@
 #include <time.h>
 #include <unistd.h>
 
+#else
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+#endif
+
+/* tb_string_new reserves 24 header bytes and one trailing NUL. The
+   capture buffer itself needs just the payload and NUL. */
+static int tb_process_reserve_capture(char **data, size_t *capacity,
+                                      size_t length, size_t extra) {
+    const size_t max_length = SIZE_MAX < INT64_MAX ? SIZE_MAX - 25 : INT64_MAX - 25;
+    if (length > max_length || extra > max_length - length) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    size_t needed = length + extra + 1;
+    if (needed <= *capacity) {
+        return 0;
+    }
+    size_t next = *capacity == 0 ? 4096 : *capacity;
+    while (next < needed) {
+        if (next > (max_length + 1) / 2) {
+            next = needed;
+            break;
+        }
+        next *= 2;
+    }
+    char *grown = realloc(*data, next);
+    if (grown == NULL) {
+        errno = ENOMEM;
+        return -1;
+    }
+    *data = grown;
+    *capacity = next;
+    return 0;
+}
+
+#ifndef _WIN32
 extern char **environ;
 
 #define TB_PROCESS_TIMED_DRAIN_BUDGET (256U * 1024U)
@@ -81,28 +124,9 @@ static int tb_process_add_chdir(posix_spawn_file_actions_t *actions,
 
 static int tb_process_buffer_append(tb_process_buffer *buffer,
                                     const char *data, size_t length) {
-    if (buffer->length == SIZE_MAX ||
-        length > SIZE_MAX - buffer->length - 1) {
-        errno = EOVERFLOW;
+    if (tb_process_reserve_capture(&buffer->data, &buffer->capacity,
+                                   buffer->length, length) != 0) {
         return -1;
-    }
-    size_t needed = buffer->length + length + 1;
-    if (needed > buffer->capacity) {
-        size_t capacity = buffer->capacity == 0 ? 4096 : buffer->capacity;
-        while (capacity < needed) {
-            if (capacity > SIZE_MAX / 2) {
-                capacity = needed;
-                break;
-            }
-            capacity *= 2;
-        }
-        char *grown = (char *)realloc(buffer->data, capacity);
-        if (grown == NULL) {
-            errno = ENOMEM;
-            return -1;
-        }
-        buffer->data = grown;
-        buffer->capacity = capacity;
     }
     memcpy(buffer->data + buffer->length, data, length);
     buffer->length += length;
@@ -261,13 +285,13 @@ static int tb_process_finish_buffer(tb_process_buffer *buffer) {
  * output buffers. The return value is zero on success and a nonzero error
  * number on failure.
  */
-int tb_process_run(const char *const *arguments, int32_t argument_count,
+int tb_process_run_sized(const char *const *arguments, int32_t argument_count,
                    const char *input, const char *working_directory,
                    int64_t timeout_ms,
                    const char *const *environment, int32_t environment_count,
                    int64_t *exit_code_out,
                    int32_t *timed_out_out,
-                   char **stdout_out, char **stderr_out) {
+                   char **stdout_out, char **stderr_out, int64_t *stdout_length) {
     if (arguments == NULL || argument_count <= 0 || timeout_ms < -1 ||
         environment_count < -1 ||
         (environment_count > 0 && environment == NULL) ||
@@ -598,6 +622,9 @@ int tb_process_run(const char *const *arguments, int32_t argument_count,
         goto done;
     }
 
+    if (stdout_length != NULL) {
+        *stdout_length = (int64_t)stdout_buffer.length;
+    }
     *stdout_out = stdout_buffer.data;
     *stderr_out = stderr_buffer.data;
     stdout_buffer.data = NULL;
@@ -627,14 +654,6 @@ done:
 }
 
 #else
-
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <errno.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
-#include <wchar.h>
 
 typedef struct {
     char *data;
@@ -696,12 +715,15 @@ static wchar_t *tb_process_command(const char *const *arguments, int32_t count) 
             return NULL;
         }
         size_t length = wcslen(arg);
-        if (capacity - used < 4 || length > (capacity - used - 4) / 2) {
+        /* Reserve the separator, both quotes and the final NUL. */
+        size_t overhead = i ? 4 : 3;
+        if (capacity - used < overhead || length > capacity - used - overhead) {
             free(arg);
             free(command);
             errno = E2BIG;
             return NULL;
         }
+        size_t spare = capacity - used - overhead - length;
         if (i) {
             command[used++] = L' ';
         }
@@ -713,7 +735,17 @@ static wchar_t *tb_process_command(const char *const *arguments, int32_t count) 
                 ++slashes;
                 continue;
             }
-            size_t escaped = (ch == L'"' || ch == L'\0') ? slashes * 2 : slashes;
+            /* Only quotes and trailing backslashes expand the argument. */
+            size_t extra = (ch == L'"' || ch == L'\0') ? slashes : 0;
+            size_t required = extra + (ch == L'"');
+            if (required > spare) {
+                free(arg);
+                free(command);
+                errno = E2BIG;
+                return NULL;
+            }
+            spare -= required;
+            size_t escaped = slashes + extra;
             for (size_t k = 0; k < escaped; ++k) {
                 command[used++] = L'\\';
             }
@@ -793,18 +825,9 @@ static int tb_process_read_capture(tb_windows_capture *capture) {
         return 1;
     }
     DWORD amount = available > 65536 ? 65536 : available;
-    if (capture->length > SIZE_MAX - amount - 1) {
+    if (tb_process_reserve_capture(&capture->data, &capture->capacity,
+                                   capture->length, amount) != 0) {
         return 0;
-    }
-    size_t needed = capture->length + amount + 1;
-    if (needed > capture->capacity) {
-        size_t capacity = needed <= SIZE_MAX / 2 ? needed * 2 : needed;
-        char *grown = realloc(capture->data, capacity);
-        if (!grown) {
-            return 0;
-        }
-        capture->data = grown;
-        capture->capacity = capacity;
     }
     DWORD read = 0;
     if (!ReadFile(capture->read_end, capture->data + capture->length, amount, &read, NULL)) {
@@ -865,11 +888,11 @@ static void tb_process_close(HANDLE handle) {
     }
 }
 
-int tb_process_run(const char *const *arguments, int32_t argument_count,
+int tb_process_run_sized(const char *const *arguments, int32_t argument_count,
                    const char *input, const char *working_directory,
                    int64_t timeout_ms, const char *const *environment, int32_t environment_count,
                    int64_t *exit_code_out, int32_t *timed_out_out,
-                   char **stdout_out, char **stderr_out) {
+                   char **stdout_out, char **stderr_out, int64_t *stdout_length) {
     if (!arguments || argument_count <= 0 || timeout_ms < -1 || environment_count < -1 ||
         (environment_count > 0 && !environment) || !exit_code_out || !timed_out_out ||
         !stdout_out || !stderr_out || !arguments[0] || !arguments[0][0]) {
@@ -991,6 +1014,9 @@ int tb_process_run(const char *const *arguments, int32_t argument_count,
     out.data[out.length] = 0;
     err.data[err.length] = 0;
     *exit_code_out = (int64_t)(int32_t)code;
+    if (stdout_length != NULL) {
+        *stdout_length = (int64_t)out.length;
+    }
     *stdout_out = out.data;
     *stderr_out = err.data;
     out.data = NULL;
@@ -1023,3 +1049,14 @@ done:
 }
 
 #endif
+
+/* Preserve the text capture ABI used by standalone runtime clients. */
+int tb_process_run(const char *const *arguments, int32_t argument_count,
+                   const char *input, const char *working_directory,
+                   int64_t timeout_ms, const char *const *environment, int32_t environment_count,
+                   int64_t *exit_code_out, int32_t *timed_out_out,
+                   char **stdout_out, char **stderr_out) {
+    return tb_process_run_sized(arguments, argument_count, input, working_directory,
+                                timeout_ms, environment, environment_count,
+                                exit_code_out, timed_out_out, stdout_out, stderr_out, NULL);
+}

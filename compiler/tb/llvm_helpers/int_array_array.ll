@@ -1,4 +1,3 @@
-%tb_bootstrap_int_array_array = type { i32, ptr, ptr }
 define private ptr @tb_bootstrap_int_array_array_new(i32 %len) {
 entry:
   %len.negative = icmp slt i32 %len, 0
@@ -41,10 +40,12 @@ owned.abort:
 initialize:
   call void @llvm.memset.p0.i64(ptr %data, i8 0, i64 %bytes, i1 false)
   call void @llvm.memset.p0.i64(ptr %owned, i8 0, i64 %len64, i1 false)
-  %len.ptr = getelementptr inbounds %tb_bootstrap_int_array_array, ptr %array, i32 0, i32 0
-  %data.ptr = getelementptr inbounds %tb_bootstrap_int_array_array, ptr %array, i32 0, i32 1
-  %owned.ptr = getelementptr inbounds %tb_bootstrap_int_array_array, ptr %array, i32 0, i32 2
+  %len.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 0
+  %data.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 2
+  %owned.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 3
   store i32 %len, ptr %len.ptr
+  %cap.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 1
+  store i32 %len, ptr %cap.ptr
   store ptr %data, ptr %data.ptr
   store ptr %owned, ptr %owned.ptr
   ret ptr %array
@@ -56,13 +57,13 @@ entry:
 null:
   ret i32 0
 read:
-  %len.ptr = getelementptr inbounds %tb_bootstrap_int_array_array, ptr %array, i32 0, i32 0
+  %len.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 0
   %len = load i32, ptr %len.ptr
   ret i32 %len
 }
 define private ptr @tb_bootstrap_int_array_array_get(ptr %array, i32 %index) {
 entry:
-  %data.ptr = getelementptr inbounds %tb_bootstrap_int_array_array, ptr %array, i32 0, i32 1
+  %data.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 2
   %data = load ptr, ptr %data.ptr
   %slot = getelementptr inbounds ptr, ptr %data, i32 %index
   %value = load ptr, ptr %slot
@@ -74,14 +75,14 @@ entry:
   %in.bounds = icmp slt i32 %index, %len
   br i1 %in.bounds, label %check, label %done
 check:
-  %owned.ptr = getelementptr inbounds %tb_bootstrap_int_array_array, ptr %array, i32 0, i32 2
+  %owned.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 3
   %owned = load ptr, ptr %owned.ptr
   %owned.slot = getelementptr inbounds i8, ptr %owned, i32 %index
   %owned.byte = load i8, ptr %owned.slot
   %item.owned = icmp ne i8 %owned.byte, 0
   br i1 %item.owned, label %free.item, label %done
 free.item:
-  %data.ptr = getelementptr inbounds %tb_bootstrap_int_array_array, ptr %array, i32 0, i32 1
+  %data.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 2
   %data = load ptr, ptr %data.ptr
   %item.slot = getelementptr inbounds ptr, ptr %data, i32 %index
   %item.value = load ptr, ptr %item.slot
@@ -97,7 +98,7 @@ entry:
   %is.null = icmp eq ptr %array, null
   br i1 %is.null, label %done, label %start
 start:
-  %len.ptr = getelementptr inbounds %tb_bootstrap_int_array_array, ptr %array, i32 0, i32 0
+  %len.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 0
   %len = load i32, ptr %len.ptr
   br label %loop.cond
 loop.cond:
@@ -106,11 +107,11 @@ loop.cond:
   br i1 %keep.loop, label %loop.body, label %loop.done
 loop.body:
   call void @tb_bootstrap_int_array_array_release_slot(ptr %array, i32 %index)
-  %data.ptr = getelementptr inbounds %tb_bootstrap_int_array_array, ptr %array, i32 0, i32 1
+  %data.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 2
   %data = load ptr, ptr %data.ptr
   %item.slot = getelementptr inbounds ptr, ptr %data, i32 %index
   store ptr null, ptr %item.slot
-  %owned.ptr = getelementptr inbounds %tb_bootstrap_int_array_array, ptr %array, i32 0, i32 2
+  %owned.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 3
   %owned = load ptr, ptr %owned.ptr
   %owned.slot = getelementptr inbounds i8, ptr %owned, i32 %index
   store i8 0, ptr %owned.slot
@@ -134,47 +135,19 @@ invalid.index:
   call void @abort()
   unreachable
 check.grow:
-  %len.ptr = getelementptr inbounds %tb_bootstrap_int_array_array, ptr %array, i32 0, i32 0
+  %len.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 0
   %len = load i32, ptr %len.ptr
   %needs.grow = icmp sge i32 %index, %len
   br i1 %needs.grow, label %grow, label %store.ready
 grow:
-  %next.len = add i32 %index, 1
-  %next.len64 = sext i32 %next.len to i64
-  %data.bytes = mul i64 %next.len64, 8
-  %data.ptr.grow = getelementptr inbounds %tb_bootstrap_int_array_array, ptr %array, i32 0, i32 1
-  %data.old = load ptr, ptr %data.ptr.grow
-  %data.new = call ptr @realloc(ptr %data.old, i64 %data.bytes)
-  %data.failed = icmp eq ptr %data.new, null
-  br i1 %data.failed, label %allocation.abort, label %grow.owned
-grow.owned:
-  store ptr %data.new, ptr %data.ptr.grow
-  %owned.ptr.grow = getelementptr inbounds %tb_bootstrap_int_array_array, ptr %array, i32 0, i32 2
-  %owned.old = load ptr, ptr %owned.ptr.grow
-  %owned.new = call ptr @realloc(ptr %owned.old, i64 %next.len64)
-  %owned.failed = icmp eq ptr %owned.new, null
-  br i1 %owned.failed, label %allocation.abort, label %initialize.gap
-allocation.abort:
-  call void @abort()
-  unreachable
-initialize.gap:
-  store ptr %owned.new, ptr %owned.ptr.grow
-  ; The target slot is written below. Only skipped rows need initialization.
-  %gap = sub i32 %index, %len
-  %gap64 = zext i32 %gap to i64
-  %gap.bytes = mul i64 %gap64, 8
-  %gap.data = getelementptr inbounds ptr, ptr %data.new, i32 %len
-  %gap.owned = getelementptr inbounds i8, ptr %owned.new, i32 %len
-  call void @llvm.memset.p0.i64(ptr %gap.data, i8 0, i64 %gap.bytes, i1 false)
-  call void @llvm.memset.p0.i64(ptr %gap.owned, i8 0, i64 %gap64, i1 false)
-  store i32 %next.len, ptr %len.ptr
+  call void @tb_grid_grow(ptr %array, i32 %index)
   br label %store.ready
 store.ready:
-  %data.ptr = getelementptr inbounds %tb_bootstrap_int_array_array, ptr %array, i32 0, i32 1
+  %data.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 2
   %data = load ptr, ptr %data.ptr
   %slot = getelementptr inbounds ptr, ptr %data, i32 %index
   store ptr %value, ptr %slot
-  %owned.ptr = getelementptr inbounds %tb_bootstrap_int_array_array, ptr %array, i32 0, i32 2
+  %owned.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 3
   %owned = load ptr, ptr %owned.ptr
   %owned.slot = getelementptr inbounds i8, ptr %owned, i32 %index
   %owned.byte = zext i1 %is_owned to i8
@@ -183,7 +156,7 @@ store.ready:
 }
 define private i32 @tb_bootstrap_int_array_array_push(ptr %array, ptr %value, i1 %is_owned) {
 entry:
-  %len.ptr = getelementptr inbounds %tb_bootstrap_int_array_array, ptr %array, i32 0, i32 0
+  %len.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 0
   %len = load i32, ptr %len.ptr
   call void @tb_bootstrap_int_array_array_set_owned(ptr %array, i32 %len, ptr %value, i1 %is_owned)
   %next.len = add i32 %len, 1
@@ -208,7 +181,7 @@ loop.body:
   %is.item.null = icmp eq ptr %item, null
   br i1 %is.item.null, label %store.null, label %copy.item
 copy.item:
-  %owned.ptr = getelementptr inbounds %tb_bootstrap_int_array_array, ptr %array, i32 0, i32 2
+  %owned.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 3
   %owned = load ptr, ptr %owned.ptr
   %owned.slot = getelementptr inbounds i8, ptr %owned, i32 %index
   %owned.byte = load i8, ptr %owned.slot
@@ -246,7 +219,7 @@ last:
 }
 define private ptr @tb_bootstrap_int_array_array_pop(ptr %array) {
 entry:
-  %len.ptr = getelementptr inbounds %tb_bootstrap_int_array_array, ptr %array, i32 0, i32 0
+  %len.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 0
   %len = load i32, ptr %len.ptr
   %has.items = icmp sgt i32 %len, 0
   br i1 %has.items, label %pop, label %empty
@@ -255,27 +228,7 @@ empty:
   ret ptr %empty.row
 pop:
   %index = sub i32 %len, 1
-  %data.ptr = getelementptr inbounds %tb_bootstrap_int_array_array, ptr %array, i32 0, i32 1
-  %data = load ptr, ptr %data.ptr
-  %row.slot = getelementptr inbounds ptr, ptr %data, i32 %index
-  %row = load ptr, ptr %row.slot
-  %owned.ptr = getelementptr inbounds %tb_bootstrap_int_array_array, ptr %array, i32 0, i32 2
-  %owned = load ptr, ptr %owned.ptr
-  %owned.slot = getelementptr inbounds i8, ptr %owned, i32 %index
-  %owned.byte = load i8, ptr %owned.slot
-  %row.owned = icmp ne i8 %owned.byte, 0
-  br i1 %row.owned, label %transfer, label %clone
-transfer:
-  br label %remove
-clone:
-  %row.clone = call ptr @tb_bootstrap_int_array_clone(ptr %row)
-  br label %remove
-remove:
-  %result = phi ptr [%row, %transfer], [%row.clone, %clone]
-  store ptr null, ptr %row.slot
-  store i8 0, ptr %owned.slot
-  %next.len = sub i32 %len, 1
-  store i32 %next.len, ptr %len.ptr
+  %result = call ptr @tb_grid_take_at(ptr %array, i32 %index, ptr @tb_bootstrap_int_array_clone)
   ret ptr %result
 }
 define private ptr @tb_bootstrap_int_array_array_slice(ptr %array, i64 %start, i64 %end) {
@@ -394,11 +347,11 @@ entry:
   %is.null = icmp eq ptr %array, null
   br i1 %is.null, label %done, label %free
 free:
-  %len.ptr = getelementptr inbounds %tb_bootstrap_int_array_array, ptr %array, i32 0, i32 0
+  %len.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 0
   %len = load i32, ptr %len.ptr
-  %data.ptr = getelementptr inbounds %tb_bootstrap_int_array_array, ptr %array, i32 0, i32 1
+  %data.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 2
   %data = load ptr, ptr %data.ptr
-  %owned.ptr = getelementptr inbounds %tb_bootstrap_int_array_array, ptr %array, i32 0, i32 2
+  %owned.ptr = getelementptr inbounds %tb_grid, ptr %array, i32 0, i32 3
   %owned = load ptr, ptr %owned.ptr
   br label %loop.cond
 loop.cond:
@@ -448,4 +401,34 @@ clone:
   br label %store
 done:
   ret void
+}
+
+define private i1 @tb_bootstrap_int_array_array_equals(ptr %left, ptr %right, i1 %distinguish.missing.rows) {
+entry:
+  %left.len = call i32 @tb_bootstrap_int_array_array_length(ptr %left)
+  %right.len = call i32 @tb_bootstrap_int_array_array_length(ptr %right)
+  %outer.match = icmp eq i32 %left.len, %right.len
+  br i1 %outer.match, label %outer.cond, label %false
+outer.cond:
+  %outer.index = phi i32 [0, %entry], [%next.outer.index, %outer.step]
+  %outer.done = icmp sge i32 %outer.index, %left.len
+  br i1 %outer.done, label %true, label %outer.body
+outer.body:
+  %left.row = call ptr @tb_bootstrap_int_array_array_get(ptr %left, i32 %outer.index)
+  %right.row = call ptr @tb_bootstrap_int_array_array_get(ptr %right, i32 %outer.index)
+  %left.null = icmp eq ptr %left.row, null
+  %right.null = icmp eq ptr %right.row, null
+  %one.null = xor i1 %left.null, %right.null
+  %different = and i1 %distinguish.missing.rows, %one.null
+  br i1 %different, label %false, label %compare.row
+compare.row:
+  %row.match = call i1 @tb_bootstrap_int_array_equals(ptr %left.row, ptr %right.row)
+  br i1 %row.match, label %outer.step, label %false
+outer.step:
+  %next.outer.index = add i32 %outer.index, 1
+  br label %outer.cond
+true:
+  ret i1 true
+false:
+  ret i1 false
 }

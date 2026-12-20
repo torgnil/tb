@@ -77,7 +77,7 @@ entry:
   ret i32 %order
 }
 declare i32 @memcmp(ptr, ptr, i64)
-define private ptr @tb_bootstrap_string_array_sort_lexicographic(ptr %array) {
+define private ptr @tb_bootstrap_string_array_sort_by(ptr %array, ptr %cmp) {
 entry:
   %len.ptr = getelementptr inbounds %tb_bootstrap_string_array, ptr %array, i32 0, i32 0
   %len = load i32, ptr %len.ptr
@@ -96,7 +96,7 @@ check.flags:
   %uniform = icmp eq i32 %difference, 0
   br i1 %uniform, label %sort.pointers, label %allocate.entries
 sort.pointers:
-  call void @qsort(ptr %data, i64 %len64, i64 8, ptr @tb_bootstrap_string_array_sort_compare)
+  call void @qsort(ptr %data, i64 %len64, i64 8, ptr %cmp)
   br label %done
 allocate.entries:
   %bytes = mul i64 %len64, 16
@@ -126,7 +126,7 @@ copy.in.body:
   %in.next = add i32 %in.index, 1
   br label %copy.in.cond
 sort.entries:
-  call void @qsort(ptr %entries, i64 %len64, i64 16, ptr @tb_bootstrap_string_array_sort_compare)
+  call void @qsort(ptr %entries, i64 %len64, i64 16, ptr %cmp)
   br label %copy.out.cond
 copy.out.cond:
   %out.index = phi i32 [ 0, %sort.entries ], [ %out.next, %copy.out.body ]
@@ -331,12 +331,15 @@ entry:
   %result = call ptr @tb_string_array_copy_range(ptr %array, i32 %start32, i32 %slice.len32)
   ret ptr %result
 }
-define private i32 @tb_bootstrap_string_array_push(ptr %array, ptr %value, i1 %is_owned) {
+; Reserve a suffix for immediate initialization and return its first index.
+define private i32 @tb_string_array_append_slots(ptr %array, i32 %count) {
 entry:
-  %ap.old = atomicrmw add ptr @tb_rt_ap, i64 1 seq_cst, align 8
+  %count64 = zext i32 %count to i64
+  %ap.old = atomicrmw add ptr @tb_rt_ap, i64 %count64 seq_cst, align 8
   %len.ptr = getelementptr inbounds %tb_bootstrap_string_array, ptr %array, i32 0, i32 0
   %len = load i32, ptr %len.ptr
-  %at.limit = icmp eq i32 %len, 2147483647
+  %remaining = sub i32 2147483647, %len
+  %at.limit = icmp ugt i32 %count, %remaining
   br i1 %at.limit, label %length.failed, label %check.capacity
 length.failed:
   call void @abort()
@@ -344,8 +347,8 @@ length.failed:
 check.capacity:
   %cap.ptr = getelementptr inbounds %tb_bootstrap_string_array, ptr %array, i32 0, i32 1
   %cap = load i32, ptr %cap.ptr
-  %next.len = add i32 %len, 1
-  %has.capacity = icmp slt i32 %len, %cap
+  %next.len = add i32 %len, %count
+  %has.capacity = icmp ule i32 %next.len, %cap
   %data.ptr = getelementptr inbounds %tb_bootstrap_string_array, ptr %array, i32 0, i32 2
   %data.old = load ptr, ptr %data.ptr
   %owned.ptr = getelementptr inbounds %tb_bootstrap_string_array, ptr %array, i32 0, i32 3
@@ -387,15 +390,70 @@ initialize.spare:
   store i32 %new.cap, ptr %cap.ptr
   br label %append
 append:
-  %data = phi ptr [%data.old, %check.capacity], [%data.new, %initialize.spare]
-  %owned = phi ptr [%owned.old, %check.capacity], [%owned.new, %initialize.spare]
-  %slot = getelementptr inbounds ptr, ptr %data, i32 %len
-  store ptr %value, ptr %slot
-  %owned.slot = getelementptr inbounds i8, ptr %owned, i32 %len
-  %owned.byte = zext i1 %is_owned to i8
-  store i8 %owned.byte, ptr %owned.slot
   store i32 %next.len, ptr %len.ptr
+  ret i32 %len
+}
+define private i32 @tb_bootstrap_string_array_push(ptr %array, ptr %value, i1 %is_owned) {
+entry:
+  %index = call i32 @tb_string_array_append_slots(ptr %array, i32 1)
+  call void @tb_bootstrap_string_array_set_owned(ptr %array, i32 %index, ptr %value, i1 %is_owned)
+  %next.len = add i32 %index, 1
   ret i32 %next.len
+}
+define private void @tb_string_array_append_chunk(ptr %result, ptr %chunk, i1 %consume) {
+entry:
+  %count = call i32 @tb_bootstrap_string_array_length(ptr %chunk)
+  %empty = icmp eq i32 %count, 0
+  br i1 %empty, label %done, label %prepare
+prepare:
+  %start = call i32 @tb_string_array_append_slots(ptr %result, i32 %count)
+  %owned.ptr = getelementptr inbounds %tb_bootstrap_string_array, ptr %chunk, i32 0, i32 3
+  %owned = load ptr, ptr %owned.ptr
+  br label %loop
+loop:
+  %index = phi i32 [0, %prepare], [%next, %store]
+  %item = call ptr @tb_bootstrap_string_array_get(ptr %chunk, i32 %index)
+  %flag.ptr = getelementptr inbounds i8, ptr %owned, i32 %index
+  %flag = load i8, ptr %flag.ptr
+  %managed = icmp ne i8 %flag, 0
+  %present = icmp ne ptr %item, null
+  br i1 %present, label %choose, label %store
+choose:
+  br i1 %managed, label %owned.item, label %copy
+owned.item:
+  br i1 %consume, label %store, label %retain
+retain:
+  %retained = call ptr @tb_retain(ptr %item)
+  br label %store
+copy:
+  %clone = call ptr @tb_bootstrap_string_copy(ptr %item)
+  br label %store
+store:
+  %value = phi ptr [null, %loop], [%item, %owned.item], [%retained, %retain], [%clone, %copy]
+  %dest = add i32 %start, %index
+  call void @tb_bootstrap_string_array_set_owned(ptr %result, i32 %dest, ptr %value, i1 %present)
+  %next = add i32 %index, 1
+  %finished = icmp eq i32 %next, %count
+  br i1 %finished, label %finish, label %loop
+finish:
+  br i1 %consume, label %detach, label %done
+detach:
+  ; All owned references now belong to the result. Free only the chunk storage.
+  store i32 0, ptr %chunk
+  br label %done
+done:
+  ret void
+}
+define private void @tb_string_array_extend(ptr %result, ptr %source) {
+entry:
+  call void @tb_string_array_append_chunk(ptr %result, ptr %source, i1 false)
+  ret void
+}
+define private void @tb_string_array_consume_chunk(ptr %result, ptr %chunk) {
+entry:
+  call void @tb_string_array_append_chunk(ptr %result, ptr %chunk, i1 true)
+  call void @tb_bootstrap_string_array_free(ptr %chunk)
+  ret void
 }
 define private void @tb_bootstrap_string_array_insert(ptr %array, i64 %index, ptr %value, i1 %is_owned) {
 entry:
@@ -735,32 +793,28 @@ entry:
   br i1 %needs.delimiter, label %measure.delimiter.len, label %measure.start
 measure.delimiter.len:
   %delimiter.len.found = call i64 @strlen(ptr %delimiter)
+  ; There is at least one gap. Leave room for the managed header and NUL.
+  %gaps32 = sub i32 %len, 1
+  %gaps = zext i32 %gaps32 to i64
+  %max.delimiter = udiv i64 9223372036854775782, %gaps
+  %too.large = icmp ugt i64 %delimiter.len.found, %max.delimiter
+  br i1 %too.large, label %invalid, label %measure.delimiters
+measure.delimiters:
+  %delimiter.bytes = mul i64 %delimiter.len.found, %gaps
   br label %measure.start
 measure.start:
-  %delimiter.len = phi i64 [0, %entry], [%delimiter.len.found, %measure.delimiter.len]
+  %delimiter.len = phi i64 [0, %entry], [%delimiter.len.found, %measure.delimiters]
+  %initial = phi i64 [0, %entry], [%delimiter.bytes, %measure.delimiters]
   br label %measure.cond
 measure.cond:
-  %measure.index = phi i32 [0, %measure.start], [%measure.next.index, %measure.step]
-  %measure.total = phi i64 [0, %measure.start], [%measure.next.total, %measure.step]
+  %measure.index = phi i32 [0, %measure.start], [%measure.next.index, %measure.body]
+  %measure.total = phi i64 [%initial, %measure.start], [%measure.next.total, %measure.body]
   %measure.keep.loop = icmp slt i32 %measure.index, %len
   br i1 %measure.keep.loop, label %measure.body, label %measure.done
 measure.body:
   %measure.item = call ptr @tb_bootstrap_string_array_get(ptr %array, i32 %measure.index)
   %measure.item.len = call i64 @strlen(ptr %measure.item)
-  %measure.has.delimiter = icmp sgt i32 %measure.index, 0
-  %measure.delimiter.add = select i1 %measure.has.delimiter, i64 %delimiter.len, i64 0
-  %measure.with.delimiter = add i64 %measure.total, %measure.delimiter.add
-  %measure.delimiter.overflow = icmp ult i64 %measure.with.delimiter, %measure.total
-  %measure.delimiter.too.large = icmp ugt i64 %measure.with.delimiter, 9223372036854775782
-  %measure.delimiter.invalid = or i1 %measure.delimiter.overflow, %measure.delimiter.too.large
-  br i1 %measure.delimiter.invalid, label %invalid, label %measure.item.length
-measure.item.length:
-  %measure.next.total = add i64 %measure.with.delimiter, %measure.item.len
-  %measure.item.overflow = icmp ult i64 %measure.next.total, %measure.with.delimiter
-  %measure.item.too.large = icmp ugt i64 %measure.next.total, 9223372036854775782
-  %measure.item.invalid = or i1 %measure.item.overflow, %measure.item.too.large
-  br i1 %measure.item.invalid, label %invalid, label %measure.step
-measure.step:
+  %measure.next.total = call i64 @tb_checked_string_append_length(i64 %measure.total, i64 %measure.item.len)
   %measure.next.index = add i32 %measure.index, 1
   br label %measure.cond
 measure.done:

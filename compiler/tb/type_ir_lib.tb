@@ -150,7 +150,7 @@ string record_name_from_type(string type_name):
         return ''
     if (type_name.ends_with('[]')):
         return ''
-    if (type_name.starts_with('set<') || type_name.starts_with('map<') || type_name.starts_with('prio_q<')):
+    if (type_name.starts_with('set<') || type_name.starts_with('map<') || type_name.starts_with('prio_q<') || type_name.starts_with('queue<')):
         return ''
     return type_name
 
@@ -190,6 +190,18 @@ string map_key_type(string type_name):
 bool is_native_int_key_map_type(string type_name):
     return normalize_llvm_type_name(type_name).starts_with('map<int, ')
 
+bool is_record_key_map_type(string type_name):
+    string normalized = normalize_llvm_type_name(type_name)
+    if (!normalized.starts_with('map<')):
+        return false
+    string value = map_value_type(normalized)
+    if (value != 'int' && value != 'bool' && value != 'string'):
+        return false
+    return record_name_from_type(map_key_type(normalized)) != ''
+
+bool is_record_key_int_map_type(string type_name):
+    return is_record_key_map_type(type_name) && map_value_type(normalize_llvm_type_name(type_name)) == 'int'
+
 string map_foreach_snapshot_type(string type_name):
     string normalized = normalize_llvm_type_name(type_name)
     if (is_native_int_key_map_type(normalized)):
@@ -198,6 +210,8 @@ string map_foreach_snapshot_type(string type_name):
         return 'string[]'
     if (normalized.starts_with('map<int[], ')):
         return 'int[][]'
+    if (is_record_key_map_type(normalized)):
+        return map_key_type(normalized) + '[]'
     return ''
 
 string map_value_type(string type_name):
@@ -217,6 +231,64 @@ string map_value_type(string type_name):
         index += 1
     return 'unknown'
 
+string fifo_item_type(string type_name):
+    return type_name.substring(6, type_name.length() - 1)
+
+private void validate_queue_item(string kind, string item_type, string[] record_names, string location):
+    if (item_type != 'int' && !record_type_exists(record_names, item_type)):
+        throw diagnostic_at(location, kind + ' requires int or a declared record element type; got ' + item_type)
+
+private void validate_queue_type(string type_name, string[] record_names, bool standalone, string location):
+    string normalized = normalize_llvm_type_name(type_name)
+    if (normalized.contains('queue<')):
+        if (!standalone || !normalized.starts_with('queue<') || !normalized.ends_with('>')):
+            throw diagnostic_at(location, 'queue types are supported for locals, parameters, and function results')
+        validate_queue_item('queue', fifo_item_type(normalized), record_names, location)
+    if (normalized.starts_with('prio_q<')):
+        validate_queue_item('prio_q', prio_q_item_type(normalized), record_names, location)
+
+private void validate_queue_types(ProgramIR program, string[] record_names):
+    for (GlobalDeclIR global_decl in program.globals):
+        BindingIR binding = ir_parse_binding_decl(strip_prefix(global_decl.header, 'global '))
+        validate_queue_type(binding.type_name, record_names, false, global_decl.diagnostic_location)
+    for (RecordDeclIR record_decl in program.records):
+        for (string field in record_decl.fields):
+            BindingIR binding = ir_parse_binding_decl(strip_prefix(field, 'field '))
+            validate_queue_type(binding.type_name, record_names, false, '')
+    for (ParsedFunction fn in program.functions):
+        validate_queue_type(fn.return_type, record_names, true, '')
+        for (BindingIR param in fn.params):
+            validate_queue_type(param.type_name, record_names, true, '')
+        for (BindingIR local in fn.locals):
+            if (local.type_name.contains('queue<') || local.type_name.contains('prio_q<')):
+                try:
+                    validate_queue_type(local.type_name, record_names, true, '')
+                catch (string error):
+                    for (BlockIR block in fn.blocks):
+                        for (LinearInstruction op in block.instructions):
+                            if (op.kind == 'set' && op.args.length() > 1 && ir_parse_binding_decl(op.detail).name == local.name):
+                                throw diagnostic_at(op.args[1], error)
+                    throw error
+
+private void validate_priority_binding(string expected, string actual, string location):
+    if (expected.starts_with('prio_q<') && actual != 'unknown' && normalize_llvm_type_name(actual) != expected):
+        throw diagnostic_at(location, 'priority queue binding requires ' + expected + '; got ' + actual)
+
+private RefineInstructionsResult contextualize_fifo_literal(LinearInstruction[] instructions, string[] temp_types, string value_name, string expected, string location):
+    string item_type = fifo_item_type(expected)
+    LinearInstruction candidate = lookup_instruction(instructions, value_name)
+    if (candidate.kind == 'value' && candidate.detail == 'array'):
+        for (string arg in candidate.args):
+            string actual = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, arg))
+            if (actual != item_type):
+                throw diagnostic_at(location, 'queue requires item type ' + item_type + '; got ' + actual)
+        instructions = set_temp_type(instructions, value_name, expected)
+        temp_types = set_temp_type_slot(temp_types, value_name, expected)
+    string actual_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, value_name))
+    if (actual_type != expected):
+        throw diagnostic_at(location, 'queue binding requires ' + expected + '; got ' + actual_type)
+    return RefineInstructionsResult(instructions, temp_types)
+
 string prio_q_item_type(string type_name):
     if (type_name.starts_with('prio_q<') && type_name.ends_with('>')):
         return type_name.substring(7, type_name.length() - 1)
@@ -232,13 +304,16 @@ bool is_untyped_array_shape(string type_name):
         current += 2
     return current == type_name.length()
 
+bool is_primitive_grid(string t):
+    return t == 'int[][]' || t == 'bool[][]' || t == 'string[][]'
+
 bool is_supported_call_array_type(string type_name):
     string normalized_type = normalize_llvm_type_name(type_name)
-    return normalized_type == 'int[]' || normalized_type == 'bool[]' || normalized_type == 'string[]' || normalized_type == 'int[][]' || normalized_type == 'bool[][]' || normalized_type == 'string[][]'
+    return normalized_type == 'int[]' || normalized_type == 'bool[]' || normalized_type == 'string[]' || is_primitive_grid(normalized_type)
 
 bool is_supported_call_array_context_type(string type_name):
     string normalized_type = normalize_llvm_type_name(type_name)
-    return is_supported_call_array_type(normalized_type) || (normalized_type.ends_with('[]') && record_name_from_type(array_item_type(normalized_type)) != '')
+    return is_supported_call_array_type(normalized_type) || (normalized_type.ends_with('[]') && record_array_leaf(normalized_type) != '')
 
 private RefineInstructionsResult contextualize_bool_grid_literal(LinearInstruction[] instructions, string[] temp_types, string array_name):
     string actual_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, array_name))
@@ -299,7 +374,7 @@ RefineInstructionsResult contextualize_call_array_literal(LinearInstruction[] in
         temp_types = set_temp_type_slot(temp_types, array_name, normalized_expected_type)
     return RefineInstructionsResult(instructions, temp_types)
 
-private RefineInstructionsResult contextualize_direct_user_arrays(LinearInstruction op, LinearInstruction[] instructions, string[] temp_types, FunctionSigIR[] functions, EnumTypeIR[] enum_types, string[] record_names):
+private RefineInstructionsResult contextualize_user_call_arrays(LinearInstruction op, LinearInstruction[] instructions, string[] temp_types, FunctionSigIR[] functions, EnumTypeIR[] enum_types, string[] record_names):
     FunctionSigIR call_sig = lookup_function_sig(functions, op.args[0])
     if (call_sig.name == '' || op.args.length() != call_sig.param_types.length() + 1):
         return RefineInstructionsResult(instructions, temp_types)
@@ -323,11 +398,18 @@ private RefineInstructionsResult contextualize_direct_user_arrays(LinearInstruct
         index += 1
     return RefineInstructionsResult(instructions, temp_types)
 
-private bool is_direct_user_array_context_call(LinearInstruction op):
-    if (op.kind != 'value' || op.detail != 'call' || op.args.is_empty()):
+# Give a matching signature a chance to type empty arrays before builtin
+# dispatch. Keep the original operation so native precedence still applies.
+private bool needs_user_array_context(LinearInstruction op, string[] temps, string[] records):
+    if (op.kind != 'value' || (op.detail != 'call' && op.detail != 'method-call') || op.args.length() < 2):
         return false
-    string name = op.args[0]
-    return name == 'split' || name == 'join' || name == 'sqrt' || name == 'min' || name == 'max' || name == 'length' || name == 'is_empty' || name == 'sum' || name == 'abs'
+    for (int i = 1; i < op.args.length(); i++):
+        if (is_untyped_array_shape(lookup_temp_type_slot(temps, op.args[i]))):
+            string name = op.args[0]
+            if (name == 'print' || (op.detail == 'method-call' && record_type_exists(records, name))):
+                return false
+            return is_builtin_ufcs_array_context_name(name)
+    return false
 
 private bool is_supported_deep_grid_key_map_value_type(string value_type):
     return value_type == 'bool' || value_type == 'int' || value_type == 'string' || value_type == 'bool[]' || value_type == 'int[]' || value_type == 'string[]'
@@ -346,7 +428,7 @@ private bool is_array_key_string_map_type(string type_name):
     string normalized = normalize_llvm_type_name(type_name)
     string key_type = normalize_llvm_type_name(map_key_type(normalized))
     string value_type = normalize_llvm_type_name(map_value_type(normalized))
-    return (key_type == 'int[]' || key_type == 'int[][]') && value_type == 'string'
+    return (key_type == 'int[]' || key_type == 'int[][]' || is_record_key_map_type(normalized)) && value_type == 'string'
 
 private bool is_array_key_string_array_map_type(string type_name):
     string normalized = normalize_llvm_type_name(type_name)
@@ -356,6 +438,8 @@ private bool is_array_key_string_array_map_type(string type_name):
 
 RefineInstructionsResult contextualize_array_map_key(LinearInstruction[] instructions, string[] temp_types, string map_name, string key_name):
     string map_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, map_name))
+    if (map_type == 'set<int[]>'):
+        return contextualize_call_array_literal(instructions, temp_types, key_name, 'int[]')
     if (!is_supported_array_key_map_type(map_type)):
         return RefineInstructionsResult(instructions, temp_types)
     string key_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, key_name))
@@ -537,6 +621,12 @@ string thread_pool_submit_result_type(FunctionSigIR[] functions, string function
     FunctionSigIR function_sig = lookup_function_sig(functions, function_name)
     if (function_sig.name == ''):
         throw 'thread_pool.submit currently requires a top-level named function'
+    if (argument_count == 3):
+        if (function_sig.param_types.length() == 3 && normalize_llvm_type_name(function_sig.param_types[0]) == 'int[][]' && normalize_llvm_type_name(function_sig.param_types[1]) == 'bool[][]' && normalize_llvm_type_name(function_sig.param_types[2]) == 'string[][]'):
+            string result = function_sig.return_type
+            if (result == 'int' || result == 'bool' || result == 'string' || is_supported_call_array_type(result)):
+                return 'future<' + result + '>'
+        throw 'thread_pool.submit with three arguments requires T fn(int[][], bool[][], string[][]) where T is int, bool, string or an array or grid of these types'
     if (function_sig.return_type == 'num'):
         string parameter_type = ''
         if (function_sig.param_types.length() == 1):
@@ -550,18 +640,40 @@ string thread_pool_submit_result_type(FunctionSigIR[] functions, string function
         if (argument_count == 1 && function_sig.param_types.length() == 1 && parameter_type == 'int[]'):
             return 'future<num>'
         throw 'thread_pool.submit currently supports num functions with signature num fn(), num fn(num), num fn(int), or num fn(int[])'
+    if (function_sig.return_type == 'bool[][]' || function_sig.return_type == 'string[][]'):
+        string grid_type = function_sig.return_type
+        if (argument_count == function_sig.param_types.length()):
+            if (argument_count == 0):
+                return 'future<' + grid_type + '>'
+            if (normalize_llvm_type_name(function_sig.param_types[0]) == grid_type):
+                if (argument_count == 1 || (argument_count == 2 && normalize_llvm_type_name(function_sig.param_types[1]) == 'int[]')):
+                    return 'future<' + grid_type + '>'
+        throw 'thread_pool.submit ' + grid_type + ' results require no arguments or a matching grid optionally followed by int[]'
+    if (function_sig.return_type == 'bool[]'):
+        if (argument_count == 0 && function_sig.param_types.is_empty()):
+            return 'future<bool[]>'
+        if (argument_count == function_sig.param_types.length() && argument_count > 0):
+            string input_type = normalize_llvm_type_name(function_sig.param_types[0])
+            if (argument_count == 1 && (input_type == 'bool[]' || input_type == 'bool[][]')):
+                return 'future<bool[]>'
+            if (argument_count == 2 && input_type == 'bool[][]' && normalize_llvm_type_name(function_sig.param_types[1]) == 'int[]'):
+                return 'future<bool[]>'
+        throw 'thread_pool.submit bool[] results require no arguments, bool[], bool[][] or (bool[][], int[])'
     if (function_sig.return_type == 'string[]'):
         if (argument_count == 0 && function_sig.param_types.is_empty()):
             return 'future<string[]>'
-        if (argument_count == 1 && function_sig.param_types.length() == 1 && function_sig.param_types[0] == 'string[]'):
-            return 'future<string[]>'
-        throw 'thread_pool.submit currently requires a function with signature string[] fn() or string[] fn(string[])'
+        if (argument_count == function_sig.param_types.length() && (argument_count == 1 || argument_count == 2)):
+            string input_type = normalize_llvm_type_name(function_sig.param_types[0])
+            if ((input_type == 'string[]' || input_type == 'string[][]') && (argument_count == 1 || normalize_llvm_type_name(function_sig.param_types[1]) == 'int[]')):
+                return 'future<string[]>'
+        throw 'thread_pool.submit string[] results require no arguments, or string[] or string[][] optionally followed by int[]'
     if (argument_count == 2):
-        bool string_and_int_array = function_sig.param_types.length() == 2 && normalize_llvm_type_name(function_sig.param_types[0]) == 'string' && normalize_llvm_type_name(function_sig.param_types[1]) == 'int[]'
-        bool string_array_and_int_array = function_sig.param_types.length() == 2 && normalize_llvm_type_name(function_sig.param_types[0]) == 'string[]' && normalize_llvm_type_name(function_sig.param_types[1]) == 'int[]'
-        if ((string_and_int_array || string_array_and_int_array) && (function_sig.return_type == 'int' || function_sig.return_type == 'bool' || function_sig.return_type == 'string')):
-            return 'future<' + function_sig.return_type + '>'
-        throw 'thread_pool.submit currently requires a function with signature T fn(string, int[]) or T fn(string[], int[]) where T is int, bool, or string'
+        if (function_sig.param_types.length() == 2 && normalize_llvm_type_name(function_sig.param_types[1]) == 'int[]'):
+            string input_type = normalize_llvm_type_name(function_sig.param_types[0])
+            bool text_input = input_type == 'string' || input_type == 'string[]' || input_type == 'string[][]'
+            if ((text_input || input_type == 'bool[][]') && (function_sig.return_type == 'int' || function_sig.return_type == 'bool' || (text_input && function_sig.return_type == 'string'))):
+                return 'future<' + function_sig.return_type + '>'
+        throw 'thread_pool.submit requires T fn(string, int[]), T fn(string[], int[]) or T fn(string[][], int[]) where T is int, bool or string, or T fn(bool[][], int[]) where T is int, bool or bool[]. String arrays and string grids with int[] also support string[] results. Boolean and string grids with int[] can return a matching grid.'
     if (argument_count == 0):
         if (function_sig.param_types.length() != 0):
             throw 'thread_pool.submit currently requires a function with signature T fn() or T fn(U) where T is int, bool, string, or int[] and U is int, bool, string, int[], bool[], int[][], bool[][], string[], or string[][]'
@@ -575,13 +687,13 @@ string thread_pool_submit_result_type(FunctionSigIR[] functions, string function
     if (!is_thread_pool_submit_return_type(function_sig.return_type)):
         throw 'thread_pool.submit currently requires a function with signature T fn() or T fn(U) where T is int, bool, string, int[], or int[][] and U is int, bool, string, int[], bool[], int[][], bool[][], string[], or string[][]'
     if (function_sig.param_types.length() == 1 && function_sig.param_types[0] == 'bool[]' && (function_sig.return_type != 'int' && function_sig.return_type != 'bool')):
-        throw 'thread_pool.submit currently requires a function with signature int fn(bool[]) or bool fn(bool[])'
+        throw 'thread_pool.submit currently requires a function with signature int fn(bool[]), bool fn(bool[]), or bool[] fn(bool[])'
     if (function_sig.param_types.length() == 1 && function_sig.param_types[0] == 'string[]' && (function_sig.return_type != 'int' && function_sig.return_type != 'bool' && function_sig.return_type != 'string' && function_sig.return_type != 'string[]')):
         throw 'thread_pool.submit currently requires a function with signature int fn(string[]), bool fn(string[]), string fn(string[]), or string[] fn(string[])'
     if (function_sig.param_types.length() == 1 && function_sig.param_types[0] == 'bool[][]' && (function_sig.return_type != 'int' && function_sig.return_type != 'bool')):
-        throw 'thread_pool.submit currently requires a function with signature int fn(bool[][]) or bool fn(bool[][])'
+        throw 'thread_pool.submit currently requires a function with signature int fn(bool[][]), bool fn(bool[][]), bool[] fn(bool[][]), or bool[][] fn(bool[][])'
     if (function_sig.param_types.length() == 1 && normalize_llvm_type_name(function_sig.param_types[0]) == 'string[][]' && (function_sig.return_type != 'int' && function_sig.return_type != 'bool' && function_sig.return_type != 'string')):
-        throw 'thread_pool.submit currently requires a function with signature int fn(string[][]), bool fn(string[][]), or string fn(string[][])'
+        throw 'thread_pool.submit currently requires a function with signature int fn(string[][]), bool fn(string[][]), string fn(string[][]), string[] fn(string[][]), or string[][] fn(string[][])'
     return 'future<' + function_sig.return_type + '>'
 
 RecordFieldIR[] collect_record_fields(RecordDeclIR[] records):
@@ -947,7 +1059,7 @@ RefineInstructionsResult contextualize_map_literal_rows(LinearInstruction[] inst
     string key_type = normalize_llvm_type_name(map_key_type(normalized_expected_type))
     string row_type = normalize_llvm_type_name(map_value_type(normalized_expected_type))
     bool array_rows = is_supported_empty_map_array_value_type(record_names, row_type)
-    bool map_rows = row_type.starts_with('map<') && row_type.ends_with('>')
+    bool map_rows = (row_type.starts_with('map<') && row_type.ends_with('>')) || row_type == 'set<int>'
     bool array_key_map = (key_type == 'int[]' && (row_type == 'int' || row_type == 'bool' || row_type == 'string' || row_type == 'bool[]' || row_type == 'string[]')) || (key_type == 'int[][]' && is_supported_deep_grid_key_map_value_type(row_type))
     if ((key_type != 'int' && key_type != 'string' && !array_key_map) || (!array_key_map && !array_rows && !map_rows)):
         return RefineInstructionsResult(instructions, temp_types)
@@ -1262,7 +1374,7 @@ string infer_call_type(string name, FunctionSigIR[] functions):
         return 'string[]'
     if (name == '__tb_internal_process_capture_in_directory'):
         return 'string[]'
-    if (name == '__tb_internal_process_capture_timeout' || name == '__tb_internal_process_capture_input_timeout' || name == '__tb_internal_process_capture_directory_timeout'):
+    if (name == '__tb_internal_process_capture_nul' || name == '__tb_internal_process_capture_timeout' || name == '__tb_internal_process_capture_input_timeout' || name == '__tb_internal_process_capture_directory_timeout'):
         return 'string[]'
     if (name == 'thread_pool'):
         return 'thread_pool'
@@ -1284,6 +1396,8 @@ string infer_call_type(string name, FunctionSigIR[] functions):
         return 'string[]'
     if (name == 'read_lines'):
         return 'string[]'
+    if (name == '__tb_internal_file_times'):
+        return 'int[]'
     if (name == 'list_dir'):
         return 'string[]'
     if (name == 'walk_dir'):
@@ -1389,6 +1503,24 @@ private bool is_direct_string_predicate(string name):
 private bool is_direct_trim_builtin(string name):
     return name == 'trim' || name == 'trim_left' || name == 'trim_right'
 
+# The final operand holds the callee location, even for zero-argument calls.
+private LinearInstruction checked_raylib_call(LinearInstruction op, EnumTypeIR[] enum_types, string[] temp_types):
+    string symbol = op.args[0]
+    string location = op.args[op.args.length() - 1]
+    string name = 'raylib.' + strip_prefix(symbol, '__tb_foreign_raylib_')
+    string[] expected = foreign_function_param_types(symbol)
+    int count = op.args.length() - 2
+    if (count != expected.length()):
+        throw diagnostic_at(location, 'call ' + name + ' expects ' + expected.length().to_string() + ' arguments, got ' + count.to_string())
+    string[] args = [symbol]
+    for (int i = 0; i < count; i++):
+        string arg = op.args[i + 1]
+        string actual = normalize_enum_type_name(normalize_llvm_type_name(lookup_temp_type_slot(temp_types, arg)), enum_types)
+        if (actual != expected[i]):
+            throw diagnostic_at(location, 'call ' + name + ' argument ' + (i + 1).to_string() + ' expected ' + expected[i] + ', actual ' + actual)
+        args.push(arg)
+    return LinearInstruction('value', op.lhs, op.result_type, op.ownership_mode, 'call', args)
+
 private void validate_direct_trim_call(string name, LinearInstruction op, EnumTypeIR[] enum_types, string[] temp_types):
     int argument_count = op.args.length() - 1
     if (argument_count != 1):
@@ -1452,15 +1584,15 @@ private void validate_direct_to_string_call(LinearInstruction op):
     if (argument_count != 1):
         throw 'to_string expects exactly one argument; got ' + argument_count.to_string()
 
-private void validate_direct_split_call(LinearInstruction op, EnumTypeIR[] enum_types, string[] temp_types):
+private void validate_direct_split_call(LinearInstruction op, EnumTypeIR[] enum_types, string[] temp_types, LinearInstruction[] current, LinearInstruction[] prior):
     int argument_count = op.args.length() - 1
     if (argument_count != 2):
         throw 'split expects exactly two arguments; got: ' + argument_count.to_string()
     string source_type = normalize_enum_type_name(normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1])), enum_types)
     if (source_type != '' && source_type != 'unknown' && source_type != 'string'):
-        throw 'split argument 1 requires string; got: ' + source_type
+        throw diagnostic_token_at(value_diagnostic_location(current, prior, op.args[1]), 'split argument 1 requires string; got: ' + source_type)
 
-private void validate_direct_substring_call(LinearInstruction op, EnumTypeIR[] enum_types, string[] temp_types):
+private void validate_direct_substring_call(LinearInstruction op, EnumTypeIR[] enum_types, string[] temp_types, LinearInstruction[] current, LinearInstruction[] prior):
     int argument_count = op.args.length() - 1
     if (argument_count != 2 && argument_count != 3):
         throw 'substring expects 2 or 3 arguments; got: ' + argument_count.to_string()
@@ -1469,21 +1601,25 @@ private void validate_direct_substring_call(LinearInstruction op, EnumTypeIR[] e
         string argument_type = normalize_enum_type_name(normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[argument_index])), enum_types)
         if (argument_index == 1):
             if (argument_type != 'string'):
-                throw 'substring argument 1 requires string; got: ' + argument_type
+                throw diagnostic_token_at(value_diagnostic_location(current, prior, op.args[argument_index]), 'substring argument 1 requires string; got: ' + argument_type)
         else:
             if (argument_type != 'int'):
-                throw 'substring argument ' + argument_index.to_string() + ' requires int; got: ' + argument_type
+                throw diagnostic_token_at(value_diagnostic_location(current, prior, op.args[argument_index]), 'substring argument ' + argument_index.to_string() + ' requires int; got: ' + argument_type)
         argument_index += 1
 
 bool is_native_contains_receiver_type(string base_type):
     string normalized_type = normalize_llvm_type_name(base_type)
-    if (normalized_type == 'string' || normalized_type == 'int[]' || normalized_type == 'bool[]' || normalized_type == 'string[]'):
-        return true
-    return normalized_type.starts_with('map<') || normalized_type.starts_with('set<')
+    return normalized_type == 'string' || is_supported_call_array_context_type(normalized_type) || normalized_type.starts_with('map<') || normalized_type.starts_with('set<')
 
-private bool is_native_array_contains_receiver_type(string base_type):
-    string normalized_type = normalize_llvm_type_name(base_type)
-    return normalized_type == 'int[]' || normalized_type == 'bool[]' || normalized_type == 'string[]'
+private void validate_array_search_fields(string receiver, RecordFieldIR[] fields):
+    string name = record_array_leaf(receiver)
+    if (name == ''):
+        return
+    for (RecordFieldIR field in fields):
+        if (field.record_name == name):
+            string t = normalize_llvm_type_name(field.field_type)
+            if (t != 'int' && t != 'bool' && t != 'string'):
+                throw 'array search requires int, bool or string fields; got ' + name + '.' + field.field_name + ' of type ' + t
 
 private void validate_array_contains_needle_type(string receiver_type, string needle_type, EnumTypeIR[] enum_types):
     string normalized_receiver_type = normalize_llvm_type_name(receiver_type)
@@ -1542,13 +1678,27 @@ private void validate_native_set_binary_method(LinearInstruction op, string meth
     if (expected_type != 'unknown' && actual_type != 'unknown' && actual_type != expected_type):
         throw 'set ' + method_name + ' requires argument type ' + expected_type + '; got ' + actual_type
 
+string record_array_leaf(string t):
+    if (!t.ends_with('[]')):
+        return ''
+    if (t.ends_with('[][]')):
+        t = array_item_type(t)
+    return record_name_from_type(array_item_type(t))
+
+private void validate_array_fill(string receiver, string value_type):
+    if (!is_supported_call_array_context_type(receiver)):
+        throw 'fill requires an array or grid; got ' + receiver
+    string expected = array_item_type(receiver)
+    if (expected != value_type):
+        throw 'fill on ' + receiver + ' requires ' + expected + ' value; got ' + value_type
+
 bool is_native_record_array_query_type(string base_type):
     if (!base_type.ends_with('[]')):
         return false
-    return record_name_from_type(array_item_type(base_type)) != ''
+    return record_array_leaf(base_type) != ''
 
 bool is_native_set_query_type(string base_type):
-    if (base_type == 'set<int>' || base_type == 'set<string>'):
+    if (base_type == 'set<int>' || base_type == 'set<string>' || base_type == 'set<int[]>'):
         return true
     if (!base_type.starts_with('set<')):
         return false
@@ -1566,13 +1716,13 @@ bool is_native_query_receiver_type(string method_name, string base_type):
     if (method_name == 'length'):
         if (normalized_type == 'string' || normalized_type == 'int[]' || normalized_type == 'bool[]' || normalized_type == 'string[]' || normalized_type == 'int[][]' || normalized_type == 'string[][]' || normalized_type == 'bool[][]'):
             return true
-        if (normalized_type.starts_with('map<') || is_native_set_query_type(normalized_type) || is_native_record_array_query_type(normalized_type) || is_native_prio_q_query_type(normalized_type)):
+        if (normalized_type.starts_with('map<') || is_native_set_query_type(normalized_type) || is_native_record_array_query_type(normalized_type) || is_native_prio_q_query_type(normalized_type) || normalized_type.starts_with('queue<')):
             return true
         return false
     if (method_name == 'is_empty'):
         if (normalized_type == 'string' || normalized_type == 'int[]' || normalized_type == 'bool[]' || normalized_type == 'string[]' || normalized_type == 'int[][]' || normalized_type == 'string[][]' || normalized_type == 'bool[][]'):
             return true
-        if (normalized_type.starts_with('map<') || is_native_set_query_type(normalized_type) || is_native_record_array_query_type(normalized_type) || is_native_prio_q_query_type(normalized_type)):
+        if (normalized_type.starts_with('map<') || is_native_set_query_type(normalized_type) || is_native_record_array_query_type(normalized_type) || is_native_prio_q_query_type(normalized_type) || normalized_type.starts_with('queue<')):
             return true
         return false
     if (method_name == 'index_of'):
@@ -1583,7 +1733,7 @@ bool is_native_query_receiver_type(string method_name, string base_type):
 
 private bool is_native_last_receiver_type(string receiver_type):
     string normalized_type = normalize_llvm_type_name(receiver_type)
-    return normalized_type == 'string' || normalized_type == 'int[]' || normalized_type == 'bool[]' || normalized_type == 'string[]' || normalized_type == 'int[][]' || normalized_type == 'bool[][]' || normalized_type == 'string[][]'
+    return is_native_record_array_query_type(normalized_type) || normalized_type == 'string' || normalized_type == 'int[]' || normalized_type == 'bool[]' || normalized_type == 'string[]' || normalized_type == 'int[][]' || normalized_type == 'bool[][]' || normalized_type == 'string[][]'
 
 void validate_native_zero_argument_query_arity(LinearInstruction op, string method_name, string receiver_type):
     if (method_name == 'length' || method_name == 'is_empty' || method_name == 'hash'):
@@ -1594,18 +1744,20 @@ private bool is_native_direct_query_receiver_type(string query_name, string rece
     string normalized_type = normalize_llvm_type_name(receiver_type)
     if (query_name == 'length'):
         if (is_native_record_array_query_type(normalized_type)):
-            return record_type_exists(record_names, record_name_from_type(array_item_type(normalized_type)))
+            return record_type_exists(record_names, record_array_leaf(normalized_type))
         return is_native_query_receiver_type(query_name, normalized_type)
     if (query_name == 'is_empty'):
-        if (normalized_type == 'string' || normalized_type == 'int[]' || normalized_type == 'bool[]' || normalized_type == 'string[]' || normalized_type == 'int[][]' || normalized_type == 'string[][]' || normalized_type.starts_with('map<')):
+        if (normalized_type.starts_with('queue<')):
+            return true
+        if (normalized_type == 'string' || is_supported_call_array_type(normalized_type) || normalized_type.starts_with('map<')):
             return true
         if (is_native_set_query_type(normalized_type)):
             string set_item = set_item_type(normalized_type)
-            return set_item == 'int' || record_type_exists(record_names, record_name_from_type(set_item))
+            return set_item == 'int' || set_item == 'int[]' || record_type_exists(record_names, record_name_from_type(set_item))
         if (is_native_prio_q_query_type(normalized_type)):
             string queue_item = prio_q_item_type(normalized_type)
             return queue_item == 'int' || record_type_exists(record_names, record_name_from_type(queue_item))
-        return is_native_record_array_query_type(normalized_type) && record_type_exists(record_names, record_name_from_type(array_item_type(normalized_type)))
+        return is_native_record_array_query_type(normalized_type) && record_type_exists(record_names, record_array_leaf(normalized_type))
     return false
 
 private void validate_direct_native_query_receiver(LinearInstruction op, string query_name, FunctionSigIR[] functions, RecordFieldIR[] record_fields, EnumTypeIR[] enum_types, string[] temp_types, string[] record_names):
@@ -1642,10 +1794,12 @@ string infer_method_call_type(string method_name, string base_type, FunctionSigI
             throw 'keys() is not yet supported for maps with int[][] keys'
         if (key_type == 'int[]'):
             return 'int[][]'
+        if (is_record_key_map_type(base_type)):
+            return key_type + '[]'
         return 'string[]'
     if (method_name == 'values' && base_type.starts_with('map<')):
         string value_type = map_value_type(base_type)
-        if ((normalize_llvm_type_name(map_key_type(base_type)) == 'int[]' || normalize_llvm_type_name(map_key_type(base_type)) == 'int[][]') && normalize_llvm_type_name(value_type) == 'int'):
+        if ((normalize_llvm_type_name(map_key_type(base_type)) == 'int[]' || normalize_llvm_type_name(map_key_type(base_type)) == 'int[][]') && normalize_llvm_type_name(value_type) == 'int') || is_record_key_int_map_type(base_type):
             return 'int[]'
         if (normalize_llvm_type_name(map_key_type(base_type)) == 'int[]' && normalize_llvm_type_name(value_type) == 'string'):
             return 'string[]'
@@ -1738,7 +1892,7 @@ bool is_managed_ir_type(string type_name):
         return true
     if (type_name.ends_with('[]')):
         return true
-    if (type_name.starts_with('set<') || type_name.starts_with('map<')):
+    if (type_name.starts_with('set<') || type_name.starts_with('map<') || type_name.starts_with('queue<')):
         return true
     if (record_name_from_type(type_name) != ''):
         return true
@@ -1751,7 +1905,7 @@ private bool is_array_copy_type(string type_name, string[] record_names):
     type_name = normalize_llvm_type_name(type_name)
     if (type_name == 'int[]' || type_name == 'bool[]' || type_name == 'string[]' || type_name == 'int[][]' || type_name == 'bool[][]' || type_name == 'string[][]'):
         return true
-    return type_name.ends_with('[]') && record_type_exists(record_names, array_item_type(type_name))
+    return type_name.ends_with('[]') && record_type_exists(record_names, record_array_leaf(type_name))
 
 string refine_ownership_mode(LinearInstruction op, string result_type):
     if (result_type == 'int' || result_type == 'bool' || result_type == 'num'):
@@ -1795,9 +1949,9 @@ private bool is_numeric_arithmetic_type(string type_name):
     return type_name == 'int' || type_name == 'num'
 
 private bool is_supported_string_concat_pair(string left_type, string right_type):
-    bool left_is_string_or_int = left_type == 'string' || left_type == 'int'
-    bool right_is_string_or_int = right_type == 'string' || right_type == 'int'
-    return (left_type == 'string' || right_type == 'string') && left_is_string_or_int && right_is_string_or_int
+    if (left_type == 'string'):
+        return right_type != 'void' && right_type != 'unknown'
+    return right_type == 'string' && left_type != 'void' && left_type != 'unknown'
 
 private bool is_map_string_compound_add_value(LinearInstruction op, LinearInstruction[] instructions, LinearInstruction[] earlier_block_instructions, LinearInstruction[] prior_instructions, string[] temp_types):
     if (op.args.length() < 3 || op.args[0] != '+'):
@@ -1830,7 +1984,7 @@ private void validate_binary_arithmetic_operands(LinearInstruction op, EnumTypeI
     if (numeric_operands || string_concat_operands):
         return
     if (operator_name == '+'):
-        throw 'operator + requires numeric operands or string/int concatenation; got ' + left_type + ' and ' + right_type
+        throw 'operator + requires numeric operands or a string operand; got ' + left_type + ' and ' + right_type
     throw 'operator ' + operator_name + ' requires int or num operands; got ' + left_type + ' and ' + right_type
 
 LinearInstruction clone_linear_instruction(LinearInstruction op):
@@ -1870,7 +2024,7 @@ BlockIR clone_block_ir(BlockIR block):
     return BlockIR(block.label.substring(0), clone_linear_instructions(block.instructions), clone_terminator_ir(block.terminator))
 
 GlobalDeclIR clone_global_decl_ir(GlobalDeclIR global_decl):
-    return GlobalDeclIR(global_decl.header.substring(0), clone_linear_instructions(global_decl.instructions), global_decl.value_name.substring(0), global_decl.module_id.substring(0))
+    return GlobalDeclIR(global_decl.header.substring(0), clone_linear_instructions(global_decl.instructions), global_decl.value_name.substring(0), global_decl.module_id.substring(0), global_decl.diagnostic_location)
 
 bool is_string_signature_method(string method_name):
     return method_name == 'trim' || method_name == 'trim_left' || method_name == 'trim_right' || method_name == 'char_at' || method_name == 'substring' || method_name == 'replace'
@@ -1931,7 +2085,7 @@ private bool direct_sqrt_record_matches(LinearInstruction op, RecordFieldIR[] re
         return true
     return has_matching_record_constructor_signature(op, 'sqrt', record_fields, enum_types, temp_types)
 
-LinearInstruction refine_string_method_signature(LinearInstruction op, string method_name, EnumTypeIR[] enum_types, string[] temp_types):
+LinearInstruction refine_string_method_signature(LinearInstruction op, string method_name, EnumTypeIR[] enum_types, string[] temp_types, LinearInstruction[] current, LinearInstruction[] prior):
     if (method_name == 'trim' || method_name == 'trim_left' || method_name == 'trim_right'):
         if (op.args.length() != 2):
             throw method_name + ' expects 0 arguments; got ' + (op.args.length() - 2).to_string()
@@ -1941,7 +2095,7 @@ LinearInstruction refine_string_method_signature(LinearInstruction op, string me
             throw 'char_at expects 1 argument; got ' + (op.args.length() - 2).to_string()
         string char_at_index_type = normalize_enum_type_name(normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2])), enum_types)
         if (char_at_index_type != 'int'):
-            throw 'char_at argument 1 requires int; got ' + char_at_index_type
+            throw diagnostic_token_at(value_diagnostic_location(current, prior, op.args[2]), 'char_at argument 1 requires int; got ' + char_at_index_type)
         return refined_value_op(op, 'string', 'managed')
     if (method_name == 'substring'):
         if (op.args.length() != 3 && op.args.length() != 4):
@@ -1950,7 +2104,7 @@ LinearInstruction refine_string_method_signature(LinearInstruction op, string me
         while (substring_arg_index < op.args.length()):
             string substring_bound_type = normalize_enum_type_name(normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[substring_arg_index])), enum_types)
             if (substring_bound_type != 'int'):
-                throw 'substring argument ' + (substring_arg_index - 1).to_string() + ' requires int; got ' + substring_bound_type
+                throw diagnostic_token_at(value_diagnostic_location(current, prior, op.args[substring_arg_index]), 'substring argument ' + (substring_arg_index - 1).to_string() + ' requires int; got ' + substring_bound_type)
             substring_arg_index += 1
         return refined_value_op(op, 'string', 'managed')
     if (method_name == 'replace'):
@@ -1960,7 +2114,7 @@ LinearInstruction refine_string_method_signature(LinearInstruction op, string me
         while (replace_arg_index < op.args.length()):
             string replace_arg_type = normalize_enum_type_name(normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[replace_arg_index])), enum_types)
             if (replace_arg_type != 'string'):
-                throw 'replace argument ' + (replace_arg_index - 1).to_string() + ' requires string; got ' + replace_arg_type
+                throw diagnostic_token_at(value_diagnostic_location(current, prior, op.args[replace_arg_index]), 'replace argument ' + (replace_arg_index - 1).to_string() + ' requires string; got ' + replace_arg_type)
             replace_arg_index += 1
         return refined_value_op(op, 'string', 'managed')
     if (method_name == 'contains' || method_name == 'index_of'):
@@ -1968,7 +2122,7 @@ LinearInstruction refine_string_method_signature(LinearInstruction op, string me
             throw method_name + ' expects 1 argument; got ' + (op.args.length() - 2).to_string()
         string query_needle_type = normalize_enum_type_name(normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2])), enum_types)
         if (query_needle_type != 'string'):
-            throw method_name + ' argument 1 requires string; got ' + query_needle_type
+            throw diagnostic_token_at(value_diagnostic_location(current, prior, op.args[2]), method_name + ' argument 1 requires string; got ' + query_needle_type)
         if (method_name == 'contains'):
             return refined_value_op(op, 'bool', 'plain')
         return refined_value_op(op, 'int', 'plain')
@@ -2023,9 +2177,62 @@ private string validate_native_abs_method_call(LinearInstruction op, string[] te
         throw 'abs method accepts no explicit arguments'
     return validate_native_abs_value_type(op.args[1], 'receiver', temp_types, enum_types)
 
-private LinearInstruction refine_value_instruction(LinearInstruction op, BindingIR[] bindings, FunctionSigIR[] functions, RecordFieldIR[] record_fields, map<string, string> field_types, string[] record_names, EnumTypeIR[] enum_types, string[] temp_types):
+string value_diagnostic_location(LinearInstruction[] current, LinearInstruction[] prior, string temp_name):
+    LinearInstruction value = lookup_instruction_pair(current, prior, temp_name)
+    if (value.kind != 'value'):
+        return ''
+    if (value.args.length() > 1 && (value.detail == 'identifier' || value.detail == 'int' || value.detail == 'num' || value.detail == 'string' || value.detail == 'bool')):
+        return value.args[1]
+    if ((value.detail == 'index' || value.detail == 'array') && !value.args.is_empty()):
+        return value_diagnostic_location(current, prior, value.args[0])
+    if (value.detail == 'field' && value.args.length() > 1):
+        return value_diagnostic_location(current, prior, value.args[1])
+    return ''
+
+private string comparator_type_display(string type_name):
+    if (GENERIC_RECORD_DISPLAY_NAMES.contains(type_name)):
+        return GENERIC_RECORD_DISPLAY_NAMES[type_name]
+    return type_name
+
+private void validate_record_comparator_parameters(LinearInstruction op, string method_name, string record_type, LinearInstruction[] current, LinearInstruction[] prior):
+    for (int i = 0; i < 2; i++):
+        BindingIR binding = ir_parse_binding_decl(op.args[i + 2])
+        string actual = normalize_llvm_type_name(binding.type_name)
+        if (actual != record_type):
+            string location = value_diagnostic_location(current, prior, op.args[1])
+            throw diagnostic_at(location, method_name + ' comparator parameter ' + (i + 1).to_string() + ' requires ' + comparator_type_display(record_type) + '; got ' + comparator_type_display(actual))
+
+private LinearInstruction refine_value_instruction(LinearInstruction op, BindingIR[] bindings, FunctionSigIR[] functions, RecordFieldIR[] record_fields, map<string, string> field_types, string[] record_names, EnumTypeIR[] enum_types, string[] temp_types, LinearInstruction[] current, LinearInstruction[] prior):
     if (op.kind != 'value'):
         return op
+    if (op.args.length() >= 2 && (op.detail == 'call' || op.detail == 'method-call' || op.detail == 'method-call-lambda')):
+        bool named_queue = op.args[0] == 'create_prio_q'
+        bool inline_queue = op.detail == 'method-call-lambda' && op.args[0].starts_with('create_prio_q_')
+        if (inline_queue || (named_queue && !has_matching_ufcs_signature(op, 'create_prio_q', functions, enum_types, temp_types))):
+            string source = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
+            if (source.ends_with('[]') && source != '[]'):
+                string item = array_item_type(source)
+                validate_queue_item('prio_q', item, record_names, value_diagnostic_location(current, prior, op.args[1]))
+                if (named_queue):
+                    return LinearInstruction('value', op.lhs, 'prio_q<' + item + '>', 'owned', 'method-call', clone_instruction_args(op.args))
+    if ((op.detail == 'call' || op.detail == 'method-call') && op.args.length() >= 2 && op.args[0] == 'to_array'):
+        string receiver_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
+        if ((receiver_type == 'set<int>' || receiver_type == 'set<int[]>') && !has_matching_ufcs_signature(op, 'to_array', functions, enum_types, temp_types) && !has_matching_record_constructor_signature(op, 'to_array', record_fields, enum_types, temp_types)):
+            if (op.args.length() != 2):
+                throw receiver_type + ' to_array requires no arguments besides the set'
+            if (receiver_type == 'set<int[]>'):
+                return LinearInstruction('value', op.lhs, 'int[][]', 'owned', 'call', ['int_array_set.to_array', op.args[1]])
+            return LinearInstruction('value', op.lhs, 'int[]', 'owned', 'call', ['int_set.to_array', op.args[1]])
+    if ((op.detail == 'call' || op.detail == 'method-call') && !op.args.is_empty()):
+        string name = op.args[0]
+        if ((name == 'to_hex' || name == 'to_oct') && lookup_function_return_type(functions, name) == 'unknown' && !record_type_exists(record_names, name)):
+            if (op.args.length() != 2):
+                throw name + ' requires exactly one int'
+            string argument_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
+            if (argument_type != 'unknown'):
+                if (argument_type != 'int'):
+                    throw name + ' requires int; got ' + argument_type
+                return LinearInstruction('value', op.lhs, 'string', 'owned', 'call', ['int.' + name, op.args[1]])
     if ((op.detail == 'call' || op.detail == 'method-call') && op.args.length() == 2 && op.args[0] == 'entries'):
         string receiver = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
         if (receiver.starts_with('map<') && !has_matching_ufcs_signature(op, 'entries', functions, enum_types, temp_types)):
@@ -2043,7 +2250,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
         if (environment_type != 'string[]'):
             throw 'run_process_with_environment argument 2 expected string[], actual ' + environment_type
         return refined_value_op(op, 'string[]', 'owned')
-    if (op.detail == 'call' && !op.args.is_empty() && op.args[0] == '__tb_internal_process_capture_timeout'):
+    if (op.detail == 'call' && !op.args.is_empty() && (op.args[0] == '__tb_internal_process_capture_timeout' || op.args[0] == '__tb_internal_process_capture_nul')):
         if (op.args.length() != 3):
             throw 'process capture with timeout expects two arguments'
         string argument_type = normalize_enum_type_name(normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1])), enum_types)
@@ -2100,6 +2307,9 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             if (input_type != 'string'):
                 throw 'run_process_with_input requires string input; got ' + input_type
         return refined_value_op(op, 'string[]', 'owned')
+    if (op.detail == 'call' && !op.args.is_empty() && op.args[0] == '__tb_internal_file_times'):
+        validate_direct_path_classification_call('file_times', op, enum_types, temp_types)
+        return refined_value_op(op, 'int[]', 'owned')
     if (op.detail == 'call' && !op.args.is_empty() && op.args[0] == 'list_dir'):
         validate_direct_list_dir_call(op, enum_types, temp_types)
         return refined_value_op(op, 'string[]', 'owned')
@@ -2136,20 +2346,31 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
     if (op.detail == 'method-call'):
         if (op.args.length() >= 2):
             string method_name = op.args[0]
+            if (method_name == 'floor' || method_name == 'ceil'):
+                if (has_matching_ufcs_signature(op, method_name, functions, enum_types, temp_types)):
+                    FunctionSigIR rounding_method = lookup_function_sig(functions, method_name)
+                    return refined_value_op(op, rounding_method.return_type, refine_ownership_mode(op, rounding_method.return_type))
+                if (has_matching_record_constructor_signature(op, method_name, record_fields, enum_types, temp_types)):
+                    return refined_value_op(op, method_name, refine_ownership_mode(op, method_name))
+                string rounding_receiver = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
+                if (rounding_receiver == 'num'):
+                    if (op.args.length() != 2):
+                        throw method_name + ' expects no arguments'
+                    return refined_value_op(op, 'int', 'plain')
             if (is_string_signature_method(method_name)):
                 string method_receiver_type = normalize_enum_type_name(normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1])), enum_types)
                 if (method_receiver_type == 'string'):
-                    return refine_string_method_signature(op, method_name, enum_types, temp_types)
+                    return refine_string_method_signature(op, method_name, enum_types, temp_types, current, prior)
                 if (method_receiver_type != 'unknown'):
                     if ((method_name == 'char_at' || method_name == 'substring') && !record_type_exists(record_names, method_name) && has_matching_ufcs_signature(op, method_name, functions, enum_types, temp_types)):
                         FunctionSigIR method_sig = lookup_function_sig(functions, method_name)
                         return refined_value_op(op, method_sig.return_type, refine_ownership_mode(op, method_sig.return_type))
-                    throw method_name + ' requires string receiver; got ' + method_receiver_type
+                    throw diagnostic_token_at(value_diagnostic_location(current, prior, op.args[1]), method_name + ' requires string receiver; got ' + method_receiver_type)
             if ((method_name == 'contains' || method_name == 'index_of') && normalize_enum_type_name(normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1])), enum_types) == 'string'):
-                return refine_string_method_signature(op, method_name, enum_types, temp_types)
+                return refine_string_method_signature(op, method_name, enum_types, temp_types, current, prior)
             if (method_name == 'to_string'):
                 string to_string_receiver_type = normalize_enum_type_name(normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1])), enum_types)
-                if (to_string_receiver_type == 'int' || to_string_receiver_type == 'num'):
+                if (to_string_receiver_type == 'int' || to_string_receiver_type == 'num' || !has_matching_ufcs_signature(op, method_name, functions, enum_types, temp_types)):
                     if (op.args.length() != 2):
                         throw 'to_string expects 0 arguments; got ' + (op.args.length() - 2).to_string()
                     return refined_value_op(op, 'string', 'managed')
@@ -2168,17 +2389,17 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                     string last_result_type = array_item_type(last_receiver_type)
                     return refined_value_op(op, last_result_type, refine_ownership_mode(op, last_result_type))
                 if (last_receiver_type.ends_with('[]') && last_method.name == ''):
-                    throw 'array last requires int[], bool[], string[], int[][], bool[][], or string[][]; got ' + last_receiver_type
+                    throw 'array last requires int[], bool[], string[], int[][], bool[][], string[][], Record[], or Record[][]; got ' + last_receiver_type
             if (op.args[0] == 'index_of'):
                 string unsupported_index_of_receiver_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
                 if (unsupported_index_of_receiver_type.ends_with('[]')):
-                    if (unsupported_index_of_receiver_type != 'int[]' && unsupported_index_of_receiver_type != 'bool[]' && unsupported_index_of_receiver_type != 'string[]'):
+                    if (!is_supported_call_array_context_type(unsupported_index_of_receiver_type)):
                         if (lookup_function_return_type(functions, 'index_of') == 'unknown'):
                             if (!record_type_exists(record_names, 'index_of')):
-                                throw 'array index_of requires int[], bool[], or string[]; got ' + unsupported_index_of_receiver_type
+                                throw 'array index_of requires a supported array or grid; got ' + unsupported_index_of_receiver_type
             if (op.args[0] == 'index_of'):
                 string index_of_receiver_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
-                if (index_of_receiver_type == 'int[]' || index_of_receiver_type == 'bool[]' || index_of_receiver_type == 'string[]'):
+                if (is_supported_call_array_context_type(index_of_receiver_type)):
                     string index_of_user_result = lookup_function_return_type(functions, 'index_of')
                     if (index_of_user_result != 'unknown'):
                         return refined_value_op(op, index_of_user_result, refine_ownership_mode(op, index_of_user_result))
@@ -2186,6 +2407,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                         return refined_value_op(op, 'index_of', refine_ownership_mode(op, 'index_of'))
                     if (op.args.length() != 3):
                         throw 'array index_of requires exactly one needle argument'
+                    validate_array_search_fields(index_of_receiver_type, record_fields)
                     string index_of_expected_type = array_item_type(index_of_receiver_type)
                     string index_of_actual_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
                     if (index_of_actual_type != index_of_expected_type):
@@ -2193,30 +2415,23 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                     return refined_value_op(op, 'int', 'plain')
             if (op.args[0] == 'sort'):
                 string sort_receiver_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
-                if (sort_receiver_type == 'int[]'):
-                    if (op.args.length() == 2):
-                        return refined_value_op(op, 'int[]', 'borrowed')
+                bool user_bool_sort = sort_receiver_type == 'bool[]' && (lookup_function_return_type(functions, 'sort') != 'unknown' || record_type_exists(record_names, 'sort'))
+                if (!user_bool_sort && (sort_receiver_type == 'int[]' || sort_receiver_type == 'string[]' || sort_receiver_type == 'bool[]')):
+                    if (op.args.length() > 3):
+                        throw sort_receiver_type + ' sort accepts zero or one comparator'
+                    return refined_value_op(op, sort_receiver_type, 'borrowed')
+                if (sort_receiver_type.ends_with('[][]') && is_array_copy_type(sort_receiver_type, record_names) && !has_matching_ufcs_signature(op, 'sort', functions, enum_types, temp_types)):
                     if (op.args.length() != 3):
-                        throw 'int[] sort accepts zero or one comparator'
-                    return refined_value_op(op, 'int[]', 'borrowed')
-                if (sort_receiver_type == 'string[]'):
-                    if (op.args.length() != 2):
-                        throw 'string[] sort takes no arguments'
-                    return refined_value_op(op, 'string[]', 'borrowed')
-                if (sort_receiver_type == 'bool[]'):
-                    bool has_user_sort = lookup_function_return_type(functions, 'sort') != 'unknown' || record_type_exists(record_names, 'sort')
-                    if (!has_user_sort):
-                        if (op.args.length() != 2):
-                            throw 'bool[] sort takes no arguments'
-                        return refined_value_op(op, 'bool[]', 'borrowed')
+                        throw 'row sort requires exactly one comparator'
+                    return refined_value_op(op, sort_receiver_type, 'borrowed')
     if (op.detail == 'method-call' && op.args.length() >= 2):
         string query_method_name = op.args[0]
         if (query_method_name == 'length' || query_method_name == 'is_empty' || query_method_name == 'index_of' || query_method_name == 'hash'):
             string query_base_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
-            if (query_method_name == 'length' && is_native_prio_q_query_type(query_base_type)):
+            if ((query_method_name == 'length' && is_native_prio_q_query_type(query_base_type)) || query_base_type.starts_with('queue<')):
                 if (has_matching_ufcs_signature(op, query_method_name, functions, enum_types, temp_types)):
-                    FunctionSigIR length_sig = lookup_function_sig(functions, query_method_name)
-                    return refined_value_op(op, length_sig.return_type, refine_ownership_mode(op, length_sig.return_type))
+                    FunctionSigIR query_sig = lookup_function_sig(functions, query_method_name)
+                    return refined_value_op(op, query_sig.return_type, refine_ownership_mode(op, query_sig.return_type))
             validate_native_zero_argument_query_arity(op, query_method_name, query_base_type)
             string query_result_type = infer_method_call_type_cached(query_method_name, query_base_type, functions, TYPE_IR_FUNCTION_TYPE_CACHE_NAMES, TYPE_IR_FUNCTION_TYPE_CACHE_VALUES)
             return refined_value_op(op, query_result_type, refine_ownership_mode(op, query_result_type))
@@ -2421,15 +2636,18 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
         if (true_type == 'int' || true_type == 'bool' || true_type == 'num'):
             ownership_mode = 'plain'
         return refined_value_op(op, true_type, ownership_mode)
-    if (op.detail == 'bool-grid-snapshot-copy'):
-        if (op.args.length() != 1 || normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[0])) != 'bool[][]'):
-            throw 'invalid internal bool[][] callback snapshot copy'
-        return refined_value_op(op, 'bool[][]', 'owned')
+    if (op.detail == 'callback-snapshot-copy'):
+        if (op.args.length() != 1):
+            throw 'callback snapshot copy expects one value'
+        string snapshot = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[0]))
+        if (snapshot == 'bool[][]' || is_native_record_array_query_type(snapshot) || (snapshot.starts_with('set<') && record_type_exists(record_names, set_item_type(snapshot)))):
+            return refined_value_op(op, snapshot, 'owned')
+        throw 'invalid internal callback snapshot copy: ' + snapshot
     if (op.detail == 'indexed-row-snapshot-copy'):
         if (op.args.length() != 1):
             throw 'indexed row snapshot copy expects one value'
         string row_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[0]))
-        if (row_type != 'int[]' && row_type != 'bool[]'):
+        if (row_type != 'int[]' && row_type != 'bool[]' && row_type != 'string[]'):
             throw 'invalid internal indexed row snapshot copy: ' + row_type
         return refined_value_op(op, row_type, 'owned')
     if (op.detail == 'call'):
@@ -2449,14 +2667,14 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                 string to_int_argument_type = normalize_enum_type_name(normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1])), enum_types)
                 if (to_int_argument_type != '' && to_int_argument_type != 'unknown' && to_int_argument_type != 'string'):
                     throw 'to_int requires a string argument, got: ' + to_int_argument_type
-        if (op.args[0] == 'to_string'):
+        if (op.args[0] == 'to_string' && !has_matching_direct_signature(op, lookup_function_sig(functions, 'to_string'), enum_types, temp_types)):
             validate_direct_to_string_call(op)
         if (op.args[0] == 'random_bits' && lookup_function_return_type(functions, op.args[0]) == 'unknown' && record_type_exists(record_names, op.args[0])):
             return refined_value_op(op, op.args[0], refine_ownership_mode(op, op.args[0]))
         if (op.args[0] == 'substring' && lookup_function_return_type(functions, op.args[0]) == 'unknown' && record_type_exists(record_names, op.args[0])):
             return refined_value_op(op, op.args[0], refine_ownership_mode(op, op.args[0]))
         if (op.args[0] == 'substring' && lookup_function_return_type(functions, op.args[0]) == 'unknown' && !record_type_exists(record_names, op.args[0])):
-            validate_direct_substring_call(op, enum_types, temp_types)
+            validate_direct_substring_call(op, enum_types, temp_types, current, prior)
         if (is_direct_trim_builtin(op.args[0]) && lookup_function_return_type(functions, op.args[0]) == 'unknown' && record_type_exists(record_names, op.args[0])):
             return refined_value_op(op, op.args[0], refine_ownership_mode(op, op.args[0]))
         if (is_direct_trim_builtin(op.args[0]) && lookup_function_return_type(functions, op.args[0]) == 'unknown' && !record_type_exists(record_names, op.args[0])):
@@ -2469,7 +2687,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                 return refined_value_op(op, op.args[0], refine_ownership_mode(op, op.args[0]))
             split_calls_user_function = has_matching_ufcs_signature(op, 'split', functions, enum_types, temp_types)
             if (!split_calls_user_function && !split_calls_record_constructor):
-                validate_direct_split_call(op, enum_types, temp_types)
+                validate_direct_split_call(op, enum_types, temp_types, current, prior)
         string result_type = infer_call_type_cached(op.args[0], functions, TYPE_IR_FUNCTION_TYPE_CACHE_NAMES, TYPE_IR_FUNCTION_TYPE_CACHE_VALUES)
         if (split_calls_user_function):
             result_type = lookup_function_return_type(functions, op.args[0])
@@ -2513,7 +2731,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                         string last_result_type = array_item_type(last_array_type)
                         return refined_value_op(op, last_result_type, refine_ownership_mode(op, last_result_type))
                     if (last_function.name == '' && !record_type_exists(record_names, 'last')):
-                        throw 'last requires string, int[], bool[], string[], int[][], bool[][], or string[][]; got ' + last_array_type
+                        throw 'last requires string, int[], bool[], string[], int[][], bool[][], string[][], Record[], or Record[][]; got ' + last_array_type
         if (op.args[0] == 'pop' && op.args.length() >= 2):
             string pop_receiver_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
             if (is_native_prio_q_query_type(pop_receiver_type)):
@@ -2538,14 +2756,13 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                     if (peek_result_type == 'int'):
                         return refined_value_op(op, peek_result_type, 'plain')
                     return refined_value_op(op, peek_result_type, 'owned')
-        if (result_type == 'unknown' && op.args[0] == 'clear' && lookup_function_return_type(functions, 'clear') == 'unknown' && !record_type_exists(record_names, 'clear')):
+        if ((op.args[0] == 'clear' || op.args[0] == 'reverse') && lookup_function_return_type(functions, op.args[0]) == 'unknown' && !record_type_exists(record_names, op.args[0])):
             if (op.args.length() != 2):
-                throw 'clear requires exactly one array argument'
-            string clear_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
-            if (clear_type == 'bool[]' || clear_type == 'string[]' || clear_type == 'int[][]' || clear_type == 'bool[][]' || clear_type == 'string[][]'):
-                result_type = 'void'
-            else:
-                throw 'clear requires bool[], string[], int[][], bool[][], or string[][]; got ' + clear_type
+                throw op.args[0] + ' requires exactly one array argument'
+            string array_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
+            if (!is_array_copy_type(array_type, record_names)):
+                throw op.args[0] + ' requires an array; got ' + array_type
+            return refined_value_op(op, 'void', 'plain')
         if (op.args[0] == 'pop' && lookup_function_return_type(functions, 'pop') == 'unknown' && !record_type_exists(record_names, 'pop')):
             if (op.args.length() != 2):
                 throw 'pop requires exactly one array argument'
@@ -2559,17 +2776,17 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             if (pop_type == 'string[]'):
                 result_type = 'string'
                 return refined_value_op(op, result_type, refine_ownership_mode(op, result_type))
-            if (pop_type == 'int[][]' || pop_type == 'bool[][]' || pop_type == 'string[][]'):
+            if (is_native_record_array_query_type(pop_type) || pop_type == 'int[][]' || pop_type == 'bool[][]' || pop_type == 'string[][]'):
                 result_type = array_item_type(pop_type)
                 return refined_value_op(op, result_type, 'owned')
-            throw 'pop requires int[], bool[], string[], int[][], bool[][], string[][], or prio_q<T>; got ' + pop_type
+            throw 'pop requires int[], bool[], string[], int[][], bool[][], string[][], Record[], Record[][], or prio_q<T>; got ' + pop_type
         if (op.args[0] == 'push' && result_type == 'unknown' && lookup_function_return_type(functions, 'push') == 'unknown' && !record_type_exists(record_names, 'push')):
             if (op.args.length() != 3):
                 throw 'push requires an array and one value'
             string push_array_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
             bool supported_push_array = push_array_type == 'int[]' || push_array_type == 'bool[]' || push_array_type == 'string[]' || push_array_type == 'int[][]' || push_array_type == 'bool[][]' || push_array_type == 'string[][]'
             if (!supported_push_array && push_array_type.ends_with('[]')):
-                string record_item_type = array_item_type(push_array_type)
+                string record_item_type = record_array_leaf(push_array_type)
                 if (record_type_exists(record_names, record_item_type)):
                     supported_push_array = true
             if (!supported_push_array):
@@ -2583,8 +2800,8 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             if (op.args.length() != 4):
                 throw 'insert requires an array, index, and value'
             string insert_array_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
-            if (insert_array_type != 'int[]' && insert_array_type != 'bool[]' && insert_array_type != 'string[]'):
-                throw 'insert requires int[], bool[], or string[]; got ' + insert_array_type
+            if (insert_array_type != 'int[]' && insert_array_type != 'bool[]' && insert_array_type != 'string[]' && !is_primitive_grid(insert_array_type) && !is_native_record_array_query_type(insert_array_type)):
+                throw 'insert requires a supported array or grid; got ' + insert_array_type
             string insert_index_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
             string insert_value_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[3]))
             string insert_item_type = array_item_type(insert_array_type)
@@ -2599,8 +2816,8 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             if (op.args.length() != 3):
                 throw 'remove_at requires an array and exactly one index'
             string remove_array_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
-            if (remove_array_type != 'int[]' && remove_array_type != 'bool[]' && remove_array_type != 'string[]'):
-                throw 'remove_at requires int[], bool[], or string[]; got ' + remove_array_type
+            if (!is_array_copy_type(remove_array_type, record_names)):
+                throw 'remove_at requires an array; got ' + remove_array_type
             string remove_index_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
             if (remove_index_type != 'int'):
                 throw 'remove_at requires an int index; got ' + remove_index_type
@@ -2620,8 +2837,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                     throw 'fill requires exactly an array and a value'
                 string fill_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
                 string value_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
-                if (!((fill_type == 'int[]' && value_type == 'int') || (fill_type == 'bool[]' && value_type == 'bool') || (fill_type == 'string[]' && value_type == 'string') || (fill_type == 'int[][]' && value_type == 'int[]') || (fill_type == 'bool[][]' && value_type == 'bool[]') || (fill_type == 'string[][]' && value_type == 'string[]'))):
-                    throw 'fill requires int[] with int, bool[] with bool, string[] with string, int[][] with int[], bool[][] with bool[], or string[][] with string[]; got ' + fill_type + ' and ' + value_type
+                validate_array_fill(fill_type, value_type)
                 result_type = 'void'
         if (op.args[0] == 'sum' && op.args.length() >= 2):
             string sum_arg_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
@@ -2648,9 +2864,10 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                     if (receiver_type.starts_with('map<')):
                         validate_native_map_contains(op, receiver_type, enum_types, temp_types)
                         result_type = 'bool'
-                    if (is_native_array_contains_receiver_type(receiver_type)):
+                    if (is_supported_call_array_context_type(receiver_type)):
                         validate_native_array_contains_arity(op)
                         validate_array_contains_needle_type(receiver_type, lookup_temp_type_slot(temp_types, op.args[2]), enum_types)
+                        validate_array_search_fields(receiver_type, record_fields)
                         result_type = 'bool'
                     if (is_native_set_query_type(receiver_type)):
                         validate_native_set_contains(op, receiver_type, enum_types, temp_types)
@@ -2660,14 +2877,15 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                 if (op.args.length() != 3):
                     throw 'array index_of requires an array and exactly one needle argument'
                 string index_of_array_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
-                if (index_of_array_type == 'int[]' || index_of_array_type == 'bool[]' || index_of_array_type == 'string[]'):
+                if (is_supported_call_array_context_type(index_of_array_type)):
+                    validate_array_search_fields(index_of_array_type, record_fields)
                     string index_of_expected_type = array_item_type(index_of_array_type)
                     string index_of_actual_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
                     if (index_of_actual_type != index_of_expected_type):
                         throw 'array index_of requires ' + index_of_expected_type + '; got ' + index_of_actual_type
                     result_type = 'int'
                 else:
-                    throw 'array index_of requires int[], bool[], or string[]; got ' + index_of_array_type
+                    throw 'array index_of requires a supported array or grid; got ' + index_of_array_type
         if (op.args[0] == 'min' || op.args[0] == 'max'):
             bool direct_builtin_minmax = result_type == 'unknown' && lookup_function_return_type(functions, op.args[0]) == 'unknown' && !record_type_exists(record_names, op.args[0])
             if (op.args.length() == 3):
@@ -2693,7 +2911,11 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             string integer_value = integer_enum_value(enum_types, base_type, op.args[0])
             if (integer_value == ''):
                 throw 'unknown integer enum member: ' + base_type + '.' + op.args[0]
-            return LinearInstruction('value', op.lhs, 'int', 'plain', 'int', [integer_value])
+            string[] args = [integer_value]
+            string location = value_diagnostic_location(current, prior, op.args[1])
+            if (location != ''):
+                args.push(location)
+            return LinearInstruction('value', op.lhs, 'int', 'plain', 'int', args)
         if (could_be_named_type(base_type) && enum_name_exists(enum_types, base_type)):
             if (!enum_has_value(enum_types, base_type, op.args[0])):
                 throw 'unknown enum member: ' + base_type + '.' + op.args[0]
@@ -2727,15 +2949,51 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                 FunctionSigIR join_method_sig = lookup_function_sig(functions, method_name)
                 return refined_value_op(op, join_method_sig.return_type, refine_ownership_mode(op, join_method_sig.return_type))
             return refine_string_array_join(op, base_type, enum_types, temp_types)
+        if (method_name == 'clear' && is_native_record_array_query_type(normalize_llvm_type_name(base_type)) && lookup_function_return_type(functions, 'clear') == 'unknown'):
+            if (op.args.length() != 2):
+                throw 'record array clear requires no arguments'
+            return refined_value_op(op, 'void', 'plain')
         if (method_name == 'clear' && normalize_llvm_type_name(base_type) == 'bool[]' && lookup_function_return_type(functions, 'clear') == 'unknown'):
             if (op.args.length() != 2):
                 throw 'bool[] clear requires no arguments'
             return refined_value_op(op, 'void', 'plain')
         string normalized_base_type = normalize_llvm_type_name(base_type)
+        if ((normalized_base_type.starts_with('queue<') || normalized_base_type.starts_with('prio_q<')) && !has_matching_ufcs_signature(op, method_name, functions, enum_types, temp_types)):
+            bool fifo = normalized_base_type.starts_with('queue<')
+            string item_type = fifo ? fifo_item_type(normalized_base_type) : prio_q_item_type(normalized_base_type)
+            string kind = fifo ? 'queue' : 'prio_q'
+            if (method_name == 'push'):
+                if (op.args.length() != 3):
+                    throw diagnostic_at(value_diagnostic_location(current, prior, op.args[1]), kind + ' push requires exactly one item')
+                string actual = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
+                if (actual != item_type):
+                    string location = value_diagnostic_location(current, prior, op.args[2])
+                    if (location == ''):
+                        location = value_diagnostic_location(current, prior, op.args[1])
+                    throw diagnostic_at(location, kind + ' push requires ' + item_type + '; got ' + actual)
+                return refined_value_op(op, 'int', 'plain')
+            if (fifo && method_name == 'pop_left'):
+                if (op.args.length() != 2):
+                    throw 'queue pop_left takes no arguments'
+                return refined_value_op(op, item_type, item_type == 'int' ? 'plain' : 'owned')
         if (method_name == '__tb_grid_key_at' && map_key_type(normalized_base_type) == 'int[][]'):
             if (op.args.length() != 3 || normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2])) != 'int'):
                 throw 'grid map key index must be an int'
             return refined_value_op(op, 'int[][]', 'owned')
+        if (method_name == 'get_or_insert' && normalized_base_type.starts_with('map<')):
+            if (has_matching_ufcs_signature(op, method_name, functions, enum_types, temp_types)):
+                FunctionSigIR insert_sig = lookup_function_sig(functions, method_name)
+                return refined_value_op(op, insert_sig.return_type, refine_ownership_mode(op, insert_sig.return_type))
+            if (op.args.length() != 4):
+                throw diagnostic_at(value_diagnostic_location(current, prior, op.args[1]), 'map.get_or_insert expects a key and a default value')
+            string key_error = index_type_error(normalized_base_type, lookup_temp_type_slot(temp_types, op.args[2]))
+            if (key_error != ''):
+                throw diagnostic_at(value_diagnostic_location(current, prior, op.args[1]), key_error)
+            string expected = normalize_llvm_type_name(map_value_type(normalized_base_type))
+            string actual = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[3]))
+            if (expected != actual):
+                throw diagnostic_at(value_diagnostic_location(current, prior, op.args[1]), 'map.get_or_insert default requires ' + expected + '; got ' + actual)
+            return refined_value_op(op, expected, 'borrowed')
         if (method_name == 'int_keys' && is_native_int_key_map_type(normalized_base_type)):
             if (has_matching_ufcs_signature(op, method_name, functions, enum_types, temp_types)):
                 FunctionSigIR keys_sig = lookup_function_sig(functions, method_name)
@@ -2755,12 +3013,12 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             return refined_value_op(op, peek_result_type, 'owned')
         if (method_name == 'slice' && (normalized_base_type == 'bool[]' || normalized_base_type == 'int[]' || normalized_base_type == 'string[]') && lookup_function_return_type(functions, method_name) == 'unknown'):
             throw 'array slice methods are not supported; use values[start:end]'
-        if (method_name == 'reverse' && normalized_base_type.ends_with('[]') && record_type_exists(record_names, array_item_type(normalized_base_type)) && lookup_function_return_type(functions, method_name) == 'unknown'):
+        if (method_name == 'reverse' && (is_supported_call_array_type(normalized_base_type) || (normalized_base_type.ends_with('[]') && record_type_exists(record_names, record_array_leaf(normalized_base_type)))) && lookup_function_return_type(functions, method_name) == 'unknown'):
             if (op.args.length() != 2):
-                throw 'record array reverse takes no arguments'
+                throw 'array reverse takes no arguments'
             return refined_value_op(op, 'void', 'plain')
         if (method_name == 'to_int' && normalized_base_type != 'string' && normalized_base_type != 'unknown' && lookup_function_return_type(functions, method_name) == 'unknown' && !record_type_exists(record_names, method_name)):
-            throw 'to_int requires a string receiver, got: ' + normalized_base_type
+            throw diagnostic_at(value_diagnostic_location(current, prior, op.args[1]), 'to_int requires a string receiver, got: ' + normalized_base_type)
         if (method_name == 'to_int' && normalized_base_type == 'string'):
             if (op.args.length() != 2):
                 throw 'to_int expects no arguments'
@@ -2769,21 +3027,21 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             if (lookup_function_return_type(functions, method_name) == 'unknown'):
                 if (!record_type_exists(record_names, method_name)):
                     if (normalized_base_type != 'string'):
-                        throw 'to_num requires string receiver; got ' + normalized_base_type
+                        throw diagnostic_token_at(value_diagnostic_location(current, prior, op.args[1]), 'to_num requires string receiver; got ' + normalized_base_type)
                     if (op.args.length() != 2):
                         throw 'to_num expects no arguments'
                     return refined_value_op(op, 'num', 'plain')
         if (method_name == 'push' && normalized_base_type.ends_with('[]')):
             string push_item_type = array_item_type(normalized_base_type)
             bool supported_push_type = push_item_type == 'int' || push_item_type == 'bool' || push_item_type == 'string' || push_item_type == 'int[]' || push_item_type == 'bool[]' || push_item_type == 'string[]'
-            if (!supported_push_type && record_name_from_type(push_item_type) != ''):
-                supported_push_type = record_type_exists(record_names, push_item_type)
+            if (!supported_push_type):
+                supported_push_type = record_type_exists(record_names, record_array_leaf(normalized_base_type))
             if (supported_push_type):
                 if (op.args.length() != 3):
                     throw 'array push requires exactly one value'
                 string push_value_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
                 if (push_value_type != push_item_type):
-                    throw 'array push requires ' + push_item_type + '; got ' + push_value_type
+                    throw diagnostic_at(value_diagnostic_location(current, prior, op.args[1]), 'array push requires ' + push_item_type + '; got ' + push_value_type)
                 return refined_value_op(op, 'int', 'plain')
         if ((method_name == 'insert' || method_name == 'remove_at') && normalized_base_type == 'int[]'):
             if (method_name == 'insert'):
@@ -2800,6 +3058,23 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             if (remove_index_type != 'int'):
                 throw 'int[] remove_at requires an int index; got ' + remove_index_type
             return refined_value_op(op, 'int', 'plain')
+        if (method_name == 'insert' && (is_native_record_array_query_type(normalized_base_type) || is_primitive_grid(normalized_base_type)) && lookup_function_return_type(functions, method_name) == 'unknown'):
+            if (op.args.length() != 4):
+                throw 'array insert requires an index and a value'
+            string index_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
+            string value_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[3]))
+            if (index_type != 'int'):
+                throw 'insert requires an int index; got ' + index_type
+            if (value_type != array_item_type(normalized_base_type)):
+                throw 'insert requires ' + array_item_type(normalized_base_type) + ' value; got ' + value_type
+            return refined_value_op(op, 'void', 'plain')
+        if (method_name == 'remove_at' && (is_native_record_array_query_type(normalized_base_type) || is_primitive_grid(normalized_base_type)) && lookup_function_return_type(functions, method_name) == 'unknown'):
+            if (op.args.length() != 3):
+                throw 'array remove_at requires exactly one index'
+            string index_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
+            if (index_type != 'int'):
+                throw 'array remove_at requires an int index; got ' + index_type
+            return refined_value_op(op, array_item_type(normalized_base_type), 'owned')
         if (method_name == 'remove_at' && normalize_llvm_type_name(base_type) == 'string[]' && lookup_function_return_type(functions, 'remove_at') == 'unknown'):
             if (op.args.length() != 3):
                 throw 'string[] remove_at requires exactly one index'
@@ -2832,7 +3107,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             return refined_value_op(op, 'bool', 'plain')
         if (method_name == 'pop'):
             string pop_type = normalize_llvm_type_name(base_type)
-            if ((pop_type == 'int[][]' || pop_type == 'bool[][]' || pop_type == 'string[][]') && lookup_function_return_type(functions, 'pop') == 'unknown'):
+            if ((is_native_record_array_query_type(pop_type) || pop_type == 'int[][]' || pop_type == 'bool[][]' || pop_type == 'string[][]') && lookup_function_return_type(functions, 'pop') == 'unknown'):
                 if (op.args.length() != 2):
                     throw 'pop requires exactly one array receiver'
                 return refined_value_op(op, array_item_type(pop_type), 'owned')
@@ -2855,8 +3130,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                     throw 'fill requires exactly one value'
                 string fill_type = normalize_llvm_type_name(base_type)
                 string value_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
-                if (!((fill_type == 'int[]' && value_type == 'int') || (fill_type == 'bool[]' && value_type == 'bool') || (fill_type == 'string[]' && value_type == 'string') || (fill_type == 'int[][]' && value_type == 'int[]') || (fill_type == 'bool[][]' && value_type == 'bool[]') || (fill_type == 'string[][]' && value_type == 'string[]'))):
-                    throw 'fill requires int[] with int, bool[] with bool, string[] with string, int[][] with int[], bool[][] with bool[], or string[][] with string[]; got ' + fill_type + ' and ' + value_type
+                validate_array_fill(fill_type, value_type)
                 return LinearInstruction(op.kind.substring(0), op.lhs.substring(0), 'void', 'plain', 'call', ['fill', op.args[1], op.args[2]])
         if (method_name == 'copy'):
             if (lookup_function_return_type(functions, 'copy') == 'unknown' && !record_type_exists(record_names, 'copy')):
@@ -2884,7 +3158,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             string minmax_result_type = refine_ufcs_minmax_result_type(op, functions, enum_types, temp_types)
             if (minmax_result_type != ''):
                 return refined_value_op(op, minmax_result_type, refine_ownership_mode(op, minmax_result_type))
-        if (method_name == 'submit' && base_type == 'thread_pool' && (op.args.length() == 3 || op.args.length() == 4 || op.args.length() == 5)):
+        if (method_name == 'submit' && base_type == 'thread_pool' && op.args.length() >= 3 && op.args.length() <= 6):
             string future_type = thread_pool_submit_result_type(functions, op.args[2], op.args.length() - 3)
             if (op.args.length() == 4):
                 FunctionSigIR worker_sig = lookup_function_sig(functions, op.args[2])
@@ -2892,9 +3166,9 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                 string actual_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[3]))
                 if (expected_type != actual_type):
                     throw 'thread_pool.submit argument for ' + source_name_for_function_sig(functions, op.args[2]) + ' requires ' + expected_type + '; got ' + actual_type
-            if (op.args.length() == 5):
+            if (op.args.length() >= 5):
                 FunctionSigIR worker_sig = lookup_function_sig(functions, op.args[2])
-                for (int argument_index = 0; argument_index < 2; argument_index += 1):
+                for (int argument_index = 0; argument_index < op.args.length() - 3; argument_index += 1):
                     string expected_type = normalize_llvm_type_name(worker_sig.param_types[argument_index])
                     string actual_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[argument_index + 3]))
                     if (expected_type != actual_type):
@@ -2905,9 +3179,10 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             if (has_matching_ufcs_signature(op, method_name, functions, enum_types, temp_types)):
                 FunctionSigIR contains_method_sig = lookup_function_sig(functions, method_name)
                 return refined_value_op(op, contains_method_sig.return_type, refine_ownership_mode(op, contains_method_sig.return_type))
-            if (is_native_array_contains_receiver_type(contains_receiver_type)):
+            if (is_supported_call_array_context_type(contains_receiver_type)):
                 validate_native_array_contains_arity(op)
                 validate_array_contains_needle_type(contains_receiver_type, lookup_temp_type_slot(temp_types, op.args[2]), enum_types)
+                validate_array_search_fields(contains_receiver_type, record_fields)
                 return refined_value_op(op, 'bool', 'plain')
             if (contains_receiver_type.starts_with('map<')):
                 validate_native_map_contains(op, contains_receiver_type, enum_types, temp_types)
@@ -2917,7 +3192,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                 return refined_value_op(op, 'bool', 'plain')
             string result_type = infer_method_call_type_cached(method_name, base_type, functions, TYPE_IR_FUNCTION_TYPE_CACHE_NAMES, TYPE_IR_FUNCTION_TYPE_CACHE_VALUES)
             return refined_value_op(op, result_type, refine_ownership_mode(op, result_type))
-        if (method_name == 'add' && normalize_llvm_type_name(base_type) == 'set<string>'):
+        if (method_name == 'add' && (normalize_llvm_type_name(base_type) == 'set<string>' || normalize_llvm_type_name(base_type) == 'set<int[]>')):
             if (has_matching_ufcs_signature(op, method_name, functions, enum_types, temp_types)):
                 FunctionSigIR add_method_sig = lookup_function_sig(functions, method_name)
                 return refined_value_op(op, add_method_sig.return_type, refine_ownership_mode(op, add_method_sig.return_type))
@@ -2965,7 +3240,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                 if (predicate_receiver_type != 'unknown' && has_matching_ufcs_signature(op, method_name, functions, enum_types, temp_types)):
                     FunctionSigIR predicate_method_sig = lookup_function_sig(functions, method_name)
                     return refined_value_op(op, predicate_method_sig.return_type, refine_ownership_mode(op, predicate_method_sig.return_type))
-                throw method_name + ' requires string receiver; got ' + predicate_receiver_type
+                throw diagnostic_token_at(value_diagnostic_location(current, prior, op.args[1]), method_name + ' requires string receiver; got ' + predicate_receiver_type)
             int expected_arity = 2
             if (method_name == 'starts_with' || method_name == 'ends_with'):
                 expected_arity = 3
@@ -2976,11 +3251,11 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             if (method_name == 'starts_with' || method_name == 'ends_with' || method_name == 'starts_with_at'):
                 string prefix_type = normalize_enum_type_name(normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2])), enum_types)
                 if (prefix_type != 'string'):
-                    throw method_name + ' argument 1 requires string; got ' + prefix_type
+                    throw diagnostic_token_at(value_diagnostic_location(current, prior, op.args[2]), method_name + ' argument 1 requires string; got ' + prefix_type)
             if (method_name == 'starts_with_at'):
                 string index_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[3]))
                 if (index_type != 'int'):
-                    throw 'starts_with_at argument 2 requires int; got ' + index_type
+                    throw diagnostic_token_at(value_diagnostic_location(current, prior, op.args[3]), 'starts_with_at argument 2 requires int; got ' + index_type)
             return refined_value_op(op, 'bool', 'plain')
         if (method_name == 'char_at' || method_name == 'replace' || method_name == 'trim' || method_name == 'trim_left' || method_name == 'trim_right' || method_name == 'substring' || method_name == 'to_string'):
             return refined_value_op(op, 'string', 'managed')
@@ -2998,13 +3273,15 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                 return refined_value_op(op, 'int[][]', 'owned')
             if (op.args[0] == 'create_prio_q_int_desc' && base_type == 'int[]'):
                 return refined_value_op(op, 'prio_q<int>', 'owned')
-            if (op.args[0] == 'create_prio_q_record_field_desc' && base_type.ends_with('[]') && record_name_from_type(array_item_type(base_type)) != ''):
+            if ((op.args[0] == 'create_prio_q_record_field_asc' || op.args[0] == 'create_prio_q_record_field_desc') && base_type.ends_with('[]') && record_name_from_type(array_item_type(base_type)) != ''):
+                validate_record_comparator_parameters(op, 'create_prio_q', array_item_type(normalize_llvm_type_name(base_type)), current, prior)
                 return refined_value_op(op, 'prio_q<' + array_item_type(base_type) + '>', 'owned')
             if (op.args[0] == 'sort_int_desc' && base_type == 'int[]'):
                 return refined_value_op(op, 'int[]', 'borrowed')
             if (op.args[0] == 'sort_int_asc' && base_type == 'int[]'):
                 return refined_value_op(op, 'int[]', 'borrowed')
             if ((op.args[0] == 'sort_record_field_asc' || op.args[0] == 'sort_record_field_desc') && base_type.ends_with('[]') && record_name_from_type(array_item_type(base_type)) != ''):
+                validate_record_comparator_parameters(op, 'sort', array_item_type(normalize_llvm_type_name(base_type)), current, prior)
                 return refined_value_op(op, base_type, 'borrowed')
             if (op.args[0] == 'map_to_parse_point' && base_type == 'string[]'):
                 return refined_value_op(op, 'Point[]', 'owned')
@@ -3043,8 +3320,8 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                 if (flat_map_callback.name == '' || flat_map_callback.param_types.length() != 1 || normalize_llvm_type_name(flat_map_callback.param_types[0]) != 'int'):
                     throw 'int[] flat_map expression callback must take one int parameter'
                 string flat_map_return_type = normalize_llvm_type_name(flat_map_callback.return_type)
-                if (flat_map_return_type != 'int[]' && flat_map_return_type != 'string[]'):
-                    throw 'int[] flat_map expression must return int[] or string[]; got ' + flat_map_return_type
+                if (flat_map_return_type != 'int[]' && flat_map_return_type != 'string[]' && flat_map_return_type != 'bool[]'):
+                    throw 'int[] flat_map expression must return int[], string[] or bool[]; got ' + flat_map_return_type
                 return refined_value_op(op, flat_map_return_type, 'owned')
             if (op.args[0] == 'flat_map_int_expr_captured'):
                 if (op.args.length() < 5):
@@ -3068,8 +3345,8 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                         throw 'int[] flat_map callback capture must have type ' + capture_type + '; got ' + parameter_type
                     capture_index += 1
                 string flat_map_return_type = normalize_llvm_type_name(flat_map_callback.return_type)
-                if (flat_map_return_type != 'int[]' && flat_map_return_type != 'string[]'):
-                    throw 'int[] flat_map expression must return int[] or string[]; got ' + flat_map_return_type
+                if (flat_map_return_type != 'int[]' && flat_map_return_type != 'string[]' && flat_map_return_type != 'bool[]'):
+                    throw 'int[] flat_map expression must return int[], string[] or bool[]; got ' + flat_map_return_type
                 return refined_value_op(op, flat_map_return_type, 'owned')
             if (op.args[0] == 'flat_map_string_expr'):
                 if (op.args.length() != 4):
@@ -3125,9 +3402,9 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                 if (flat_map_callback.name == '' || flat_map_callback.param_types.length() != 1 || normalize_llvm_type_name(flat_map_callback.param_types[0]) != 'string'):
                     throw 'string[] flat_map int callback must have signature int[](string)'
                 string flat_map_return_type = normalize_llvm_type_name(flat_map_callback.return_type)
-                if (flat_map_return_type != 'int[]'):
-                    throw 'string[] flat_map int expression must return int[]; got ' + flat_map_return_type
-                return refined_value_op(op, 'int[]', 'owned')
+                if (flat_map_return_type != 'int[]' && flat_map_return_type != 'bool[]'):
+                    throw 'string[] flat_map expression must return int[] or bool[]; got ' + flat_map_return_type
+                return refined_value_op(op, flat_map_return_type, 'owned')
             if (op.args[0] == 'flat_map_string_int_expr_captured'):
                 if (op.args.length() < 5):
                     throw 'string[] flat_map int expression has invalid captured IR arity'
@@ -3150,9 +3427,9 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
                         throw 'string[] flat_map callback capture must have type ' + capture_type + '; got ' + parameter_type
                     capture_index += 1
                 string flat_map_return_type = normalize_llvm_type_name(flat_map_callback.return_type)
-                if (flat_map_return_type != 'int[]'):
-                    throw 'string[] flat_map int expression must return int[]; got ' + flat_map_return_type
-                return refined_value_op(op, 'int[]', 'owned')
+                if (flat_map_return_type != 'int[]' && flat_map_return_type != 'bool[]'):
+                    throw 'string[] flat_map expression must return int[] or bool[]; got ' + flat_map_return_type
+                return refined_value_op(op, flat_map_return_type, 'owned')
         if (op.args.length() >= 3):
             BindingIR binding = ir_parse_binding_decl(op.args[2])
             if (op.args[0] == 'map' && base_type == 'int[]' && binding.type_name == 'int'):
@@ -3163,7 +3440,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             return op
         string index_type = lookup_temp_type_slot(temp_types, op.args[1])
         string target_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[0]))
-        if (is_supported_array_key_map_type(target_type)):
+        if (is_supported_array_key_map_type(target_type) || is_record_key_map_type(target_type)):
             return refined_value_op(op, index_type, 'owned')
         return refined_value_op(op, index_type, refine_ownership_mode(op, index_type))
     if (op.detail == 'map-key-snapshot'):
@@ -3174,7 +3451,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             return op
         string index_type = lookup_temp_type_slot(temp_types, op.args[1])
         string target_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[0]))
-        if (is_supported_array_key_map_type(target_type)):
+        if (is_supported_array_key_map_type(target_type) || is_record_key_map_type(target_type)):
             return refined_value_op(op, index_type, 'owned')
         return refined_value_op(op, index_type, refine_ownership_mode(op, index_type))
     if (op.detail == 'index'):
@@ -3201,6 +3478,8 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             string result_type = map_value_type(base_type)
             if (is_array_key_string_map_type(base_type)):
                 return refined_value_op(op, result_type, 'managed')
+            if (normalize_llvm_type_name(base_type) == 'map<int, set<int>>'):
+                return refined_value_op(op, result_type, 'owned')
             if (normalize_llvm_type_name(base_type) == 'map<int[], bool[]>'):
                 return refined_value_op(op, result_type, 'owned')
             string normalized_map_type = normalize_llvm_type_name(base_type)
@@ -3262,39 +3541,53 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
         return refined_value_op(op, result_type, refine_ownership_mode(op, result_type))
     return op
 
-void validate_sequence_index_type(string base_type, string index_type):
-    string normalized_base_type = normalize_llvm_type_name(base_type)
-    if (normalized_base_type == 'string' || normalized_base_type.ends_with('[]')):
-        string normalized_index_type = normalize_llvm_type_name(index_type)
-        if (normalized_index_type != 'int'):
-            throw 'sequence index requires int; got ' + normalized_index_type
+private string index_type_error(string base_type, string index_type):
+    string normalized_base = normalize_llvm_type_name(base_type)
+    string actual = normalize_llvm_type_name(index_type)
+    if ((normalized_base == 'string' || normalized_base.ends_with('[]')) && actual != 'int'):
+        return 'sequence index requires int; got ' + actual
+    if (normalized_base.starts_with('map<')):
+        string expected = normalize_llvm_type_name(map_key_type(normalized_base))
+        if (actual != expected):
+            return 'map index requires ' + expected + '; got ' + actual
+    return ''
 
-void validate_map_index_type(string base_type, string index_type):
-    string normalized_base_type = normalize_llvm_type_name(base_type)
-    if (normalized_base_type.starts_with('map<')):
-        string expected_type = normalize_llvm_type_name(map_key_type(normalized_base_type))
-        string actual_type = normalize_llvm_type_name(index_type)
-        if (actual_type != expected_type):
-            throw 'map index requires ' + expected_type + '; got ' + actual_type
-
-void validate_future_binding_type(string binding_name, string expected_type, string actual_type):
+void validate_future_binding_type(string binding_name, string expected_type, string actual_type, string location):
     string normalized_expected_type = normalize_llvm_type_name(expected_type)
     string normalized_actual_type = normalize_llvm_type_name(actual_type)
     if (normalized_expected_type != 'unknown' && normalized_actual_type != 'unknown'):
         if (is_future_type(normalized_expected_type) || is_future_type(normalized_actual_type)):
             if (normalized_actual_type != normalized_expected_type):
-                throw 'future binding ' + ir_source_binding_name(binding_name) + ' requires ' + normalized_expected_type + '; got ' + normalized_actual_type
+                throw diagnostic_at(location, 'future binding ' + ir_source_binding_name(binding_name) + ' requires ' + normalized_expected_type + '; got ' + normalized_actual_type)
 
-void validate_map_binding_type(string binding_name, string expected_type, string actual_type):
+private void validate_record_container_binding_type(string type_name, string[] record_names, string location):
+    string normalized = normalize_llvm_type_name(type_name)
+    if (normalized.starts_with('map<') && normalized.ends_with('>')):
+        string key_type = normalize_llvm_type_name(map_key_type(normalized))
+        if (map_value_type(normalized) == 'set<int>' && key_type != 'int'):
+            throw diagnostic_at(location, 'set<int> map values require int keys')
+        if (record_type_exists(record_names, key_type) && !is_record_key_map_type(normalized)):
+            throw diagnostic_at(location, 'record-key maps require int, bool or string values')
+        validate_record_container_binding_type(map_value_type(normalized), record_names, location)
+    if (normalized.ends_with('[][][]')):
+        string item_type = array_item_type(normalized)
+        while (item_type.ends_with('[]')):
+            item_type = array_item_type(item_type)
+        if (record_type_exists(record_names, item_type)):
+            throw diagnostic_at(location, 'nested record array type ' + normalized + ' is unsupported; record arrays support up to two dimensions')
+
+void validate_map_or_array_set_binding_type(string binding_name, string expected_type, string actual_type, string location):
     string normalized_expected_type = normalize_llvm_type_name(expected_type)
     string normalized_actual_type = normalize_llvm_type_name(actual_type)
     if (normalized_expected_type != 'unknown' && normalized_actual_type != 'unknown'):
         if (normalized_expected_type.starts_with('map<') || normalized_actual_type.starts_with('map<')):
             if (normalized_actual_type != normalized_expected_type):
-                throw 'map binding ' + ir_source_binding_name(binding_name) + ' requires ' + normalized_expected_type + '; got ' + normalized_actual_type
+                throw diagnostic_at(location, 'map binding ' + ir_source_binding_name(binding_name) + ' requires ' + normalized_expected_type + '; got ' + normalized_actual_type)
+        if ((normalized_expected_type == 'set<int[]>' || normalized_actual_type == 'set<int[]>') && normalized_actual_type != normalized_expected_type):
+            throw diagnostic_at(location, 'set binding ' + ir_source_binding_name(binding_name) + ' requires ' + normalized_expected_type + '; got ' + normalized_actual_type)
 
 # Native arrays have different element layouts; never reinterpret known values.
-private void validate_native_array_binding_type(string binding_name, string expected_type, string actual_type, EnumTypeIR[] enum_types):
+private void validate_native_array_binding_type(string binding_name, string expected_type, string actual_type, EnumTypeIR[] enum_types, string location):
     string expected = normalize_enum_type_name(normalize_llvm_type_name(expected_type), enum_types)
     string actual = normalize_enum_type_name(normalize_llvm_type_name(actual_type), enum_types)
     if (expected == '' || expected == 'unknown' || actual == '' || actual == 'unknown' || is_untyped_array_shape(actual)):
@@ -3302,9 +3595,9 @@ private void validate_native_array_binding_type(string binding_name, string expe
     # Scalar destinations retain their existing scalar-binding diagnostics.
     if (expected == 'int' || expected == 'bool' || expected == 'num' || expected == 'string'):
         return
-    if (is_supported_call_array_type(expected) || is_supported_call_array_type(actual)):
+    if (is_supported_call_array_type(expected) || is_supported_call_array_type(actual) || expected.ends_with('[][]') || actual.ends_with('[][]')):
         if (actual != expected):
-            throw 'array binding ' + ir_source_binding_name(binding_name) + ' requires ' + expected + '; got ' + actual
+            throw diagnostic_at(location, 'array binding ' + ir_source_binding_name(binding_name) + ' requires ' + expected + '; got ' + actual)
 
 private BindingIR[] combined_refine_bindings(BindingIR[] globals, BindingIR[] params, BindingIR[] locals):
     BindingIR[] bindings = []
@@ -3315,6 +3608,105 @@ private BindingIR[] combined_refine_bindings(BindingIR[] globals, BindingIR[] pa
     for (BindingIR binding in locals):
         bindings.push(binding)
     return bindings
+
+# Only public names with multiple declarations need a dispatch table.
+map<string, int[]> OVERLOAD_INDICES = {}
+
+private void index_overloads(ParsedFunction[] declarations, EnumTypeIR[] enums):
+    OVERLOAD_INDICES = {}
+    map<string, int> first = {}
+    for (int i = 0; i < declarations.length(); i++):
+        if (declarations[i].is_private):
+            continue
+        string name = declarations[i].name
+        if (!first.contains(name)):
+            first[name] = i
+        else:
+            int[] indices = [first[name]]
+            if (OVERLOAD_INDICES.contains(name)):
+                indices = OVERLOAD_INDICES[name]
+            indices.push(i)
+            OVERLOAD_INDICES[name] = indices
+
+    for (string name : OVERLOAD_INDICES.keys()):
+        set<string> signatures = {}
+        for (int index : OVERLOAD_INDICES[name]):
+            ParsedFunction fn = declarations[index]
+            string[] types = []
+            string[] bindings = []
+            for (BindingIR param : fn.params):
+                types.push(normalize_enum_type_name(normalize_llvm_type_name(param.type_name), enums))
+                bindings.push(param.type_name + ' ' + param.name)
+            string signature = name + '(' + join_type_strings(types, ', ') + ')'
+            if (signatures.contains(signature) || name == 'main'):
+                string key = name + '(' + join_type_strings(bindings, ', ') + ')'
+                string location = ''
+                if (FUNCTION_DECLARATION_LOCATIONS.contains(key)):
+                    location = FUNCTION_DECLARATION_LOCATIONS[key]
+                if (name == 'main'):
+                    throw diagnostic_at(location, 'main cannot be overloaded')
+                throw diagnostic_at(location, 'duplicate function signature: ' + signature)
+            signatures.add(signature)
+            declarations[index].name = '__tb.overload.' + index.to_string()
+
+private bool overload_uses_native_call(LinearInstruction op, string[] temps, EnumTypeIR[] enums, string[] records):
+    string name = op.args[0]
+    if (name == 'print'):
+        return true
+    if (op.args.length() < 2):
+        return false
+    string receiver = normalize_enum_type_name(normalize_llvm_type_name(lookup_temp_type_slot(temps, op.args[1])), enums)
+    if (name == 'abs'):
+        return has_native_abs_signature(op, temps, enums)
+    if (name == 'sum' && (receiver == 'int[]' || receiver == 'bool[]')):
+        return !record_type_exists(records, name)
+    if ((name == 'min' || name == 'max') && op.args.length() == 3 && (receiver == 'int' || receiver == 'num')):
+        return receiver == normalize_llvm_type_name(lookup_temp_type_slot(temps, op.args[2]))
+    if (op.detail == 'method-call' && is_native_query_receiver_type(name, receiver)):
+        return !receiver.starts_with('queue<') && !(name == 'length' && is_native_prio_q_query_type(receiver))
+    return false
+
+private LinearInstruction resolve_overload(LinearInstruction op, FunctionSigIR[] functions, EnumTypeIR[] enums, string[] temps, LinearInstruction[] current, LinearInstruction[] prior, LinearInstruction[] original, string[] records):
+    string name = op.args[0]
+    if (overload_uses_native_call(op, temps, enums, records)):
+        return op
+    string selected = ''
+    bool ambiguous = false
+    for (int index : OVERLOAD_INDICES[name]):
+        FunctionSigIR candidate = functions[index]
+        if (candidate.param_types.length() + 1 != op.args.length()):
+            continue
+        bool matches = true
+        for (int i = 0; i < candidate.param_types.length(); i++):
+            string arg = op.args[i + 1]
+            string actual = normalize_enum_type_name(normalize_llvm_type_name(lookup_temp_type_slot(temps, arg)), enums)
+            string expected = normalize_enum_type_name(normalize_llvm_type_name(candidate.param_types[i]), enums)
+            if (actual != expected && !(is_untyped_array_shape(actual) && can_contextualize_call_array_literal(current, temps, arg, expected))):
+                matches = false
+                break
+        if (matches):
+            if (selected != ''):
+                ambiguous = true
+                break
+            selected = candidate.name
+    if (selected == '' || ambiguous):
+        if (!ambiguous && (is_builtin_named_function_reference(name) || is_builtin_named_method_reference(name) || record_type_exists(records, name))):
+            return op
+        string location = ''
+        string[] types = []
+        for (int i = 1; i < op.args.length(); i++):
+            string arg = op.args[i]
+            types.push(lookup_temp_type_slot(temps, arg))
+            if (location == ''):
+                location = value_diagnostic_location(current, prior, arg)
+                LinearInstruction literal = lookup_instruction(original, arg)
+                if (literal.result_type.starts_with('array@')):
+                    location = literal.result_type.substring(6)
+        string reason = ambiguous ? 'ambiguous call to ' : 'no matching overload for '
+        throw diagnostic_at(location, reason + name + '(' + join_type_strings(types, ', ') + ')')
+    string[] args = clone_instruction_args(op.args)
+    args[0] = selected
+    return LinearInstruction(op.kind, op.lhs, op.result_type, op.ownership_mode, 'call', args)
 
 RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, BindingIR[] bindings, FunctionSigIR[] functions, RecordFieldIR[] record_fields, map<string, string> field_types, string[] record_names, EnumTypeIR[] enum_types, LinearInstruction[] prior_instructions, string[] temp_types, bool regex_imported):
 
@@ -3345,8 +3737,23 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
         if (op.kind == 'range_guard'):
             for (string bound in op.args):
                 validate_range_bound_type(bound, temp_types, enum_types)
-        if (is_direct_user_array_context_call(op)):
-            RefineInstructionsResult contextual_call = contextualize_direct_user_arrays(op, block_refined, temp_types, functions, enum_types, record_names)
+        if (!OVERLOAD_INDICES.is_empty() && op.kind == 'value' && (op.detail == 'call' || op.detail == 'method-call') && !op.args.is_empty() && OVERLOAD_INDICES.contains(op.args[0])):
+            op = resolve_overload(op, functions, enum_types, temp_types, block_refined, prior_instructions, instructions, record_names)
+        if (op.kind == 'value' && op.args.length() == 3 && (op.detail == 'call' || op.detail == 'method-call') && (op.args[0] == 'contains' || op.args[0] == 'index_of') && lookup_temp_type_slot(temp_types, op.args[2]) == '[]'):
+            string receiver = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
+            if (receiver.ends_with('[][]') && is_supported_call_array_context_type(receiver) && lookup_function_return_type(functions, op.args[0]) == 'unknown' && !record_type_exists(record_names, op.args[0])):
+                RefineInstructionsResult needle = contextualize_call_array_literal(block_refined, temp_types, op.args[2], array_item_type(receiver))
+                block_refined = needle.instructions
+                temp_types = needle.temp_types
+        if (op.kind == 'value' && (op.detail == 'call' || op.detail == 'method-call') && ((op.args.length() == 3 && (op.args[0] == 'push' || op.args[0] == 'fill')) || (op.args.length() == 4 && op.args[0] == 'insert')) && lookup_temp_type_slot(temp_types, op.args[op.args.length() - 1]) == '[]'):
+            string grid = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
+            bool row_supported = (grid.ends_with('[][]') && record_type_exists(record_names, record_array_leaf(grid))) || (op.args[0] == 'insert' && is_primitive_grid(grid))
+            if (row_supported && lookup_function_return_type(functions, op.args[0]) == 'unknown' && (op.detail == 'method-call' || !record_type_exists(record_names, op.args[0]))):
+                RefineInstructionsResult row = contextualize_call_array_literal(block_refined, temp_types, op.args[op.args.length() - 1], array_item_type(grid))
+                block_refined = row.instructions
+                temp_types = row.temp_types
+        if (needs_user_array_context(op, temp_types, record_names)):
+            RefineInstructionsResult contextual_call = contextualize_user_call_arrays(op, block_refined, temp_types, functions, enum_types, record_names)
             block_refined = contextual_call.instructions
             temp_types = contextual_call.temp_types
         if (op.kind == 'value' && op.detail == 'call'):
@@ -3378,16 +3785,64 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
             block_refined = contextual_key.instructions
             temp_types = contextual_key.temp_types
             index_type = lookup_temp_type_slot(temp_types, op.args[1])
-            validate_sequence_index_type(index_base_type, index_type)
-            validate_map_index_type(index_base_type, index_type)
+            string index_error = index_type_error(index_base_type, index_type)
+            if (index_error != ''):
+                throw diagnostic_at(value_diagnostic_location(block_refined, prior_instructions, op.args[0]), index_error)
         if (op.kind == 'value' && op.detail == 'binary'):
             if (op.args.length() >= 3):
                 if (!is_map_string_compound_add_value(op, instructions, block_refined, prior_instructions, temp_types)):
                     validate_binary_arithmetic_operands(op, enum_types, temp_types)
+                string operator = op.args[0]
+                if (operator == '==' || operator == '!=' || operator == '<' || operator == '>' || operator == '<=' || operator == '>='):
+                    string left_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
+                    string right_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
+                    if (record_type_exists(record_names, left_type) || record_type_exists(record_names, right_type)):
+                        string location = value_diagnostic_location(block_refined, prior_instructions, op.args[1])
+                        if (location == ''):
+                            location = value_diagnostic_location(block_refined, prior_instructions, op.args[2])
+                        throw diagnostic_at(location, 'record comparison ' + operator + ' is unsupported for ' + left_type + ' and ' + right_type + '; compare fields instead')
+                    if (left_type.ends_with('[]') || right_type.ends_with('[]')):
+                        bool equality = operator == '==' || operator == '!='
+                        if (equality && left_type != 'unknown' && right_type != 'unknown'):
+                            string array_type = left_type
+                            if (is_untyped_array_shape(left_type)):
+                                array_type = right_type
+                                if (is_untyped_array_shape(right_type)):
+                                    array_type = left_type.length() >= right_type.length() ? 'int' + left_type : 'int' + right_type
+                            if (array_type == 'int[]' || array_type == 'int[][]'):
+                                RefineInstructionsResult left = contextualize_call_array_literal(block_refined, temp_types, op.args[1], array_type)
+                                RefineInstructionsResult right = contextualize_call_array_literal(left.instructions, left.temp_types, op.args[2], array_type)
+                                block_refined = right.instructions
+                                temp_types = right.temp_types
+                                left_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
+                                right_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
+                        if (left_type != 'unknown' && right_type != 'unknown'):
+                            if (!equality || left_type != right_type || (left_type != 'int[]' && left_type != 'int[][]')):
+                                string location = value_diagnostic_location(block_refined, prior_instructions, op.args[1])
+                                if (location == ''):
+                                    location = value_diagnostic_location(block_refined, prior_instructions, op.args[2])
+                                throw diagnostic_at(location, 'array comparison ' + operator + ' requires matching int[] or int[][] operands; got ' + left_type + ' and ' + right_type)
                 if (op.args[0] == 'in' || op.args[0] == 'not in'):
                     RefineInstructionsResult contextual_key = contextualize_array_map_key(block_refined, temp_types, op.args[2], op.args[1])
                     block_refined = contextual_key.instructions
                     temp_types = contextual_key.temp_types
+                    string set_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
+                    if (is_primitive_grid(set_type) || is_native_record_array_query_type(set_type)):
+                        if (set_type.ends_with('[][]') && lookup_temp_type_slot(temp_types, op.args[1]) == '[]'):
+                            RefineInstructionsResult needle = contextualize_call_array_literal(block_refined, temp_types, op.args[1], array_item_type(set_type))
+                            block_refined = needle.instructions
+                            temp_types = needle.temp_types
+                        validate_array_contains_needle_type(set_type, lookup_temp_type_slot(temp_types, op.args[1]), enum_types)
+                        validate_array_search_fields(set_type, record_fields)
+                    if (set_type.starts_with('set<')):
+                        string expected = set_item_type(set_type)
+                        if (expected == 'int[]' || record_type_exists(record_names, expected)):
+                            string actual = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
+                            if (actual != expected && actual != 'unknown'):
+                                string location = value_diagnostic_location(block_refined, prior_instructions, op.args[1])
+                                if (location == ''):
+                                    location = value_diagnostic_location(block_refined, prior_instructions, op.args[2])
+                                throw diagnostic_at(location, 'set membership requires item type ' + expected + '; got ' + actual)
         if (op.kind == 'value' && op.detail == 'call'):
             if (op.args.length() == 3):
                 if (op.args[0] == 'contains'):
@@ -3396,11 +3851,26 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                     temp_types = contextual_key.temp_types
         if (op.kind == 'value' && op.detail == 'method-call'):
             if (op.args.length() == 3):
-                if (op.args[0] == 'contains'):
+                if (op.args[0] == 'contains' || ((op.args[0] == 'add' || op.args[0] == 'remove') && normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1])) == 'set<int[]>')):
                     RefineInstructionsResult contextual_key = contextualize_array_map_key(block_refined, temp_types, op.args[1], op.args[2])
                     block_refined = contextual_key.instructions
                     temp_types = contextual_key.temp_types
+        if (op.kind == 'value' && op.detail == 'method-call' && op.args.length() == 4 && op.args[0] == 'get_or_insert'):
+            string map_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
+            if (map_type.starts_with('map<') && !has_matching_ufcs_signature(op, 'get_or_insert', functions, enum_types, temp_types)):
+                RefineInstructionsResult key = contextualize_array_map_key(block_refined, temp_types, op.args[1], op.args[2])
+                string default_type = normalize_llvm_type_name(map_value_type(map_type))
+                RefineInstructionsResult default_value = contextualize_call_array_literal(key.instructions, key.temp_types, op.args[3], default_type)
+                block_refined = default_value.instructions
+                temp_types = default_value.temp_types
+                if ((default_type.starts_with('map<') || default_type == 'set<int>') && lookup_temp_type_slot(temp_types, op.args[3]) == 'unknown'):
+                    LinearInstruction candidate = lookup_instruction(block_refined, op.args[3])
+                    if (candidate.kind == 'value' && candidate.detail == 'map' && candidate.args.is_empty()):
+                        block_refined = set_temp_type(block_refined, op.args[3], default_type)
+                        temp_types = set_temp_type_slot(temp_types, op.args[3], default_type)
         LinearInstruction value_op = op
+        if (op.kind == 'value' && op.detail == 'foreign-call'):
+            value_op = checked_raylib_call(op, enum_types, temp_types)
         if (op.kind == 'value' && op.detail == 'call' && !op.args.is_empty() && op.args[0] == 'join'):
             FunctionSigIR join_sig = lookup_function_sig(functions, 'join')
             bool join_calls_user_function = has_matching_direct_signature(op, join_sig, enum_types, temp_types)
@@ -3414,7 +3884,7 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                         join_args.push(op.args[join_arg_index])
                         join_arg_index += 1
                     value_op = LinearInstruction('value', op.lhs, op.result_type, op.ownership_mode, 'method-call', join_args)
-        LinearInstruction current = refine_value_instruction(value_op, bindings, functions, record_fields, field_types, record_names, enum_types, temp_types)
+        LinearInstruction current = refine_value_instruction(value_op, bindings, functions, record_fields, field_types, record_names, enum_types, temp_types, block_refined, prior_instructions)
         if (current.kind == 'value' && (current.detail == 'call' || current.detail == 'method-call')):
             if (current.args.length() == 3):
                 if (current.args[0] == 'split'):
@@ -3426,7 +3896,7 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                             if (separator_type == 'Regex' && regex_imported):
                                 current = LinearInstruction('value', current.lhs, 'string[]', 'owned', 'call', ['__tb_regex_split', current.args[1], current.args[2]])
                             else if (separator_type != 'string' && separator_type != 'unknown'):
-                                throw 'split separator requires string or imported Regex; got ' + separator_type
+                                throw diagnostic_token_at(value_diagnostic_location(block_refined, prior_instructions, current.args[2]), 'split separator requires string or imported Regex; got ' + separator_type)
         if (current.kind == 'value' && (current.detail == 'call' || current.detail == 'method-call') && enum_name_exists(enum_types, current.result_type)):
             string enum_result_type = normalize_enum_type_name(current.result_type, enum_types)
             current = refined_value_op(current, enum_result_type, refine_ownership_mode(current, enum_result_type))
@@ -3511,13 +3981,20 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
             BindingIR binding = normalize_enum_binding(parsed_binding, enum_types)
             if (binding.type_name != parsed_binding.type_name):
                 current = LinearInstruction(current.kind, current.lhs, current.result_type, current.ownership_mode, binding.type_name + ' ' + binding.name, clone_instruction_args(current.args))
-            if (current.args.length() == 1):
+            if (!current.args.is_empty()):
+                string binding_location = current.args.length() > 1 ? current.args[1].substring(0) : ''
                 string value_type = lookup_temp_type_slot(temp_types, current.args[0])
-                validate_future_binding_type(binding.name, binding.type_name, value_type)
+                validate_record_container_binding_type(binding.type_name, record_names, binding_location)
+                validate_future_binding_type(binding.name, binding.type_name, value_type, binding_location)
                 if (value_type == 'unknown' && binding.type_name.starts_with('set<')):
                     block_refined = set_temp_type(block_refined, current.args[0], binding.type_name)
                     temp_types = set_temp_type_slot(temp_types, current.args[0], binding.type_name)
                 string declared_map_type = normalize_llvm_type_name(binding.type_name)
+                validate_priority_binding(declared_map_type, value_type, binding_location)
+                if (declared_map_type.starts_with('queue<')):
+                    RefineInstructionsResult queue_literal = contextualize_fifo_literal(block_refined, temp_types, current.args[0], declared_map_type, binding_location)
+                    block_refined = queue_literal.instructions
+                    temp_types = queue_literal.temp_types
                 if (value_type == 'unknown' && declared_map_type.starts_with('map<')):
                     LinearInstruction candidate = lookup_instruction_pair(block_refined, prior_instructions, current.args[0])
                     if (candidate.kind == 'value'):
@@ -3529,7 +4006,7 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                     RefineInstructionsResult contextual_map = contextualize_map_literal_rows(block_refined, temp_types, current.args[0], declared_map_type, record_names)
                     block_refined = contextual_map.instructions
                     temp_types = contextual_map.temp_types
-                validate_map_binding_type(binding.name, binding.type_name, lookup_temp_type_slot(temp_types, current.args[0]))
+                validate_map_or_array_set_binding_type(binding.name, binding.type_name, lookup_temp_type_slot(temp_types, current.args[0]), binding_location)
                 if (normalize_llvm_type_name(binding.type_name) == 'bool[][]'):
                     RefineInstructionsResult contextual_grid = contextualize_bool_grid_literal(block_refined, temp_types, current.args[0])
                     block_refined = contextual_grid.instructions
@@ -3547,7 +4024,7 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                             if (lookup_temp_type_slot(temp_types, arg_name) == '[]' && item_type.ends_with('[]')):
                                 block_refined = set_temp_type(block_refined, arg_name, item_type)
                                 temp_types = set_temp_type_slot(temp_types, arg_name, item_type)
-                validate_native_array_binding_type(binding.name, binding.type_name, lookup_temp_type_slot(temp_types, current.args[0]), enum_types)
+                validate_native_array_binding_type(binding.name, binding.type_name, lookup_temp_type_slot(temp_types, current.args[0]), enum_types, binding_location)
         if (current.kind == 'assign_field'):
             if (current.args.length() >= 2):
                 string base_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, current.args[0]))
@@ -3583,18 +4060,21 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                     if (is_checked_record_field_assignment_type(record_names, field_type)):
                         string actual_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, current.args[1]))
                         if (actual_type != field_type):
-                            throw 'record field assignment requires ' + field_type + '; got ' + actual_type
+                            throw diagnostic_at(value_diagnostic_location(block_refined, prior_instructions, current.args[0]), 'record field assignment requires ' + field_type + '; got ' + actual_type)
         if ((current.kind == 'assign_index' || current.kind == 'assign_index_add') && current.args.length() >= 3):
             string base_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, current.args[0]))
+            if (base_type == 'string'):
+                throw diagnostic_at(current.detail, 'cannot assign through a string index because strings are immutable')
             RefineInstructionsResult contextual_key = contextualize_array_map_key(block_refined, temp_types, current.args[0], current.args[1])
             block_refined = contextual_key.instructions
             temp_types = contextual_key.temp_types
-            validate_sequence_index_type(base_type, lookup_temp_type_slot(temp_types, current.args[1]))
-            validate_map_index_type(base_type, lookup_temp_type_slot(temp_types, current.args[1]))
+            string index_error = index_type_error(base_type, lookup_temp_type_slot(temp_types, current.args[1]))
+            if (index_error != ''):
+                throw diagnostic_at(current.detail, index_error)
         if (current.kind == 'assign_index'):
             if (current.args.length() >= 3):
                 string base_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, current.args[0]))
-                if (base_type == 'int[][]' || base_type == 'string[][]'):
+                if (base_type == 'int[][]' || base_type == 'string[][]' || (base_type.ends_with('[][]') && record_array_leaf(base_type) != '')):
                     string item_type = array_item_type(base_type)
                     string value_name = current.args[2]
                     if (lookup_temp_type_slot(temp_types, value_name) == '[]'):
@@ -3607,18 +4087,18 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                                         temp_types = set_temp_type_slot(temp_types, value_name, item_type)
                     string value_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, value_name))
                     if (value_type != item_type):
-                        throw 'indexed row assignment requires ' + item_type + '; got ' + value_type
+                        throw diagnostic_at(current.detail, 'indexed row assignment requires ' + item_type + '; got ' + value_type)
                 if (base_type == 'int[]' || base_type == 'bool[]' || base_type == 'string[]' || (base_type.ends_with('[]') && record_type_exists(record_names, array_item_type(base_type)))):
                     string expected_item_type = array_item_type(base_type)
                     string actual_stored_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, current.args[2]))
                     if (actual_stored_type != expected_item_type):
-                        throw 'array element assignment requires ' + expected_item_type + '; got ' + actual_stored_type
+                        throw diagnostic_at(current.detail, 'array element assignment requires ' + expected_item_type + '; got ' + actual_stored_type)
                 if (base_type.starts_with('map<')):
                     string expected_value_type = normalize_llvm_type_name(map_value_type(base_type))
                     string value_name = current.args[2]
                     string actual_value_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, value_name))
                     bool empty_array_value = actual_value_type == '[]' && is_supported_empty_map_array_value_type(record_names, expected_value_type)
-                    bool empty_map_value = actual_value_type == 'unknown' && expected_value_type.starts_with('map<')
+                    bool empty_map_value = actual_value_type == 'unknown' && (expected_value_type.starts_with('map<') || expected_value_type == 'set<int>')
                     if (empty_array_value || empty_map_value):
                         LinearInstruction candidate = lookup_instruction(block_refined, value_name)
                         if (candidate.lhs == value_name && candidate.kind == 'value' && candidate.args.is_empty()):
@@ -3627,7 +4107,7 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                                 temp_types = set_temp_type_slot(temp_types, value_name, expected_value_type)
                                 actual_value_type = expected_value_type
                     if (actual_value_type != expected_value_type):
-                        throw 'map element assignment requires ' + expected_value_type + '; got ' + actual_value_type
+                        throw diagnostic_at(current.detail, 'map element assignment requires ' + expected_value_type + '; got ' + actual_value_type)
         if (current.kind == 'assign_index_add' && current.args.length() >= 3):
             string compound_base_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, current.args[0]))
             if (is_array_key_string_map_type(compound_base_type)):
@@ -3636,9 +4116,10 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                     throw 'map string += requires string or int value; got ' + compound_value_type
         if (current.kind == 'assign_local'):
             string binding_type = lookup_binding_type(bindings, current.detail)
-            if (current.args.length() == 1):
+            if (!current.args.is_empty()):
+                string binding_location = current.args.length() > 1 ? current.args[1].substring(0) : ''
                 string value_type = lookup_temp_type_slot(temp_types, current.args[0])
-                validate_future_binding_type(current.detail, binding_type, value_type)
+                validate_future_binding_type(current.detail, binding_type, value_type, binding_location)
                 if (value_type == 'unknown' && binding_type.starts_with('set<')):
                     block_refined = set_temp_type(block_refined, current.args[0], binding_type)
                     temp_types = set_temp_type_slot(temp_types, current.args[0], binding_type)
@@ -3650,11 +4131,16 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                                 block_refined = set_temp_type(block_refined, current.args[0], binding_type)
                                 temp_types = set_temp_type_slot(temp_types, current.args[0], binding_type)
                 string normalized_binding_type = normalize_llvm_type_name(binding_type)
+                validate_priority_binding(normalized_binding_type, value_type, binding_location)
+                if (normalized_binding_type.starts_with('queue<')):
+                    RefineInstructionsResult queue_literal = contextualize_fifo_literal(block_refined, temp_types, current.args[0], normalized_binding_type, binding_location)
+                    block_refined = queue_literal.instructions
+                    temp_types = queue_literal.temp_types
                 if (normalized_binding_type.starts_with('map<')):
                     RefineInstructionsResult contextual_map = contextualize_map_literal_rows(block_refined, temp_types, current.args[0], normalized_binding_type, record_names)
                     block_refined = contextual_map.instructions
                     temp_types = contextual_map.temp_types
-                validate_map_binding_type(current.detail, binding_type, lookup_temp_type_slot(temp_types, current.args[0]))
+                validate_map_or_array_set_binding_type(current.detail, binding_type, lookup_temp_type_slot(temp_types, current.args[0]), binding_location)
                 if (normalized_binding_type == 'bool[][]'):
                     RefineInstructionsResult contextual_grid = contextualize_bool_grid_literal(block_refined, temp_types, current.args[0])
                     block_refined = contextual_grid.instructions
@@ -3672,7 +4158,7 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                             if (lookup_temp_type_slot(temp_types, arg_name) == '[]' && item_type.ends_with('[]')):
                                 block_refined = set_temp_type(block_refined, arg_name, item_type)
                                 temp_types = set_temp_type_slot(temp_types, arg_name, item_type)
-                validate_native_array_binding_type(current.detail, binding_type, lookup_temp_type_slot(temp_types, current.args[0]), enum_types)
+                validate_native_array_binding_type(current.detail, binding_type, lookup_temp_type_slot(temp_types, current.args[0]), enum_types, binding_location)
         if (current.lhs != ''):
             temp_types = set_temp_type_slot(temp_types, current.lhs, current.result_type)
         block_refined.push(current)
@@ -3710,7 +4196,8 @@ GlobalDeclIR refine_global(GlobalDeclIR global_decl, BindingIR[] globals, Functi
     if (normalize_llvm_type_name(binding.type_name) == 'bool[][]'):
         RefineInstructionsResult contextual_grid = contextualize_bool_grid_literal(refined, refined_result.temp_types, global_decl.value_name)
         refined = contextual_grid.instructions
-    validate_future_binding_type(binding.name, binding.type_name, value_type)
+    validate_record_container_binding_type(binding.type_name, record_names, global_decl.diagnostic_location)
+    validate_future_binding_type(binding.name, binding.type_name, value_type, global_decl.diagnostic_location)
     if (value_type == 'unknown' && binding.type_name.starts_with('set<')):
         refined = set_temp_type(refined, global_decl.value_name, binding.type_name)
     string declared_map_type = normalize_llvm_type_name(binding.type_name)
@@ -3719,13 +4206,13 @@ GlobalDeclIR refine_global(GlobalDeclIR global_decl, BindingIR[] globals, Functi
     if (declared_map_type.starts_with('map<')):
         RefineInstructionsResult contextual_map = contextualize_map_literal_rows(refined, refined_result.temp_types, global_decl.value_name, declared_map_type, record_names)
         refined = contextual_map.instructions
-    validate_map_binding_type(binding.name, binding.type_name, lookup_temp_type(refined, global_decl.value_name))
+    validate_map_or_array_set_binding_type(binding.name, binding.type_name, lookup_temp_type(refined, global_decl.value_name), global_decl.diagnostic_location)
     if (value_type == '[]' && binding.type_name.ends_with('[]')):
         refined = set_temp_type(refined, global_decl.value_name, binding.type_name)
     else if (is_untyped_array_shape(value_type) && binding.type_name.ends_with('[]')):
         refined = set_temp_type(refined, global_decl.value_name, binding.type_name)
-    validate_native_array_binding_type(binding.name, binding.type_name, lookup_temp_type(refined, global_decl.value_name), enum_types)
-    return GlobalDeclIR(global_decl.header.substring(0), refined, global_decl.value_name.substring(0), global_decl.module_id.substring(0))
+    validate_native_array_binding_type(binding.name, binding.type_name, lookup_temp_type(refined, global_decl.value_name), enum_types, global_decl.diagnostic_location)
+    return GlobalDeclIR(global_decl.header.substring(0), refined, global_decl.value_name.substring(0), global_decl.module_id.substring(0), global_decl.diagnostic_location)
 
 # Arm stores precede the merge's type metadata. Resolve them only after all
 # blocks have been refined, without reading either arm at runtime at the merge.
@@ -3765,6 +4252,21 @@ ParsedFunction refine_function(ParsedFunction function_ir, BindingIR[] globals, 
         RefineInstructionsResult refined_result = refine_instructions(block.instructions, bindings, functions, record_fields, field_types, record_names, enum_types, prior_instructions, temp_types, regex_imported)
         BlockIR refined_block = BlockIR(block.label.substring(0), refined_result.instructions, clone_terminator_ir(block.terminator))
         temp_types = refined_result.temp_types
+        if (function_ir.name.starts_with('__tb.predicate.') && refined_block.terminator.kind == 'return'):
+            string result = 'void'
+            if (refined_block.terminator.args.length() == 1):
+                result = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, refined_block.terminator.args[0]))
+            if (result != 'bool'):
+                string operation = function_ir.name.starts_with('__tb.predicate.all.') ? 'all' : 'any'
+                throw operation + ' predicate must return bool; got ' + result
+        if (refined_block.terminator.kind == 'branch_if'):
+            string condition_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, refined_block.terminator.args[0]))
+            if (condition_type != 'bool' && condition_type != 'unknown'):
+                throw diagnostic_argument(refined_block.terminator.args, 3, 'branch condition requires bool; got ' + condition_type)
+        if ((refined_block.terminator.kind == 'return' || refined_block.terminator.kind == 'return_owned') && refined_block.terminator.args.length() == 1 && normalized_return_type.starts_with('queue<')):
+            RefineInstructionsResult queue_literal = contextualize_fifo_literal(refined_block.instructions, temp_types, refined_block.terminator.args[0], normalized_return_type, '')
+            refined_block = BlockIR(refined_block.label, queue_literal.instructions, refined_block.terminator)
+            temp_types = queue_literal.temp_types
         if ((refined_block.terminator.kind == 'return' || refined_block.terminator.kind == 'return_owned') && refined_block.terminator.args.length() == 1 && normalized_return_type == 'bool[][]'):
             RefineInstructionsResult contextual_grid = contextualize_bool_grid_literal(refined_block.instructions, temp_types, refined_block.terminator.args[0])
             refined_block = BlockIR(refined_block.label, contextual_grid.instructions, refined_block.terminator)
@@ -3968,10 +4470,10 @@ ParsedFunction guard_array_key_map_assignments(ParsedFunction function_ir):
         if ((op.kind != 'assign_index' && op.kind != 'assign_index_add') || op.args.length() != 3):
             continue
         string base_type = normalize_llvm_type_name(lookup_temp_type(all_instructions, op.args[0]))
-        if (!is_supported_array_key_map_type(base_type)):
+        if (!is_supported_array_key_map_type(base_type) && !is_record_key_map_type(base_type)):
             continue
         bool preserve_old_string = op.kind == 'assign_index_add' && is_array_key_string_map_type(base_type)
-        if (op.kind == 'assign_index_add' && !preserve_old_string && base_type != 'map<int[], int>'):
+        if (op.kind == 'assign_index_add' && !preserve_old_string && base_type != 'map<int[], int>' && !is_record_key_int_map_type(base_type)):
             continue
         bool found_key = false
         for (LinearInstruction key_op in all_instructions):
@@ -4056,9 +4558,9 @@ LinearInstruction[] bind_module_function_references(LinearInstruction[] instruct
         if (op.kind == 'value' && op.detail == 'field'):
             if (op.args.length() >= 2):
                 member_base_temps = append_unique_reference_temp(member_base_temps, op.args[1])
-        if (op.kind != 'value' || op.detail != 'method-call'):
+        if (op.kind != 'value' || op.args.length() < 3):
             continue
-        if (op.args.length() >= 3):
+        if (op.detail == 'method-call' || (op.detail == 'call' && op.args[0] == 'create_prio_q')):
             if (op.args[0] == 'sort' || op.args[0] == 'create_prio_q'):
                 comparator_temps = append_unique_reference_temp(comparator_temps, op.args[2])
     LinearInstruction[] bound = []
@@ -4074,7 +4576,7 @@ LinearInstruction[] bind_module_function_references(LinearInstruction[] instruct
                 if (args[0] == 'submit'):
                     bool callback_shadowed = named_binding_exists(bindings, args[2]) || named_binding_exists(global_bindings, args[2])
                     args[2] = resolve_module_function_reference(module_id, args[2], functions, record_names, false, callback_shadowed)
-        else if (op.kind == 'value' && op.detail == 'identifier' && args.length() == 1):
+        else if (op.kind == 'value' && op.detail == 'identifier' && args.length() >= 1):
             bool is_member_base = false
             for (string member_base_temp : member_base_temps):
                 if (op.lhs == member_base_temp):
@@ -4095,7 +4597,7 @@ LinearInstruction[] bind_module_function_references(LinearInstruction[] instruct
                             throw 'private function values are unsupported outside named call positions: ' + args[0]
         else if (op.kind == 'value' && op.detail == 'call-expr' && args.length() >= 1):
             for (LinearInstruction callee in instructions):
-                if (callee.lhs == args[0] && callee.kind == 'value' && callee.detail == 'identifier' && callee.args.length() == 1):
+                if (callee.lhs == args[0] && callee.kind == 'value' && callee.detail == 'identifier' && callee.args.length() >= 1):
                     bool name_shadowed = named_binding_exists(bindings, callee.args[0]) || named_binding_exists(global_bindings, callee.args[0])
                     if (!name_shadowed):
                         string resolved_name = resolve_module_function_reference(module_id, callee.args[0], functions, record_names, false, false)
@@ -4151,12 +4653,13 @@ GlobalDeclIR[] bind_global_private_functions(GlobalDeclIR[] globals, ParsedFunct
     BindingIR[] global_bindings = collect_global_bindings(globals)
     BindingIR[] no_local_bindings = []
     for (GlobalDeclIR global_decl in globals):
-        bound.push(GlobalDeclIR(global_decl.header, bind_module_function_references(global_decl.instructions, global_decl.module_id, functions, record_names, no_local_bindings, global_bindings), global_decl.value_name, global_decl.module_id))
+        bound.push(GlobalDeclIR(global_decl.header, bind_module_function_references(global_decl.instructions, global_decl.module_id, functions, record_names, no_local_bindings, global_bindings), global_decl.value_name, global_decl.module_id, global_decl.diagnostic_location))
     return bound
 
 ProgramIR refine_program_ir_with_regex(ProgramIR program, bool regex_imported):
     BindingIR[] unnormalized_globals = collect_global_bindings(program.globals)
     string[] record_names = collect_declared_record_names(program.records)
+    validate_queue_types(program, record_names)
     ParsedFunction[] bound_functions = bind_program_private_functions(program.functions, unnormalized_globals, record_names)
     GlobalDeclIR[] bound_globals = bind_global_private_functions(program.globals, bound_functions, record_names)
     program = ProgramIR(program.imports, bound_globals, program.records, program.enums, bound_functions)
@@ -4180,6 +4683,7 @@ ProgramIR refine_program_ir_with_regex(ProgramIR program, bool regex_imported):
         record_fields = collect_record_fields(records)
         record_names = collect_declared_record_names(records)
     BindingIR[] globals = normalize_enum_bindings(collect_global_bindings(program.globals), enum_types)
+    index_overloads(program.functions, enum_types)
     FunctionSigIR[] functions = collect_function_sigs(program.functions, enum_types)
     map<string, string> field_types = index_record_field_types(record_fields)
 
@@ -4212,25 +4716,26 @@ ProgramIR refine_program_ir_with_regex(ProgramIR program, bool regex_imported):
         if (normalized_global_type != binding.type_name):
             global_header = 'global ' + normalized_global_type + ' ' + binding.name
             binding = BindingIR(normalized_global_type, binding.name)
-        GlobalDeclIR refined_global = GlobalDeclIR(global_header.substring(0), refined_global_result.instructions, global_decl.value_name.substring(0), global_decl.module_id.substring(0))
+        GlobalDeclIR refined_global = GlobalDeclIR(global_header.substring(0), refined_global_result.instructions, global_decl.value_name.substring(0), global_decl.module_id.substring(0), global_decl.diagnostic_location)
         string value_type = lookup_temp_type(refined_global.instructions, global_decl.value_name)
-        validate_future_binding_type(binding.name, binding.type_name, value_type)
+        validate_record_container_binding_type(binding.type_name, record_names, global_decl.diagnostic_location)
+        validate_future_binding_type(binding.name, binding.type_name, value_type, global_decl.diagnostic_location)
         if (value_type == 'unknown' && binding.type_name.starts_with('set<')):
-            refined_global = GlobalDeclIR(refined_global.header, set_temp_type(refined_global.instructions, global_decl.value_name, binding.type_name), refined_global.value_name, refined_global.module_id)
+            refined_global = GlobalDeclIR(refined_global.header, set_temp_type(refined_global.instructions, global_decl.value_name, binding.type_name), refined_global.value_name, refined_global.module_id, refined_global.diagnostic_location)
         string declared_map_type = normalize_llvm_type_name(binding.type_name)
         if (value_type == 'unknown' && declared_map_type.starts_with('map<')):
-            refined_global = GlobalDeclIR(refined_global.header, set_temp_type(refined_global.instructions, global_decl.value_name, declared_map_type), refined_global.value_name, refined_global.module_id)
+            refined_global = GlobalDeclIR(refined_global.header, set_temp_type(refined_global.instructions, global_decl.value_name, declared_map_type), refined_global.value_name, refined_global.module_id, refined_global.diagnostic_location)
         if (declared_map_type.starts_with('map<')):
             RefineInstructionsResult contextual_map = contextualize_map_literal_rows(refined_global.instructions, refined_global_result.temp_types, global_decl.value_name, declared_map_type, record_names)
-            refined_global = GlobalDeclIR(refined_global.header, contextual_map.instructions, refined_global.value_name, refined_global.module_id)
+            refined_global = GlobalDeclIR(refined_global.header, contextual_map.instructions, refined_global.value_name, refined_global.module_id, refined_global.diagnostic_location)
             refined_global_result.temp_types = contextual_map.temp_types
-        validate_map_binding_type(binding.name, binding.type_name, lookup_temp_type(refined_global.instructions, global_decl.value_name))
+        validate_map_or_array_set_binding_type(binding.name, binding.type_name, lookup_temp_type(refined_global.instructions, global_decl.value_name), global_decl.diagnostic_location)
         prior_global_temp_types = refined_global_result.temp_types
         if (value_type == '[]' && normalized_global_type.ends_with('[]')):
-            refined_global = GlobalDeclIR(refined_global.header, set_temp_type(refined_global.instructions, global_decl.value_name, normalized_global_type), refined_global.value_name, refined_global.module_id)
+            refined_global = GlobalDeclIR(refined_global.header, set_temp_type(refined_global.instructions, global_decl.value_name, normalized_global_type), refined_global.value_name, refined_global.module_id, refined_global.diagnostic_location)
         else if (is_untyped_array_shape(value_type) && normalized_global_type.ends_with('[]')):
-            refined_global = GlobalDeclIR(refined_global.header, set_temp_type(refined_global.instructions, global_decl.value_name, normalized_global_type), refined_global.value_name, refined_global.module_id)
-        validate_native_array_binding_type(binding.name, binding.type_name, lookup_temp_type(refined_global.instructions, global_decl.value_name), enum_types)
+            refined_global = GlobalDeclIR(refined_global.header, set_temp_type(refined_global.instructions, global_decl.value_name, normalized_global_type), refined_global.value_name, refined_global.module_id, refined_global.diagnostic_location)
+        validate_native_array_binding_type(binding.name, binding.type_name, lookup_temp_type(refined_global.instructions, global_decl.value_name), enum_types, global_decl.diagnostic_location)
         refined_globals.push(refined_global)
         int global_op_index = 0
         while (global_op_index < refined_global.instructions.length()):

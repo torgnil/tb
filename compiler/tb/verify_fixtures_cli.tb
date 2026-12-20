@@ -315,9 +315,10 @@ int parse_integer(string text, string label):
     return text.to_int()
 
 void print_usage():
-    print('Usage: verify_fixtures_tb.sh [fixtures_dir] [--compiler PATH] [--build-root DIR] [--max-phase N] [--jobs N]')
+    print('Usage: verify_fixtures_tb.sh [fixtures_dir] [--compiler PATH] [--build-root DIR] [--max-phase N] [--jobs N] [--jsonl]')
     print('Verify numbered tb fixtures against .out runtime output or .err compiler diagnostics.')
     print('Concurrency is capped at 8 workers; --jobs sets a lower limit.')
+    print('--jsonl emits fixture statuses and a summary as JSON Lines.')
 
 int run_verifier(string[] args):
     ProcessResult cwd_result = run_process(['pwd'])
@@ -332,6 +333,7 @@ int run_verifier(string[] args):
     bool has_max_phase = false
     bool has_fixtures_argument = false
     bool positional_only = false
+    bool jsonl = false
 
     int cpu_count = 1
     try:
@@ -353,6 +355,8 @@ int run_verifier(string[] args):
             return 0
         else if (!positional_only && argument == '--'):
             positional_only = true
+        else if (!positional_only && argument == '--jsonl'):
+            jsonl = true
         else if (!positional_only && (argument == '--compiler' || argument == '--build-root' || argument == '--max-phase' || argument == '--jobs')):
             if (argument_index + 1 >= args.length()):
                 throw 'missing value for ' + argument
@@ -512,34 +516,53 @@ int run_verifier(string[] args):
         if (!has_execution_error && is_file(failure_path)):
             has_execution_error = true
             execution_error = read_file(failure_path)
-    if (worker_failures > 0 || has_execution_error):
+    bool workers_failed = worker_failures > 0 || has_execution_error
+    if (workers_failed):
         if (execution_error == ''):
             execution_error = 'fixture worker failed without a diagnostic'
         if (!execution_error.ends_with('\n')):
             execution_error += '\n'
         write_all('/dev/stderr', execution_error)
-        cleanup_run_directory()
-        return 1
+        if (!jsonl):
+            cleanup_run_directory()
+            return 1
 
     int failures = 0
+    int errors = 0
     for (int index = 0; index < FIXTURE_STEMS.length(); index += 1):
-        string actual = normalize_newlines(read_file(FIXTURE_TEMP_DIRS[index] + '/actual.txt'))
+        string actual_path = FIXTURE_TEMP_DIRS[index] + '/actual.txt'
+        if (workers_failed && (is_file(FIXTURE_TEMP_DIRS[index] + '/failure.txt') || !is_file(actual_path))):
+            errors += 1
+            print_jsonl_fixture(FIXTURE_STEMS[index], 'error')
+            continue
+        string actual = normalize_newlines(read_file(actual_path))
         string expected = normalize_newlines(read_file(FIXTURE_EXPECTATIONS[index]))
         bool passed = actual == expected
-        if (passed):
+        if (!passed):
+            failures += 1
+        if (jsonl):
+            print_jsonl_fixture(FIXTURE_STEMS[index], passed ? 'pass' : 'fail')
+        else if (passed):
             print('PASS ' + FIXTURE_STEMS[index])
         else:
-            failures += 1
             print('FAIL ' + FIXTURE_STEMS[index])
             print('expected:')
             print_exact_text(expected)
             print('actual:')
             print_exact_text(actual)
-    print((FIXTURE_STEMS.length() - failures) + '/' + FIXTURE_STEMS.length() + ' fixtures passed')
+    int total = FIXTURE_STEMS.length()
+    int passed_count = total - failures - errors
+    if (jsonl):
+        print('{"type":"summary","total":' + total + ',"passed":' + passed_count + ',"failed":' + failures + ',"errors":' + errors + '}')
+    else:
+        print(passed_count + '/' + total + ' fixtures passed')
     cleanup_run_directory()
-    if (failures == 0):
+    if (!workers_failed && failures == 0):
         return 0
     return 1
+
+private void print_jsonl_fixture(string stem, string status):
+    print('{"type":"fixture","id":"' + stem + '","status":"' + status + '"}')
 
 void print_exact_text(string text):
     if (text.ends_with('\n')):

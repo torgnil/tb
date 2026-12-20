@@ -21,8 +21,28 @@ record TypeParseResult(string value, int next_index, int pending_closers);
 record BindingParseResult(string binding, int next_index);
 record FunctionDeclParseResult(string return_type, string name, string[] params, Node[] body_nodes, int next_index, bool is_cached, bool is_private);
 
+string token_diagnostic_location(Token token):
+    if (DIAGNOSTIC_FILES.is_empty()):
+        return ''
+    return token.line.to_string() + ':' + token.column.to_string()
+
+string node_diagnostic_location(Node node):
+    if (!node.children.is_empty() && node.children[0].kind == 'SourceLocation'):
+        return node.children[0].value
+    if ((node.kind == 'Field' || node.kind == 'Index') && !node.children.is_empty()):
+        return node_diagnostic_location(node.children[0])
+    return ''
+
+string declaration_diagnostic_location(Node node):
+    if (node.children.length() > 1 && node.children[1].kind == 'SourceLocation'):
+        return node.children[1].value.substring(0)
+    return ''
+
 string parser_error(Token token, string message):
-    return 'Parser error at ' + token.line.to_string() + ':' + token.column.to_string() + ': ' + message + ' [' + token.kind + ' ' + token.value + ']'
+    string detail = message + ' [' + token.kind + ' ' + token.value + ']'
+    if (has_diagnostic_source(token.line)):
+        return source_diagnostic(token.line, token.column, 'Parser error: ' + detail)
+    return 'Parser error at ' + token.line.to_string() + ':' + token.column.to_string() + ': ' + detail
 
 string join_type_strings(string[] items, string separator):
     if (items.is_empty()):
@@ -190,6 +210,9 @@ ParseResult parse_primary(Token[] tokens, int index):
     if (token_is(token, 'KEYWORD', 'true') || token_is(token, 'KEYWORD', 'false')):
         return ParseResult(Node('Bool', token.value, []), index + 1)
     if (token.kind == 'IDENTIFIER'):
+        string location = token_diagnostic_location(token)
+        if (location != ''):
+            return ParseResult(Node('Identifier', token.value, [Node('SourceLocation', location, [])]), index + 1)
         return ParseResult(Node('Identifier', token.value, []), index + 1)
     if (token_is(token, 'SYMBOL', '[')):
         int current = index + 1
@@ -197,14 +220,17 @@ ParseResult parse_primary(Token[] tokens, int index):
         if (!token_is(token_at(tokens, current), 'SYMBOL', ']')):
             while (true):
                 ParseResult item = parse_expression(tokens, current)
-                items.push(item.node)
+                if (items.is_empty()):
+                    items.push(locate_argument_literal(item.node, token_at(tokens, current)))
+                else:
+                    items.push(item.node)
                 current = item.next_index
                 if (token_is(token_at(tokens, current), 'SYMBOL', ',')):
                     current += 1
                     continue
                 break
         current = expect_symbol(tokens, current, ']')
-        return ParseResult(Node('Array', '', items), current)
+        return ParseResult(Node('Array', token_diagnostic_location(token), items), current)
     if (token_is(token, 'SYMBOL', '{')):
         int current = index + 1
         if (token_is(token_at(tokens, current), 'SYMBOL', '}')):
@@ -245,7 +271,7 @@ ParseResult parse_primary(Token[] tokens, int index):
     throw parser_error(token, 'expected primary expression')
 
 bool array_callback_method(string name):
-    return name == 'map' || name == 'filter' || name == 'flat_map' || name == 'reduce' || name == 'sort' || name == 'create_prio_q'
+    return name == 'map' || name == 'filter' || name == 'flat_map' || name == 'reduce' || name == 'sort' || name == 'create_prio_q' || name == 'all' || name == 'any'
 
 ParseNodesResult parse_receiver_callback_args(Token[] tokens, int index, Node callee):
     if (callee.kind == 'Field' && array_callback_method(callee.value)):
@@ -270,6 +296,13 @@ ParseNodesResult parse_receiver_callback_args(Token[] tokens, int index, Node ca
                 return ParseNodesResult([Node(kind, binding, [body.node])], body.next_index)
     return parse_argument_nodes(tokens, index)
 
+private Node locate_argument_literal(Node value, Token token):
+    if (value.kind == 'Int' || value.kind == 'Num' || value.kind == 'String' || value.kind == 'Bool'):
+        string location = token_diagnostic_location(token)
+        if (location != ''):
+            return Node(value.kind, value.value, [Node('SourceLocation', location, [])])
+    return value
+
 ParseNodesResult parse_argument_nodes(Token[] tokens, int index):
     Node[] args = []
     int current = index
@@ -283,13 +316,24 @@ ParseNodesResult parse_argument_nodes(Token[] tokens, int index):
     if (!token_is(token_at(tokens, current), 'SYMBOL', ')')):
         while (true):
             ParseResult argument = parse_expression(tokens, current)
-            args.push(argument.node)
+            args.push(locate_argument_literal(argument.node, token_at(tokens, current)))
             current = argument.next_index
             if (token_is(token_at(tokens, current), 'SYMBOL', ',')):
                 current += 1
                 continue
             break
     return ParseNodesResult(args, current)
+
+# Earlier raylib names on this line were expanded before tokenization.
+private string raylib_call_location(Token[] tokens, int index):
+    Token callee = tokens[index]
+    int column = callee.column
+    int previous = index - 1
+    while (previous >= 0 && tokens[previous].line == callee.line):
+        if (tokens[previous].kind == 'IDENTIFIER' && tokens[previous].value.starts_with('__tb_foreign_raylib_')):
+            column -= '__tb_foreign_raylib_'.length() - 'raylib.'.length()
+        previous -= 1
+    return token_diagnostic_location(Token(callee.kind, callee.value, callee.line, column))
 
 ParseResult parse_postfix(Token[] tokens, int index):
     ParseResult current_result = parse_primary(tokens, index)
@@ -302,7 +346,11 @@ ParseResult parse_postfix(Token[] tokens, int index):
             ParseNodesResult args = parse_receiver_callback_args(tokens, current + 1, current_node)
             current = expect_symbol(tokens, args.next_index, ')')
             if (current_node.kind == 'Identifier'):
-                current_node = Node('Call', current_node.value, args.nodes)
+                Node call = Node('Call', current_node.value, args.nodes)
+                if (current_node.value.starts_with('__tb_foreign_raylib_')):
+                    current_node = Node('ForeignCall', raylib_call_location(tokens, index), [call])
+                else:
+                    current_node = call
             else if (current_node.kind == 'Field'):
                 Node[] children = [current_node.children[0]]
                 for (Node arg in args.nodes):
@@ -344,7 +392,7 @@ ParseResult parse_postfix(Token[] tokens, int index):
             if (name_token.kind != 'IDENTIFIER'):
                 throw parser_error(name_token, 'expected field name')
             current += 2
-            current_node = Node('Field', name_token.value, [current_node])
+            current_node = Node('Field', name_token.value, [locate_argument_literal(current_node, token_at(tokens, index))])
             continue
         break
 
@@ -532,11 +580,11 @@ ParseResult parse_throw_statement(Token[] tokens, int index):
     ParseResult value = parse_expression(tokens, index + 1)
     return ParseResult(Node('Throw', '', [value.node]), value.next_index)
 
-ParseResult parse_continue_statement(Token[] tokens, int index):
-    return ParseResult(Node('Continue', '', []), index + 1)
-
-ParseResult parse_break_statement(Token[] tokens, int index):
-    return ParseResult(Node('Break', '', []), index + 1)
+ParseResult parse_loop_jump(Token[] tokens, int index, string kind):
+    Token target = token_at(tokens, index + 1)
+    if (target.kind == 'IDENTIFIER'):
+        return ParseResult(Node(kind, target.value, []), index + 2)
+    return ParseResult(Node(kind, '', []), index + 1)
 
 ParseResult parse_import_statement(Token[] tokens, int index):
     Token name_token = token_at(tokens, index + 1)
@@ -612,7 +660,11 @@ ParseResult parse_variable_declaration(Token[] tokens, int index):
     string label = binding.binding
     if (is_const):
         label = 'const ' + label
-    return ParseResult(Node('VarDecl', label, [value.node]), value.next_index)
+    Node[] children = [value.node]
+    string location = token_diagnostic_location(token_at(tokens, current))
+    if (location != ''):
+        children.push(Node('SourceLocation', location, []))
+    return ParseResult(Node('VarDecl', label, children), value.next_index)
 
 ParseResult parse_record_declaration(Token[] tokens, int index):
     int current = index + 1
@@ -770,7 +822,7 @@ ParseResult parse_while_statement(Token[] tokens, int index):
     Node[] children = [condition.node]
     for (Node statement in body.nodes):
         children.push(statement)
-    return ParseResult(Node('While', '', children), body.next_index)
+    return ParseResult(Node('While', token_diagnostic_location(token_at(tokens, index)), children), body.next_index)
 
 ParseResult parse_for_clause_statement(Token[] tokens, int index):
     Token token = token_at(tokens, index)
@@ -848,7 +900,7 @@ ParseResult parse_for_c_statement(Token[] tokens, int index):
     Node[] children = [init, condition, update]
     for (Node statement in body.nodes):
         children.push(statement)
-    return ParseResult(Node('For', '', children), body.next_index)
+    return ParseResult(Node('For', token_diagnostic_location(token_at(tokens, index)), children), body.next_index)
 
 ParseResult parse_for_each_statement(Token[] tokens, int index):
     int current = index + 1
@@ -971,7 +1023,7 @@ ParseResult parse_if_statement(Token[] tokens, int index):
                 if (token_is(token_at(tokens, current + 1), 'KEYWORD', 'if')):
                     ParseResult else_if = parse_if_statement(tokens, current + 1)
                     children.push(wrap_else([else_if.node]))
-                    return ParseResult(Node('If', '', children), else_if.next_index)
+                    return ParseResult(Node('If', token_diagnostic_location(token_at(tokens, index)), children), else_if.next_index)
             current += 1
             ParseNodesResult else_body = ParseNodesResult([], current)
             if (token_is(token_at(tokens, current), 'SYMBOL', ':')):
@@ -985,7 +1037,7 @@ ParseResult parse_if_statement(Token[] tokens, int index):
             children.push(wrap_else(else_body.nodes))
             current = else_body.next_index
 
-    return ParseResult(Node('If', '', children), current)
+    return ParseResult(Node('If', token_diagnostic_location(token_at(tokens, index)), children), current)
 
 ParseResult parse_switch_statement(Token[] tokens, int index):
     int current = index + 1
@@ -1039,6 +1091,8 @@ ParseResult parse_switch_statement(Token[] tokens, int index):
     current += 1
     return ParseResult(Node('Switch', '', children), current)
 
+map<string, string> FUNCTION_DECLARATION_LOCATIONS = {}
+
 FunctionDeclParseResult parse_function_declaration_parts(Token[] tokens, int index, bool is_cached, bool is_private):
     string return_type = parse_type(tokens, index)
     int current = type_end(tokens, index)
@@ -1077,6 +1131,8 @@ FunctionDeclParseResult parse_function_declaration_parts(Token[] tokens, int ind
     else:
         throw parser_error(token_at(tokens, current), 'expected function body')
 
+    if (!is_private && !DIAGNOSTIC_FILES.is_empty()):
+        FUNCTION_DECLARATION_LOCATIONS[name_token.value + '(' + join_type_strings(params, ', ') + ')'] = token_diagnostic_location(name_token)
     return FunctionDeclParseResult(return_type, name_token.value, params, body.nodes, body.next_index, is_cached, is_private)
 
 ParseResult parse_function_declaration(Token[] tokens, int index, bool is_cached, bool is_private):
@@ -1097,6 +1153,15 @@ ParseResult parse_function_declaration(Token[] tokens, int index, bool is_cached
 
 ParseResult parse_statement(Token[] tokens, int index):
     Token token = token_at(tokens, index)
+
+    if (token.kind == 'IDENTIFIER' && token_is(token_at(tokens, index + 1), 'SYMBOL', ':')):
+        int loop_index = index + 2
+        while (token_at(tokens, loop_index).kind == 'NEWLINE'):
+            loop_index += 1
+        Token next = token_at(tokens, loop_index)
+        if (token_is(next, 'KEYWORD', 'for') || token_is(next, 'KEYWORD', 'while')):
+            ParseResult loop = parse_statement(tokens, loop_index)
+            return ParseResult(Node('LabeledLoop', token.value, [loop.node]), loop.next_index)
 
     if (token_is(token, 'KEYWORD', 'private')):
         throw parser_error(token, 'private is only valid on top-level ordinary functions')
@@ -1134,9 +1199,9 @@ ParseResult parse_statement(Token[] tokens, int index):
     if (token_is(token, 'KEYWORD', 'try')):
         return parse_try_statement(tokens, index)
     if (token_is(token, 'KEYWORD', 'continue')):
-        return parse_continue_statement(tokens, index)
+        return parse_loop_jump(tokens, index, 'Continue')
     if (token_is(token, 'KEYWORD', 'break')):
-        return parse_break_statement(tokens, index)
+        return parse_loop_jump(tokens, index, 'Break')
     if (token_is(token, 'KEYWORD', 'throw')):
         return parse_throw_statement(tokens, index)
     if (token_is(token, 'KEYWORD', 'return')):
@@ -1411,9 +1476,9 @@ Token[] specialize_record_tokens(Token[] tokens):
             if (args[0].ends_with('[][]')):
                 source += '    for (int i = 0; i < counts.length(); i++):\n        ' + args[0] + ' key = counts.__tb_grid_key_at(i)\n'
             else:
-                string key_method = 'int_keys'
-                if (args[0] == 'string' || args[0].ends_with('[]')):
-                    key_method = 'keys'
+                string key_method = 'keys'
+                if (args[0] == 'int'):
+                    key_method = 'int_keys'
                 source += '    ' + args[0] + '[] keys = counts.' + key_method + '()\n    for (' + args[0] + ' key : keys):\n'
             source += '        result.push(' + concrete + '(key, counts[key]))\n    return result\n'
             append_generic_source(prefix, source, true)

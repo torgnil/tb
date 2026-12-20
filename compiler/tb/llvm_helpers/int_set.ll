@@ -17,12 +17,35 @@ entry:
 
 define private ptr @tb_bootstrap_int_set_new() {
 entry:
+  %set = call ptr @tb_int_set_with_capacity(i32 0)
+  ret ptr %set
+}
+
+define private ptr @tb_int_set_with_capacity(i32 %count) {
+entry:
+  %negative = icmp slt i32 %count, 0
+  br i1 %negative, label %fail, label %allocate
+fail:
+  call void @abort()
+  unreachable
+allocate:
+  ; The index needs strictly more than twice the live count. Its capacity
+  ; is unsigned, so even INT32_MAX entries fit with one spare slot.
+  %small = icmp ult i32 %count, 4
+  %cap = select i1 %small, i32 4, i32 %count
+  %count64 = zext i32 %count to i64
+  %twice = mul i64 %count64, 2
+  %required = add i64 %twice, 1
+  %index.cap64 = select i1 %small, i64 8, i64 %required
+  %index.cap = trunc i64 %index.cap64 to i32
+  %cap64 = zext i32 %cap to i64
+  %data.bytes = mul i64 %cap64, 8
+  %index.bytes = mul i64 %index.cap64, 8
   %set = call ptr @tb_checked_alloc(i64 40)
-  %data = call ptr @tb_checked_alloc(i64 32)
-  %hashes = call ptr @tb_checked_alloc(i64 64)
-  %index.values = call ptr @tb_checked_alloc(i64 64)
-  call void @llvm.memset.p0.i64(ptr %data, i8 0, i64 32, i1 false)
-  call void @llvm.memset.p0.i64(ptr %hashes, i8 0, i64 64, i1 false)
+  %data = call ptr @tb_checked_alloc(i64 %data.bytes)
+  %hashes = call ptr @tb_checked_alloc(i64 %index.bytes)
+  %index.values = call ptr @tb_checked_alloc(i64 %index.bytes)
+  call void @llvm.memset.p0.i64(ptr %hashes, i8 0, i64 %index.bytes, i1 false)
   %len.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 0
   %cap.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 1
   %data.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 2
@@ -30,9 +53,9 @@ entry:
   %hashes.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 4
   %index.values.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 5
   store i32 0, ptr %len.ptr
-  store i32 4, ptr %cap.ptr
+  store i32 %cap, ptr %cap.ptr
   store ptr %data, ptr %data.ptr
-  store i32 8, ptr %index.cap.ptr
+  store i32 %index.cap, ptr %index.cap.ptr
   store ptr %hashes, ptr %hashes.ptr
   store ptr %index.values, ptr %index.values.ptr
   ret ptr %set
@@ -48,6 +71,25 @@ read:
   %len.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 0
   %len = load i32, ptr %len.ptr
   ret i32 %len
+}
+
+define private ptr @tb_bootstrap_int_set_to_array(ptr %set) {
+entry:
+  %len = call i32 @tb_bootstrap_int_set_length(ptr %set)
+  %array = call ptr @tb_bootstrap_int_array_new(i32 %len)
+  %empty = icmp eq i32 %len, 0
+  br i1 %empty, label %done, label %copy
+copy:
+  %src.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 2
+  %src = load ptr, ptr %src.ptr
+  %dst.ptr = getelementptr inbounds %tb_bootstrap_int_array, ptr %array, i32 0, i32 2
+  %dst = load ptr, ptr %dst.ptr
+  %count = zext i32 %len to i64
+  %bytes = mul i64 %count, 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 %bytes, i1 false)
+  br label %done
+done:
+  ret ptr %array
 }
 
 define private i64 @tb_bootstrap_int_set_get(ptr %set, i32 %index) {
@@ -197,10 +239,20 @@ entry:
 define private i32 @tb_bootstrap_int_set_add(ptr %set, i64 %value) {
 entry:
   %len.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 0
-  %data.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 2
   %present = call i1 @tb_bootstrap_int_set_contains(ptr %set, i64 %value)
   br i1 %present, label %done, label %insert
 insert:
+  call void @tb_int_set_insert_unique(ptr %set, i64 %value)
+  br label %done
+done:
+  %result.len = load i32, ptr %len.ptr
+  ret i32 %result.len
+}
+
+define private void @tb_int_set_insert_unique(ptr %set, i64 %value) {
+entry:
+  %len.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 0
+  %data.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %set, i32 0, i32 2
   call void @tb_bootstrap_int_set_reserve_for_add(ptr %set)
   %hash = call i64 @tb_bootstrap_int_set_hash(i64 %value)
   call void @tb_bootstrap_int_set_insert_index(ptr %set, i64 %hash, i64 %value)
@@ -210,10 +262,7 @@ insert:
   store i64 %value, ptr %slot
   %next.len = add i32 %len, 1
   store i32 %next.len, ptr %len.ptr
-  br label %done
-done:
-  %result.len = load i32, ptr %len.ptr
-  ret i32 %result.len
+  ret void
 }
 
 define private i1 @tb_bootstrap_int_set_remove(ptr %set, i64 %value) {
@@ -295,9 +344,11 @@ absent:
 
 define private ptr @tb_bootstrap_int_set_union(ptr %left, ptr %right) {
 entry:
-  %result = call ptr @tb_bootstrap_int_set_clone(ptr %left)
+  ; Even with complete overlap the union needs room for the larger input.
   %len = call i32 @tb_bootstrap_int_set_length(ptr %right)
-  br label %loop.cond
+  %result = call ptr @tb_int_set_copy_with_min_capacity(ptr %left, i32 %len)
+  %same = icmp eq ptr %left, %right
+  br i1 %same, label %done, label %loop.cond
 loop.cond:
   %index = phi i32 [0, %entry], [%next.index, %loop.step]
   %keep.loop = icmp slt i32 %index, %len
@@ -315,42 +366,52 @@ done:
 
 define private ptr @tb_bootstrap_int_set_intersection(ptr %left, ptr %right) {
 entry:
-  %result = call ptr @tb_bootstrap_int_set_new()
-  %left.len = call i32 @tb_bootstrap_int_set_length(ptr %left)
-  br label %loop.cond
-loop.cond:
-  %index = phi i32 [0, %entry], [%next.index, %loop.step]
-  %keep.loop = icmp slt i32 %index, %left.len
-  br i1 %keep.loop, label %loop.body, label %done
-loop.body:
-  %item = call i64 @tb_bootstrap_int_set_get(ptr %left, i32 %index)
-  %present = call i1 @tb_bootstrap_int_set_contains(ptr %right, i64 %item)
-  br i1 %present, label %add.item, label %loop.step
-add.item:
-  %ignored = call i32 @tb_bootstrap_int_set_add(ptr %result, i64 %item)
-  br label %loop.step
-loop.step:
-  %next.index = add i32 %index, 1
-  br label %loop.cond
-done:
+  %result = call ptr @tb_int_set_filter(ptr %left, ptr %right, i1 true)
   ret ptr %result
 }
 
 define private ptr @tb_bootstrap_int_set_difference(ptr %left, ptr %right) {
 entry:
-  %result = call ptr @tb_bootstrap_int_set_new()
+  %result = call ptr @tb_int_set_filter(ptr %left, ptr %right, i1 false)
+  ret ptr %result
+}
+
+define private ptr @tb_int_set_filter(ptr %left, ptr %right, i1 %keep.present) {
+entry:
   %left.len = call i32 @tb_bootstrap_int_set_length(ptr %left)
+  %right.len = call i32 @tb_bootstrap_int_set_length(ptr %right)
+  %same = icmp eq ptr %left, %right
+  %empty = icmp eq i32 %right.len, 0
+  %known = or i1 %same, %empty
+  br i1 %known, label %shortcut, label %prepare
+shortcut:
+  %keep.all = icmp eq i1 %same, %keep.present
+  br i1 %keep.all, label %copy, label %none
+copy:
+  %all = call ptr @tb_int_set_copy_with_min_capacity(ptr %left, i32 0)
+  ret ptr %all
+none:
+  %nothing = call ptr @tb_bootstrap_int_set_new()
+  ret ptr %nothing
+prepare:
+  ; Difference loses at most right.len elements. Intersection may be empty.
+  %delta = sub i32 %left.len, %right.len
+  %positive = icmp sgt i32 %delta, 0
+  %minimum = select i1 %positive, i32 %delta, i32 0
+  %capacity = select i1 %keep.present, i32 0, i32 %minimum
+  %result = call ptr @tb_int_set_with_capacity(i32 %capacity)
   br label %loop.cond
 loop.cond:
-  %index = phi i32 [0, %entry], [%next.index, %loop.step]
+  %index = phi i32 [0, %prepare], [%next.index, %loop.step]
   %keep.loop = icmp slt i32 %index, %left.len
   br i1 %keep.loop, label %loop.body, label %done
 loop.body:
   %item = call i64 @tb_bootstrap_int_set_get(ptr %left, i32 %index)
   %present = call i1 @tb_bootstrap_int_set_contains(ptr %right, i64 %item)
-  br i1 %present, label %loop.step, label %add.item
+  %keep = icmp eq i1 %present, %keep.present
+  br i1 %keep, label %add.item, label %loop.step
 add.item:
-  %ignored = call i32 @tb_bootstrap_int_set_add(ptr %result, i64 %item)
+  call void @tb_int_set_insert_unique(ptr %result, i64 %item)
   br label %loop.step
 loop.step:
   %next.index = add i32 %index, 1
@@ -386,8 +447,18 @@ entry:
 null:
   ret ptr null
 copy:
-  %clone = call ptr @tb_bootstrap_int_set_new()
+  %clone = call ptr @tb_int_set_copy_with_min_capacity(ptr %set, i32 0)
+  ret ptr %clone
+}
+
+define private ptr @tb_int_set_copy_with_min_capacity(ptr %set, i32 %minimum) {
+copy:
   %len = call i32 @tb_bootstrap_int_set_length(ptr %set)
+  %larger = icmp sgt i32 %minimum, %len
+  %capacity = select i1 %larger, i32 %minimum, i32 %len
+  %clone = call ptr @tb_int_set_with_capacity(i32 %capacity)
+  %data.ptr = getelementptr inbounds %tb_bootstrap_int_set, ptr %clone, i32 0, i32 2
+  %data = load ptr, ptr %data.ptr
   br label %loop.cond
 loop.cond:
   %index = phi i32 [0, %copy], [%next.index, %loop.step]
@@ -395,12 +466,17 @@ loop.cond:
   br i1 %keep.loop, label %loop.body, label %done
 loop.body:
   %value = call i64 @tb_bootstrap_int_set_get(ptr %set, i32 %index)
-  %ignored = call i32 @tb_bootstrap_int_set_add(ptr %clone, i64 %value)
+  ; Source entries are already unique and in insertion order.
+  %slot = getelementptr inbounds i64, ptr %data, i32 %index
+  store i64 %value, ptr %slot
+  %hash = call i64 @tb_bootstrap_int_set_hash(i64 %value)
+  call void @tb_bootstrap_int_set_insert_index(ptr %clone, i64 %hash, i64 %value)
   br label %loop.step
 loop.step:
   %next.index = add i32 %index, 1
   br label %loop.cond
 done:
+  store i32 %len, ptr %clone
   ret ptr %clone
 }
 
@@ -452,4 +528,16 @@ done:
   %close = call i32 @putchar(i32 125)
   %nl = call i32 @putchar(i32 10)
   ret i32 0
+}
+
+define private ptr @tb_int_set_copy_or_empty(ptr %set) {
+entry:
+  %missing = icmp eq ptr %set, null
+  br i1 %missing, label %empty, label %copy
+empty:
+  %fresh = call ptr @tb_bootstrap_int_set_new()
+  ret ptr %fresh
+copy:
+  %snapshot = call ptr @tb_bootstrap_int_set_clone(ptr %set)
+  ret ptr %snapshot
 }

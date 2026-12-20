@@ -233,10 +233,10 @@ done:
   store ptr %prior.handler, ptr @__tb_exception_handler
   ret ptr %result
 }
-define private ptr @tb_bootstrap_int_array_flat_map_expr(ptr %array, ptr %callback, i1 %release.array.on.exception) {
+define private ptr @tb_bootstrap_int_array_flat_map_expr(ptr %array, ptr %callback, i1 %release.array.on.exception, ptr %new.result, ptr %consume.chunk, ptr %free.result) {
 entry:
   %len = call i32 @tb_bootstrap_int_array_length(ptr %array)
-  %result = call ptr @tb_bootstrap_int_array_new(i32 0)
+  %result = call ptr %new.result(i32 0)
   %env = alloca [192 x i8]
   %env.ptr = getelementptr [192 x i8], ptr %env, i32 0, i32 0
   %prior.handler = load ptr, ptr @__tb_exception_handler
@@ -254,28 +254,14 @@ outer.cond:
 outer.body:
   %item = call i64 @tb_bootstrap_int_array_get(ptr %array, i32 %outer.index)
   %chunk = call ptr %callback(i64 %item)
-  %chunk.len = call i32 @tb_bootstrap_int_array_length(ptr %chunk)
-  br label %inner.cond
-inner.cond:
-  %inner.index = phi i32 [0, %outer.body], [%inner.next, %inner.step]
-  %keep.inner = icmp slt i32 %inner.index, %chunk.len
-  br i1 %keep.inner, label %inner.body, label %inner.done
-inner.body:
-  %chunk.item = call i64 @tb_bootstrap_int_array_get(ptr %chunk, i32 %inner.index)
-  %appended = call i32 @tb_bootstrap_int_array_push(ptr %result, i64 %chunk.item)
-  br label %inner.step
-inner.step:
-  %inner.next = add i32 %inner.index, 1
-  br label %inner.cond
-inner.done:
-  call void @tb_bootstrap_int_array_free(ptr %chunk)
+  call void %consume.chunk(ptr %result, ptr %chunk)
   br label %outer.step
 outer.step:
   %outer.next = add i32 %outer.index, 1
   br label %outer.cond
 callback.exception:
   store ptr %prior.handler, ptr @__tb_exception_handler
-  call void @tb_bootstrap_int_array_free(ptr %result)
+  call void %free.result(ptr %result)
   br i1 %release.array.on.exception, label %callback.exception.free.array, label %callback.exception.rethrow
 callback.exception.free.array:
   call void @tb_bootstrap_int_array_free(ptr %array)
@@ -287,10 +273,10 @@ done:
   store ptr %prior.handler, ptr @__tb_exception_handler
   ret ptr %result
 }
-define private ptr @tb_bootstrap_int_array_flat_map_expr_captured(ptr %array, ptr %callback, ptr %context, i1 %release.array.on.exception) {
+define private ptr @tb_bootstrap_int_array_flat_map_expr_captured(ptr %array, ptr %callback, ptr %context, i1 %release.array.on.exception, ptr %new.result, ptr %consume.chunk, ptr %free.result) {
 entry:
   %len = call i32 @tb_bootstrap_int_array_length(ptr %array)
-  %result = call ptr @tb_bootstrap_int_array_new(i32 0)
+  %result = call ptr %new.result(i32 0)
   %env = alloca [192 x i8]
   %env.ptr = getelementptr [192 x i8], ptr %env, i32 0, i32 0
   %prior.handler = load ptr, ptr @__tb_exception_handler
@@ -308,28 +294,14 @@ outer.cond:
 outer.body:
   %item = call i64 @tb_bootstrap_int_array_get(ptr %array, i32 %outer.index)
   %chunk = call ptr %callback(i64 %item, ptr %context)
-  %chunk.len = call i32 @tb_bootstrap_int_array_length(ptr %chunk)
-  br label %inner.cond
-inner.cond:
-  %inner.index = phi i32 [0, %outer.body], [%inner.next, %inner.step]
-  %keep.inner = icmp slt i32 %inner.index, %chunk.len
-  br i1 %keep.inner, label %inner.body, label %inner.done
-inner.body:
-  %chunk.item = call i64 @tb_bootstrap_int_array_get(ptr %chunk, i32 %inner.index)
-  %appended = call i32 @tb_bootstrap_int_array_push(ptr %result, i64 %chunk.item)
-  br label %inner.step
-inner.step:
-  %inner.next = add i32 %inner.index, 1
-  br label %inner.cond
-inner.done:
-  call void @tb_bootstrap_int_array_free(ptr %chunk)
+  call void %consume.chunk(ptr %result, ptr %chunk)
   br label %outer.step
 outer.step:
   %outer.next = add i32 %outer.index, 1
   br label %outer.cond
 callback.exception:
   store ptr %prior.handler, ptr @__tb_exception_handler
-  call void @tb_bootstrap_int_array_free(ptr %result)
+  call void %free.result(ptr %result)
   br i1 %release.array.on.exception, label %callback.exception.free.array, label %callback.exception.rethrow
 callback.exception.free.array:
   call void @tb_bootstrap_int_array_free(ptr %array)

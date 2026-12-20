@@ -111,7 +111,7 @@ bool is_managed_type(string type_name, string[] record_names, string[] enum_name
         return true
     if (type_name.ends_with('[]')):
         return true
-    if (type_name.starts_with('set<') || type_name.starts_with('map<')):
+    if (type_name.starts_with('set<') || type_name.starts_with('map<') || type_name.starts_with('queue<')):
         return true
     if (type_name in enum_names):
         return false
@@ -156,7 +156,7 @@ OwnershipIdentifierTargetCache build_ownership_identifier_target_cache(ParsedFun
     string[] binding_decls = []
     for (BlockIR block in function_ir.blocks):
         for (LinearInstruction op in block.instructions):
-            if (op.kind == 'value' && op.detail == 'identifier' && op.args.length() == 1):
+            if (op.kind == 'value' && op.detail == 'identifier' && op.args.length() >= 1):
                 string current = named_binding_decl_cached(binding_cache, op.args[0])
                 if (current != ''):
                     temp_names.push(op.lhs.substring(0))
@@ -285,9 +285,9 @@ string identifier_target_binding_cached(OwnershipIdentifierTargetCache cache, st
         index -= 1
     return ''
 
-string borrowed_primitive_array_named_sort_receiver_binding(ParsedFunction function_ir, OwnershipTempMetaCache cache, OwnershipIdentifierTargetCache identifier_target_cache, string temp_name):
+string borrowed_array_sort_receiver_binding(ParsedFunction function_ir, OwnershipTempMetaCache cache, OwnershipIdentifierTargetCache identifier_target_cache, string temp_name):
     string result_type = normalize_llvm_type_name(lookup_temp_result_type_cached(cache, temp_name))
-    if (result_type != 'int[]' && result_type != 'bool[]' && result_type != 'string[]'):
+    if (!result_type.ends_with('[]')):
         return ''
     if (lookup_temp_ownership_mode_cached(cache, temp_name) != 'borrowed'):
         return ''
@@ -297,12 +297,12 @@ string borrowed_primitive_array_named_sort_receiver_binding(ParsedFunction funct
                 if (op.args.length() >= 2):
                     if (op.args[0] == 'sort'):
                         string receiver_type = normalize_llvm_type_name(lookup_temp_result_type_cached(cache, op.args[1]))
-                        bool sort_arity_supported = op.args.length() == 2 || (receiver_type == 'int[]' && op.args.length() == 3)
-                        if (sort_arity_supported && (receiver_type == 'int[]' || receiver_type == 'bool[]' || receiver_type == 'string[]')):
+                        bool sort_arity_supported = op.args.length() == 2 || op.args.length() == 3
+                        if (sort_arity_supported && receiver_type == result_type):
                             string receiver_binding = identifier_target_binding_cached(identifier_target_cache, op.args[1])
                             if (receiver_binding != ''):
                                 return receiver_binding
-                            return borrowed_primitive_array_named_sort_receiver_binding(function_ir, cache, identifier_target_cache, op.args[1])
+                            return borrowed_array_sort_receiver_binding(function_ir, cache, identifier_target_cache, op.args[1])
     return ''
 
 string named_binding_decl(ParsedFunction function_ir, string name):
@@ -583,7 +583,7 @@ LinearInstruction[] apply_ownership_to_instructions(ParsedFunction function_ir, 
                 if (binding_decl != '' && binding_is_managed_cached(binding_decl, record_names, enum_names)):
                     if (source_binding_decl == binding_decl):
                         continue
-                    string sort_receiver_binding_decl = borrowed_primitive_array_named_sort_receiver_binding(function_ir, cache, identifier_target_cache, op.args[0])
+                    string sort_receiver_binding_decl = borrowed_array_sort_receiver_binding(function_ir, cache, identifier_target_cache, op.args[0])
                     if (sort_receiver_binding_decl == binding_decl):
                         continue
             if (binding_decl != '' && binding_is_managed_cached(binding_decl, record_names, enum_names)):
@@ -692,10 +692,13 @@ BlockIR apply_ownership_to_block(ParsedFunction function_ir, OwnershipTempMetaCa
                 prepare_bool_array_array_return = normalized_return_type == 'bool[][]'
                 prepare_bool_array_return = normalized_return_type == 'bool[]'
                 prepare_int_array_return = normalized_return_type == 'int[]'
-                prepare_record_array_return = normalized_return_type.ends_with('[]') && record_name_from_type(array_item_type(normalized_return_type)) != ''
+                prepare_record_array_return = normalized_return_type.ends_with('[]') && record_array_leaf(normalized_return_type) != ''
                 prepare_int_set_return = normalized_return_type == 'set<int>'
                 prepare_string_set_return = normalized_return_type == 'set<string>'
                 string returned_binding = identifier_target_binding_cached(identifier_target_cache, terminator.args[0])
+                if (returned_binding == '' && !ownership_is_owned_mode(lookup_temp_ownership_mode_cached(cache, terminator.args[0]))):
+                    if (normalized_return_type == 'string[]' || normalized_return_type == 'set<int[]>' || normalized_return_type.starts_with('queue<') || normalized_return_type.starts_with('map<') || record_type_exists(record_names, normalized_return_type)):
+                        instructions.push(LinearInstruction('prepare_return_borrowed_value', '', '', '', normalized_return_type, [terminator.args[0]]))
                 if (returned_binding != ''):
                     BindingIR binding = ir_parse_binding_decl(returned_binding)
                     if (ir_is_conditional_binding(binding.name) && normalized_return_type != 'string'):

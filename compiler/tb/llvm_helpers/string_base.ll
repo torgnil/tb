@@ -1009,16 +1009,9 @@ entry:
   %total.len = add i64 %digits, %sign.len
   ret i64 %total.len
 }
-define private void @tb_bootstrap_write_int_decimal(ptr %dst, i64 %value) {
+; Write a magnitude backwards from the exclusive end, returning its first digit.
+define private ptr @tb_write_uint_decimal_backwards(ptr %term, i64 %magnitude) {
 entry:
-  %is.negative = icmp slt i64 %value, 0
-  %magnitude.neg = sub i64 0, %value
-  %magnitude = select i1 %is.negative, i64 %magnitude.neg, i64 %value
-  %digit.count = call i64 @tb_bootstrap_uint_decimal_length(i64 %magnitude)
-  %sign.len = select i1 %is.negative, i64 1, i64 0
-  %total.len = add i64 %digit.count, %sign.len
-  %term = getelementptr inbounds i8, ptr %dst, i64 %total.len
-  store i8 0, ptr %term
   br label %digits.cond
 digits.cond:
   %current = phi i64 [%magnitude, %entry], [%next.current, %digits.step]
@@ -1034,12 +1027,60 @@ digits.step:
   %next.current = udiv i64 %current, 10
   br label %digits.cond
 digits.done:
+  ret ptr %prev.ptr
+}
+define private void @tb_bootstrap_write_int_decimal(ptr %dst, i64 %value) {
+entry:
+  %is.negative = icmp slt i64 %value, 0
+  %magnitude.neg = sub i64 0, %value
+  %magnitude = select i1 %is.negative, i64 %magnitude.neg, i64 %value
+  %digit.count = call i64 @tb_bootstrap_uint_decimal_length(i64 %magnitude)
+  %sign.len = select i1 %is.negative, i64 1, i64 0
+  %total.len = add i64 %digit.count, %sign.len
+  %term = getelementptr inbounds i8, ptr %dst, i64 %total.len
+  store i8 0, ptr %term
+  %first = call ptr @tb_write_uint_decimal_backwards(ptr %term, i64 %magnitude)
   br i1 %is.negative, label %write.sign, label %done
 write.sign:
   store i8 45, ptr %dst
   br label %done
 done:
   ret void
+}
+define private ptr @tb_bootstrap_int_to_base(i64 %value, i64 %shift) {
+entry:
+  %buffer = alloca [24 x i8], align 1
+  %end = getelementptr inbounds i8, ptr %buffer, i64 23
+  store i8 0, ptr %end
+  %negative = icmp slt i64 %value, 0
+  %negated = sub i64 0, %value
+  %magnitude = select i1 %negative, i64 %negated, i64 %value
+  %base = shl i64 1, %shift
+  %mask = sub i64 %base, 1
+  br label %digits
+digits:
+  %remaining = phi i64 [%magnitude, %entry], [%next, %digits]
+  %cursor = phi ptr [%end, %entry], [%digit.ptr, %digits]
+  %digit = and i64 %remaining, %mask
+  %decimal = icmp ult i64 %digit, 10
+  %offset = select i1 %decimal, i64 48, i64 87
+  %code = add i64 %digit, %offset
+  %byte = trunc i64 %code to i8
+  %digit.ptr = getelementptr inbounds i8, ptr %cursor, i64 -1
+  store i8 %byte, ptr %digit.ptr
+  %next = lshr i64 %remaining, %shift
+  %more = icmp ne i64 %next, 0
+  br i1 %more, label %digits, label %sign
+sign:
+  br i1 %negative, label %minus, label %done
+minus:
+  %minus.ptr = getelementptr inbounds i8, ptr %digit.ptr, i64 -1
+  store i8 45, ptr %minus.ptr
+  br label %done
+done:
+  %start = phi ptr [%digit.ptr, %sign], [%minus.ptr, %minus]
+  %text = call ptr @tb_bootstrap_string_copy(ptr %start)
+  ret ptr %text
 }
 define private ptr @tb_bootstrap_int_to_string(i64 %value) {
 entry:
