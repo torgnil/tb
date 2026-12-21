@@ -278,7 +278,7 @@ string[] collect_submit_unavailable_names(Node node, string[] names):
 bool program_needs_callback_rewrite(Node node, bool include_submit, bool include_extend):
     if (node.kind == 'Lambda' || node.kind == 'Lambda0' || node.kind == 'Lambda2'):
         return true
-    if (include_extend && node.kind == 'MethodCall' && (sequence_method(node.value) || choice_method(node.value))):
+    if (include_extend && node.kind == 'MethodCall' && (node.value == 'parse' || sequence_method(node.value) || choice_method(node.value))):
         return true
     if (include_extend && (pair_method(node) || (node.kind == 'MethodCall' && collection_key_method(node.value)))):
         return true
@@ -2413,6 +2413,100 @@ private Node grouping_helper(Node node, string name, string source, string key, 
     body.push(Node('Return', '', [output]))
     return Node('Function', result_type + ' ' + name, body)
 
+record TextPattern(string[] literals, string[] types, string result_type)
+
+private TextPattern parse_text_pattern(Node node):
+    if (node.children.length() != 2 || node.children[1].kind != 'String'):
+        throw 'parse expects one string literal pattern'
+    string pattern = node.children[1].value
+    string[] literals = []
+    string[] types = []
+    string literal = ''
+    int i = 0
+    while (i < pattern.length()):
+        string ch = pattern[i]
+        if ((ch == '{' || ch == '}') && i + 1 < pattern.length() && pattern[i + 1] == ch):
+            literal += ch
+            i += 2
+            continue
+        if (ch == '}'):
+            throw 'parse: unmatched closing brace'
+        if (ch != '{'):
+            literal += ch
+            i += 1
+            continue
+        if (literal.is_empty() && !types.is_empty()):
+            throw 'parse: adjacent fields require a literal separator'
+        literals.push(literal)
+        literal = ''
+        int start = i
+        while (i < pattern.length() && pattern[i] != '}'):
+            i += 1
+        if (i == pattern.length()):
+            throw 'parse: unclosed field'
+        i += 1
+        string field = pattern[start:i]
+        if (field == '{}' || field == '{:string}'):
+            types.push('string')
+        else if (field == '{:int}'):
+            types.push('int')
+        else:
+            throw 'parse: unsupported field ' + field
+    if (types.is_empty()):
+        throw 'parse: pattern requires at least one field'
+    literals.push(literal)
+    string result = types[0]
+    if (types.length() > 1):
+        result = tuple_type_name(types)
+    return TextPattern(literals, types, result)
+
+private Node pattern_mismatch(Node condition):
+    Node message = Node('String', 'parse: pattern mismatch', [])
+    return Node('If', '', [condition, Node('Throw', '', [message])])
+
+# Find all capture boundaries before converting any fields. Literal text goes
+# into string nodes directly, never into generated source code.
+private Node text_pattern_helper(TextPattern pattern, string helper):
+    Node[] body = [Node('Param', 'const string text', [])]
+    Node text = Node('Identifier', 'text', [])
+    Node length = Node('Identifier', 'length', [])
+    body.push(Node('VarDecl', 'int length', [Node('MethodCall', 'length', [text])]))
+    string prefix = pattern.literals[0]
+    if (!prefix.is_empty()):
+        Node matches = Node('MethodCall', 'starts_with', [text, Node('String', prefix, [])])
+        body.push(pattern_mismatch(Node('Unary', '!', [matches])))
+    Node start = Node('Int', prefix.length().to_string(), [])
+    Node[] values = []
+    for (int i = 0; i < pattern.types.length(); i += 1):
+        string separator = pattern.literals[i + 1]
+        Node literal = Node('String', separator, [])
+        Node width = Node('Int', separator.length().to_string(), [])
+        string name = 'end' + i.to_string()
+        Node end = Node('Identifier', name, [])
+        if (i + 1 == pattern.types.length()):
+            body.push(Node('VarDecl', 'int ' + name, [Node('Binary', '-', [length, width])]))
+            body.push(pattern_mismatch(Node('Binary', '<', [end, start])))
+            if (!separator.is_empty()):
+                Node matches = Node('MethodCall', 'starts_with_at', [text, literal, end])
+                body.push(pattern_mismatch(Node('Unary', '!', [matches])))
+        else:
+            body.push(Node('VarDecl', 'int ' + name, [start]))
+            Node matches = Node('MethodCall', 'starts_with_at', [text, literal, end])
+            Node missing = pattern_mismatch(Node('Binary', '>=', [end, length]))
+            Node advance = Node('Assign', '', [end, Node('Binary', '+', [end, Node('Int', '1', [])])])
+            body.push(Node('While', '', [Node('Unary', '!', [matches]), missing, advance]))
+        Node capture = Node('Slice', '', [text, start, end])
+        if (pattern.types[i] == 'int'):
+            values.push(Node('MethodCall', 'to_int', [capture]))
+        else:
+            values.push(capture)
+        start = Node('Binary', '+', [end, width])
+    Node result = values[0]
+    if (values.length() > 1):
+        result = Node('Call', '$tuple', values)
+    body.push(Node('Return', '', [result]))
+    return Node('Function', pattern.result_type + ' ' + helper, body)
+
 private bool choice_method(string name):
     return name == 'combinations' || name == 'permutations'
 
@@ -2694,6 +2788,8 @@ private string callback_expression_type(Node node, BindingIR[] bindings, Node[] 
             return infer_call_type(node.value, [])
     if (node.kind == 'MethodCall' && node.children.length() > 0):
         string receiver = callback_expression_type(node.children[0], bindings, declarations)
+        if (node.value == 'parse'):
+            return parse_text_pattern(node).result_type
         if (array_aggregate_method(node.value)):
             return 'int'
         if (collection_key_method(node.value)):
@@ -3117,6 +3213,14 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
             generated.push(extremum_helper(node.value, helper, source, key, callback))
         else:
             generated.push(grouping_helper(node, helper, source, key, callback))
+        return SubmitScopedRewrite(Node('Call', helper, [rewritten_children[0]]), generated, current_names, current_index + 1, bindings)
+    if (node.kind == 'MethodCall' && node.value == 'parse' && submit_lambda_helper(functions, node.value).kind == ''):
+        TextPattern pattern = parse_text_pattern(node)
+        string receiver = callback_expression_type(node.children[0], bindings, functions)
+        if (receiver != '' && receiver != '?' && receiver != 'unknown' && receiver != 'string'):
+            throw 'parse requires a string receiver, got ' + receiver
+        string helper = 'string.parse.' + current_index.to_string()
+        generated.push(text_pattern_helper(pattern, helper))
         return SubmitScopedRewrite(Node('Call', helper, [rewritten_children[0]]), generated, current_names, current_index + 1, bindings)
     if (node.kind == 'ChoiceIteration' || (node.kind == 'MethodCall' && choice_method(node.value) && submit_lambda_helper(functions, node.value).kind == '')):
         string source = choice_source(node, bindings, functions)
@@ -7697,7 +7801,7 @@ ProgramIR lower_specialized_tokens_ir(Token[] tokens):
         if (token_is(token, 'SYMBOL', '->')):
             has_arrow_symbol = true
         if (follows_dot && token.kind == 'IDENTIFIER'):
-            if (token.value == 'enumerate' || token.value == 'zip' || collection_key_method(token.value) || sequence_method(token.value) || choice_method(token.value)):
+            if (token.value == 'parse' || token.value == 'enumerate' || token.value == 'zip' || collection_key_method(token.value) || sequence_method(token.value) || choice_method(token.value)):
                 has_collection_method = true
             if (token.value == 'map'):
                 has_map_method = true

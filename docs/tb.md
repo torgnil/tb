@@ -1524,6 +1524,31 @@ String helpers
 
 Managed string allocation aborts if its requested length is invalid or storage cannot be allocated.
 
+- `text.parse(pattern)` matches a whole string against a string literal.
+  The compiler uses the fields in the pattern to determine the return type.
+  One field returns a scalar. Multiple fields return a tuple in field order.
+
+  ```tb
+  string line = 'RRP is at -12,+34'
+  const (name, x, y) = line.parse('{} is at {:int},{:int}')
+  int id = 'id=42'.parse('id={:int}')
+  ```
+
+  - `{}` and `{:string}` capture text exactly, including whitespace or
+    an empty string. `{:int}` uses the signed 64-bit rules of `to_int()`.
+    Write `{{` or `}}` for a literal brace.
+  - The prefix and suffix must match the beginning and end of the input.
+    Each interior separator matches its first occurrence after the previous
+    field starts. There is no backtracking. For example, `'a:b:c'.parse('{}:{}')`
+    returns `('a', 'b:c')`.
+  - A missing literal or overlapping prefix and suffix raises
+    `parse: pattern mismatch`. Once the structure matches, an invalid or
+    out-of-range integer raises `to_int: invalid integer`.
+  - Patterns must contain at least one field. Adjacent fields without a
+    literal separator, unmatched braces, unknown field types and nonliteral
+    patterns are compile errors. A declared function named `parse` keeps
+    precedence.
+
 - With `import strings;`, these parsing helpers return new arrays. Empty
   input or no matches produce an empty array.
   - `text.ints()` extracts runs of ASCII digits in order. A `+` or `-`
