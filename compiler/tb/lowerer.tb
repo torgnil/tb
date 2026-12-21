@@ -278,7 +278,7 @@ string[] collect_submit_unavailable_names(Node node, string[] names):
 bool program_needs_callback_rewrite(Node node, bool include_submit, bool include_extend):
     if (node.kind == 'Lambda' || node.kind == 'Lambda0' || node.kind == 'Lambda2'):
         return true
-    if (include_extend && pair_method(node)):
+    if (include_extend && (pair_method(node) || (node.kind == 'MethodCall' && grouping_name(node.value)))):
         return true
     if (include_extend && ((node.kind == 'Assign' && node.value == '+') || (node.kind == 'MethodCall' && node.value == 'extend'))):
         return true
@@ -2300,6 +2300,71 @@ private BindingIR local_binding_hint(Node node, BindingIR[] bindings, Node[] dec
             return BindingIR(binding.type_name == '?' ? hint : 'const ' + hint, binding.name)
     return binding
 
+private bool grouping_name(string name):
+    return name == 'frequencies' || name == 'distinct' || name == 'group_by'
+
+private string grouping_key_type(Node node, string source, Node[] functions):
+    if (source != 'int[]' && source != 'string[]'):
+        throw node.value + ' requires int[] or string[]'
+    string item = array_item_type(source)
+    if (node.value != 'group_by'):
+        if (node.children.length() != 1):
+            throw node.value + ' expects no arguments'
+        return item
+    if (node.children.length() != 2):
+        throw 'group_by expects one callback'
+    Node callback = node.children[1]
+    string key = ''
+    if (callback.kind == 'Lambda' && callback.children.length() == 1):
+        BindingIR param = ir_parse_binding_decl(callback.value)
+        if (param.type_name != '?' && param.type_name != item):
+            throw 'group_by callback parameter must be ' + item
+        key = callback_expression_type(callback.children[0], [BindingIR(item, param.name)], functions)
+    else if (callback.kind == 'Identifier'):
+        Node helper = unique_array_callback(functions, callback.value, 'group_by callback')
+        if (helper.kind == ''):
+            throw 'unknown group_by callback ' + callback.value
+        key = ir_parse_binding_decl(helper.value).type_name
+    else:
+        throw 'group_by expects a unary expression lambda or named function'
+    if (key != 'int' && key != 'string'):
+        throw 'group_by callback must return int or string'
+    return key
+
+private string grouping_map_type(string operation, string source, string key):
+    string value = operation == 'group_by' ? source : 'int'
+    return 'map<' + key + ', ' + value + '>'
+
+private Node grouping_helper(Node node, string name, string source, string key, string callback):
+    string result_type = grouping_map_type(node.value, source, key)
+    Node result = Node('Identifier', 'result', [])
+    Node input = Node('Identifier', 'input', [])
+    Node item = Node('Identifier', 'item', [])
+    Node[] body = [Node('Param', 'const ' + source + ' input', []), Node('VarDecl', result_type + ' result', [Node('Map', '', [])])]
+    Node output = result
+    Node[] loop = [input]
+    if (node.value == 'distinct'):
+        result_type = source
+        output = Node('Identifier', 'unique', [])
+        body.push(Node('VarDecl', source + ' unique', [Node('Array', '', [])]))
+        Node missing = Node('Binary', 'not in', [item, result])
+        Node mark = Node('Assign', '', [Node('Index', '', [result, item]), Node('Int', '1', [])])
+        Node push = Node('ExprStmt', '', [Node('MethodCall', 'push', [output, item])])
+        loop.push(Node('If', '', [missing, mark, push]))
+    else if (node.value == 'group_by'):
+        Node group = Node('Identifier', 'group', [])
+        loop.push(Node('VarDecl', key + ' group', [Node('Call', callback, [item])]))
+        Node bucket = Node('Index', '', [result, group])
+        Node missing = Node('Binary', 'not in', [group, result])
+        loop.push(Node('If', '', [missing, Node('Assign', '', [bucket, Node('Array', '', [])])]))
+        loop.push(Node('ExprStmt', '', [Node('MethodCall', 'push', [bucket, item])]))
+    else:
+        Node count = Node('Index', '', [result, item])
+        loop.push(Node('Assign', '+', [count, Node('Binary', '+', [count, Node('Int', '1', [])])]))
+    body.push(Node('ForEach', array_item_type(source) + ' item', loop))
+    body.push(Node('Return', '', [output]))
+    return Node('Function', result_type + ' ' + name, body)
+
 private bool pair_method(Node node):
     return node.kind == 'MethodCall' && (node.value == 'enumerate' || node.value == 'zip')
 
@@ -2366,6 +2431,8 @@ private string callback_expression_type(Node node, BindingIR[] bindings, Node[] 
         return known
     if (node.kind == 'Field' || node.kind == 'Index'):
         string base = callback_expression_type(node.children[0], bindings, declarations)
+        if (node.kind == 'Index' && base == 'string'):
+            return 'string'
         if (base != '' && base != 'unknown'):
             Node access = Node(node.kind, node.value, [Node('Identifier', 'receiver', [])])
             return const_type_of_expression(access, [BindingIR(base, 'receiver')], declarations)
@@ -2414,6 +2481,13 @@ private string callback_expression_type(Node node, BindingIR[] bindings, Node[] 
             return infer_call_type(node.value, [])
     if (node.kind == 'MethodCall' && node.children.length() > 0):
         string receiver = callback_expression_type(node.children[0], bindings, declarations)
+        if (grouping_name(node.value)):
+            if (receiver == '' || receiver == '?' || receiver == 'unknown'):
+                return ''
+            string key = grouping_key_type(node, receiver, declarations)
+            if (node.value == 'distinct'):
+                return receiver
+            return grouping_map_type(node.value, receiver, key)
         if (pair_method(node)):
             if (receiver == '' || receiver == '?' || receiver == 'unknown'):
                 return ''
@@ -2781,6 +2855,20 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
         current_index = rewritten_child.next_index
 
     Node rewritten = Node(node.kind, node.value, rewritten_children)
+    if (node.kind == 'MethodCall' && grouping_name(node.value) && submit_lambda_helper(functions, node.value).kind == ''):
+        string source = callback_expression_type(node.children[0], bindings, functions)
+        string key = grouping_key_type(node, source, functions)
+        string helper = 'array.' + node.value + '.' + current_index.to_string()
+        string callback = ''
+        if (node.value == 'group_by'):
+            Node cb = rewritten_children[1]
+            callback = cb.value
+            if (cb.kind == 'Lambda'):
+                callback = helper + '.key'
+                Node param = Node('Param', cb.value, [])
+                generated.push(Node('Function', key + ' ' + callback, [param, Node('Return', '', cb.children)]))
+        generated.push(grouping_helper(node, helper, source, key, callback))
+        return SubmitScopedRewrite(Node('Call', helper, [rewritten_children[0]]), generated, current_names, current_index + 1, bindings)
     if (pair_method(node) && submit_lambda_helper(functions, node.value).kind == ''):
         string pair = pair_result_type(node, bindings, functions)
         string helper = 'array.' + node.value + '.' + current_index.to_string()
@@ -7132,7 +7220,7 @@ ProgramIR lower_tokens_ir(Token[] tokens):
 ProgramIR lower_specialized_tokens_ir(Token[] tokens):
     FUNCTION_DECLARATION_LOCATIONS = {}
     LOWER_DIRECT_RANGE_FOREACH = false
-    bool has_pair_method = false
+    bool has_collection_method = false
     bool has_extension = false
     bool has_binary_callback_identifier = false
     bool has_submit_identifier = false
@@ -7154,8 +7242,8 @@ ProgramIR lower_specialized_tokens_ir(Token[] tokens):
         if (token_is(token, 'SYMBOL', '->')):
             has_arrow_symbol = true
         if (follows_dot && token.kind == 'IDENTIFIER'):
-            if (token.value == 'enumerate' || token.value == 'zip'):
-                has_pair_method = true
+            if (token.value == 'enumerate' || token.value == 'zip' || grouping_name(token.value)):
+                has_collection_method = true
             if (token.value == 'map'):
                 has_map_method = true
             else if (token.value == 'all' || token.value == 'any'):
@@ -7171,7 +7259,7 @@ ProgramIR lower_specialized_tokens_ir(Token[] tokens):
             has_const = true
     if (!has_arrow_symbol && (has_map_method || has_filter_identifier) && tokens_may_have_bare_array_callback(tokens)):
         has_named_array_callback = program_has_visible_named_array_callback(parse_specialized_program(tokens))
-    bool needs_program = has_pair_method || has_extension || has_array_predicate || has_named_array_callback || ((has_binary_callback_identifier || has_submit_identifier || has_map_method || has_filter_identifier || has_flat_map_identifier) && has_arrow_symbol)
+    bool needs_program = has_collection_method || has_extension || has_array_predicate || has_named_array_callback || ((has_binary_callback_identifier || has_submit_identifier || has_map_method || has_filter_identifier || has_flat_map_identifier) && has_arrow_symbol)
     bool has_range_foreach = tokens_have_direct_range_foreach(tokens)
     bool has_private_global = false
     bool has_private_record = false

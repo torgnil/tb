@@ -305,7 +305,7 @@ ParseResult parse_primary(Token[] tokens, int index):
     throw parser_error(token, 'expected primary expression')
 
 bool array_callback_method(string name):
-    return name == 'map' || name == 'filter' || name == 'flat_map' || name == 'reduce' || name == 'sort' || name == 'create_prio_q' || name == 'all' || name == 'any'
+    return name == 'group_by' || name == 'map' || name == 'filter' || name == 'flat_map' || name == 'reduce' || name == 'sort' || name == 'create_prio_q' || name == 'all' || name == 'any'
 
 ParseNodesResult parse_receiver_callback_args(Token[] tokens, int index, Node callee):
     if (callee.kind == 'Field' && array_callback_method(callee.value)):
@@ -1480,17 +1480,38 @@ string instantiate_record_type(string type_name, RecordTemplate[] templates, map
         append_generic_source(prefix, keyword + concrete + '(' + join_type_strings(fields, ', ') + ');', true)
     return concrete + suffix
 
+private void append_entry_helper(string concrete, string[] args, map<string, bool> helpers, Token[] prefix):
+    if (!helpers.contains(concrete)):
+        helpers[concrete] = true
+        string source = concrete + '[] __tb_entries_' + concrete + '(const map<' + join_type_strings(args, ', ') + '> counts):\n'
+        source += '    ' + concrete + '[] result = []\n'
+        if (args[0].ends_with('[][]')):
+            source += '    for (int i = 0; i < counts.length(); i++):\n        ' + args[0] + ' key = counts.__tb_grid_key_at(i)\n'
+        else:
+            string key_method = 'keys'
+            if (args[0] == 'int'):
+                key_method = 'int_keys'
+            source += '    ' + args[0] + '[] keys = counts.' + key_method + '()\n    for (' + args[0] + ' key : keys):\n'
+        source += '        result.push(' + concrete + '(key, counts[key]))\n    return result\n'
+        append_generic_source(prefix, source, true)
+
 Token[] specialize_record_tokens(Token[] tokens):
     RecordTemplate[] templates = []
     map<string, int> by_name = {}
     map<string, bool> integer_enums = {}
     bool map_entries = false
+    bool frequencies = false
+    bool groups = false
     string module_id = ''
     for (int i = 0; i + 2 < tokens.length(); i++):
         if (tokens[i].kind == 'MODULE'):
             module_id = tokens[i].value
         if (token_is(tokens[i], 'IDENTIFIER', 'entries') && token_is(tokens[i + 1], 'SYMBOL', '(')):
             map_entries = true
+        if (token_is(tokens[i], 'IDENTIFIER', 'frequencies')):
+            frequencies = true
+        if (token_is(tokens[i], 'IDENTIFIER', 'group_by')):
+            groups = true
         if (token_is(tokens[i], 'KEYWORD', 'enum')):
             Node enumeration = parse_enum_declaration(tokens, i).node
             if (!enumeration.children.is_empty() && enumeration.children[0].value.contains('=')):
@@ -1581,26 +1602,26 @@ Token[] specialize_record_tokens(Token[] tokens):
             if (is_map):
                 args[arg_index] = entry_storage_type(args[arg_index], integer_enums)
         string concrete = instantiate_record_type(template_name + '<' + join_type_strings(args, ', ') + '>', templates, by_name, declared, integer_enums, prefix, token, 0)
-        if (is_map && !helpers.contains(concrete)):
-            helpers[concrete] = true
-            string source = concrete + '[] __tb_entries_' + concrete + '(const map<' + join_type_strings(args, ', ') + '> counts):\n'
-            source += '    ' + concrete + '[] result = []\n'
-            if (args[0].ends_with('[][]')):
-                source += '    for (int i = 0; i < counts.length(); i++):\n        ' + args[0] + ' key = counts.__tb_grid_key_at(i)\n'
-            else:
-                string key_method = 'keys'
-                if (args[0] == 'int'):
-                    key_method = 'int_keys'
-                source += '    ' + args[0] + '[] keys = counts.' + key_method + '()\n    for (' + args[0] + ' key : keys):\n'
-            source += '        result.push(' + concrete + '(key, counts[key]))\n    return result\n'
-            append_generic_source(prefix, source, true)
         if (is_map):
+            append_entry_helper(concrete, args, helpers, prefix)
             rewritten.push(token)
         else:
             rewritten.push(Token('IDENTIFIER', concrete, token.line, token.column))
             if (pending > 0):
                 rewritten.push(Token('SYMBOL', '>', token.line, token.column))
             i = j - 1
+    # Inferred maps can reach entries() without a map declaration in the source.
+    if (map_entries && (frequencies || groups)):
+        string[] values = []
+        if (frequencies):
+            values.push('int')
+        if (groups):
+            values.push('int[]')
+            values.push('string[]')
+        for (string key : ['int', 'string']):
+            for (string value : values):
+                string concrete = instantiate_record_type('Entry<' + key + ', ' + value + '>', templates, by_name, declared, integer_enums, prefix, tokens[0], 0)
+                append_entry_helper(concrete, [key, value], helpers, prefix)
     for (Token token : rewritten):
         prefix.push(token)
     prefix.push(body[body.length() - 1])

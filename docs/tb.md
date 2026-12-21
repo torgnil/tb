@@ -1580,6 +1580,24 @@ Array helpers
   record arrays. For two-dimensional arrays, it reverses the order of the rows.
   Empty and single-element arrays keep their order.
 - `print(records)` displays records with their field names in declaration order. Fields use the same formatting recursively, including arrays and other records. For example, an array containing `Entry('x', 2)` prints `[Entry(key='x', value=2)]`.
+- For `int[]` and `string[]`, these methods return new collections and leave
+  the input unchanged. Empty inputs produce empty results. Keys use ordinary
+  map equality (integer value or exact, case-sensitive string content).
+  - `items.frequencies()` returns a map from each item to its occurrence count.
+  - `items.distinct()` returns an array in order of first occurrence.
+  - `items.group_by(f)` calls a named function or noncapturing expression
+    lambda once per item in input order. The key must be an `int` or `string`.
+    Each key maps to an array of matching items in input order, including duplicates.
+  - Both maps use normal map iteration order. String keys follow first occurrence.
+    Integer keys follow `int_keys()` table order, which can change as a map grows.
+
+  ```tb
+  int[] ids = [3, 1, 3, 2]
+  var counts = ids.frequencies().entries()
+  print(ids.distinct())                # [3, 1, 2]
+  var groups = ids.group_by(n -> n % 2)
+  print(groups[1])                     # [3, 1, 3]
+  ```
 - `values.sort()` and `values.sort(compare)` sort in place and return a
   borrowed reference to the array. The built-in operation is method-only.
   - Without a comparator, integers sort in ascending signed order, booleans
