@@ -276,6 +276,8 @@ string[] collect_submit_unavailable_names(Node node, string[] names):
     return names
 
 bool program_needs_callback_rewrite(Node node, bool include_submit, bool include_extend):
+    if (node.kind == 'Comprehension'):
+        return true
     if (node.kind == 'Lambda' || node.kind == 'Lambda0' || node.kind == 'Lambda2'):
         return true
     if (include_extend && node.kind == 'MethodCall' && (node.value == 'parse' || sequence_method(node.value) || choice_method(node.value))):
@@ -1125,7 +1127,21 @@ private string[] collect_lambda_locals(Node node, string[] names, bool submitted
     return names
 
 string[] submit_lambda_free_identifiers(Node node, string[] locals, string[] names):
+    return free_identifiers(node, locals, names, false)
+
+private string[] free_identifiers(Node node, string[] locals, string[] names, bool nested):
     if (node.kind == 'Lambda' || node.kind == 'Lambda0' || node.kind == 'Lambda2'):
+        if (!nested):
+            return names
+        if (node.kind == 'Lambda'):
+            locals = append_lines([binding_name(node.value)], locals)
+        else if (node.kind == 'Lambda2'):
+            locals = append_lines([binding_name(lambda2_left_binding(node.value)), binding_name(lambda2_right_binding(node.value))], locals)
+    if (node.kind == 'Comprehension'):
+        for (Node clause : node.children):
+            names = free_identifiers(clause, locals, names, true)
+            if (clause.kind == 'Generator'):
+                locals = append_lines([clause.value], locals)
         return names
     if (node.kind == 'Catch'):
         # Hide an outer binding only while collecting references in this handler.
@@ -1135,7 +1151,7 @@ string[] submit_lambda_free_identifiers(Node node, string[] locals, string[] nam
             names = add_unique_name(names, node.value)
         return names
     for (Node child : node.children):
-        names = submit_lambda_free_identifiers(child, locals, names)
+        names = free_identifiers(child, locals, names, nested)
     return names
 
 bool is_integer_map_to_operator(string op_name):
@@ -2729,8 +2745,71 @@ private BindingIR foreach_binding_hint(Node node, BindingIR[] bindings, Node[] d
         return binding
     return BindingIR(binding.type_name == '?' ? item : 'const ' + item, binding.name)
 
+private BindingIR comprehension_binding(Node clause, BindingIR[] scope, Node[] functions):
+    string source = callback_expression_type(clause.children[0], scope, functions)
+    if (source == 'string'):
+        return BindingIR('const string', clause.value)
+    Node loop = Node('ForEach', 'const ? ' + clause.value, clause.children)
+    return foreach_binding_hint(loop, scope, functions)
+
+private string comprehension_type(Node node, BindingIR[] bindings, Node[] functions):
+    BindingIR[] scope = const_copy_bindings(bindings)
+    for (Node clause : node.children):
+        if (clause.kind == 'Generator'):
+            BindingIR binding = comprehension_binding(clause, scope, functions)
+            if (binding.type_name == 'const ?'):
+                throw diagnostic_at(node.value, 'cannot infer comprehension item type for ' + clause.value)
+            scope.push(binding)
+    Node projection = node.children[-1]
+    string item = callback_expression_type(projection, scope, functions)
+    if (projection.kind == 'Ternary'):
+        item = callback_expression_type(projection.children[1], scope, functions)
+    if (item == '' || item == '?' || item == 'unknown' || item == 'void' || item == '[]'):
+        throw diagnostic_at(node.value, 'cannot infer comprehension result type')
+    return item + '[]'
+
+# Each source is evaluated in the enclosing loop, before its own variable
+# becomes visible. A guard encloses only the clauses that follow it.
+private SubmitScopedRewrite rewrite_comprehension(Node node, string[] names, int index, Node[] functions, BindingIR[] bindings, bool include_submit):
+    string output = comprehension_type(node, bindings, functions)
+    string helper = 'array.comprehension.' + index.to_string()
+    string result = helper + '.result'
+    string[] captures = submit_lambda_free_identifiers(node, [], [])
+    BindingIR[] scope = const_copy_bindings(bindings)
+    Node[] clauses = []
+    for (Node clause : node.children):
+        if (clause.kind == 'Generator'):
+            BindingIR binding = comprehension_binding(clause, scope, functions)
+            scope.push(binding)
+            clauses.push(Node('ForEach', binding.type_name + ' ' + binding.name, clause.children))
+        else if (clause.kind == 'Guard'):
+            clauses.push(Node('If', clause.value, clause.children))
+    Node[] params = []
+    Node[] args = []
+    for (string name : captures):
+        BindingIR binding = const_lookup_binding(bindings, name)
+        if (binding.name != ''):
+            params.push(Node('Param', binding.type_name + ' ' + name, []))
+            args.push(Node('Identifier', name, []))
+    Node target = Node('Identifier', result, [])
+    Node push = Node('MethodCall', 'push', [target, node.children[-1]])
+    Node[] nested = [Node('ExprStmt', '', [push])]
+    for (int i = clauses.length() - 1; i >= 0; i -= 1):
+        Node clause = clauses[i]
+        nested.push(Node(clause.kind, clause.value, [clause.children[0], nested[-1]]))
+    SubmitScopedListRewrite loops = rewrite_submit_statement_list([nested[-1]], names, index + 1, functions, bindings, include_submit)
+    Node[] body = params
+    body.push(Node('VarDecl', output + ' ' + result, [Node('Array', '', [])]))
+    body = append_nodes(body, loops.nodes)
+    body.push(Node('Return', '', [target]))
+    Node[] generated = loops.generated
+    generated.push(Node('Function', output + ' ' + helper, body))
+    return SubmitScopedRewrite(Node('Call', helper, args), generated, loops.used_names, loops.next_index, bindings)
+
 # Resolve the receiver in the lexical environment used for callback captures.
 private string callback_expression_type(Node node, BindingIR[] bindings, Node[] declarations):
+    if (node.kind == 'Comprehension'):
+        return comprehension_type(node, bindings, declarations)
     string known = const_type_of_expression(node, bindings, declarations)
     if (known.starts_with('const ')):
         return known.substring(6)
@@ -3105,6 +3184,8 @@ private SubmitScopedRewrite rewrite_submit_grids(Node lambda_node, Node[] childr
     return SubmitScopedRewrite(Node('Call', wrapper, arguments), generated, names, index, bindings)
 
 SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, int next_index, Node[] functions, BindingIR[] bindings, bool include_submit, bool top_level_global_initializer):
+    if (node.kind == 'Comprehension'):
+        return rewrite_comprehension(node, used_names, next_index, functions, bindings, include_submit)
     if (node.kind == 'MethodCall' && node.children.length() == 2):
         Node callback = node.children[1]
         if ((callback.kind == 'Lambda' || callback.kind == 'Lambda2') && callback.value.starts_with('? ')):
@@ -7407,7 +7488,9 @@ private Node resolve_generic_calls(Node node, BindingIR[] bindings, Node[] decla
                 argument = infer_receiver_callback(method, scope, declarations).children[1]
         Node resolved = resolve_generic_calls(argument, scope, declarations, generated, depth)
         children.push(resolved)
-        if (child.kind == 'Param'):
+        if (child.kind == 'Generator'):
+            scope.push(comprehension_binding(resolved, scope, declarations))
+        else if (child.kind == 'Param'):
             scope.push(ir_parse_binding_decl(child.value))
         else if (child.kind == 'VarDecl'):
             scope.push(local_binding_hint(resolved, scope, declarations))
@@ -7791,7 +7874,11 @@ ProgramIR lower_specialized_tokens_ir(Token[] tokens):
     bool has_named_array_callback = false
     bool has_local_or_generic_function = tokens_have_local_or_generic_function(tokens)
     bool follows_dot = false
+    bool follows_for = false
     for (Token token : tokens):
+        if (follows_for && token.kind == 'IDENTIFIER'):
+            has_collection_method = true
+        follows_for = token_is(token, 'KEYWORD', 'for')
         if (token_is(token, 'SYMBOL', '+=') || (follows_dot && token_is(token, 'IDENTIFIER', 'extend'))):
             has_extension = true
         if (token_is(token, 'IDENTIFIER', 'reduce') || token_is(token, 'IDENTIFIER', 'sort') || token_is(token, 'IDENTIFIER', 'create_prio_q')):

@@ -137,6 +137,30 @@ ParseResult parse_lambda_body(Token[] tokens, int index):
         return ParseResult(Node('Block', '', body.nodes), body.next_index)
     return parse_expression(tokens, index)
 
+private ParseResult parse_comprehension(Token[] tokens, int opening, Node projection, int index):
+    Node[] clauses = []
+    int current = index
+    while (true):
+        Token keyword = token_at(tokens, current)
+        if (token_is(keyword, 'KEYWORD', 'for')):
+            Token item = token_at(tokens, current + 1)
+            if (item.kind != 'IDENTIFIER'):
+                throw parser_error(item, 'expected a comprehension variable')
+            Token separator = token_at(tokens, current + 2)
+            if (!token_is(separator, 'KEYWORD', 'in')):
+                throw parser_error(separator, 'expected in after comprehension variable')
+            ParseResult source = parse_expression(tokens, current + 3)
+            clauses.push(Node('Generator', item.value, [source.node]))
+            current = source.next_index
+        else if (token_is(keyword, 'KEYWORD', 'if')):
+            ParseResult condition = parse_expression(tokens, current + 1)
+            clauses.push(Node('Guard', token_diagnostic_location(keyword), [condition.node]))
+            current = condition.next_index
+        else:
+            break
+    clauses.push(projection)
+    return ParseResult(Node('Comprehension', token_diagnostic_location(tokens[opening]), clauses), expect_symbol(tokens, current, ']'))
+
 ParseResult parse_primary(Token[] tokens, int index):
     Token token = token_at(tokens, index)
 
@@ -246,6 +270,8 @@ ParseResult parse_primary(Token[] tokens, int index):
         if (!token_is(token_at(tokens, current), 'SYMBOL', ']')):
             while (true):
                 ParseResult item = parse_expression(tokens, current)
+                if (items.is_empty() && token_is(token_at(tokens, item.next_index), 'KEYWORD', 'for')):
+                    return parse_comprehension(tokens, index, item.node, item.next_index)
                 if (items.is_empty()):
                     items.push(locate_argument_literal(item.node, token_at(tokens, current)))
                 else:
