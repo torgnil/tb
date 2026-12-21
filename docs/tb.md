@@ -1488,6 +1488,29 @@ String helpers
 
 Managed string allocation aborts if its requested length is invalid or storage cannot be allocated.
 
+- With `import strings;`, these parsing helpers return new arrays. Empty
+  input or no matches produce an empty array.
+  - `text.ints()` extracts runs of ASCII digits in order. A `+` or `-`
+    immediately before a run is its sign, so `'1-3'.ints()` yields
+    `[1, -3]`. Use `split('-')` for unsigned range endpoints. Each run
+    uses `to_int()` and raises `to_int: invalid integer` on signed 64-bit overflow.
+  - `text.words()` splits on runs of spaces, tabs, LF and CR, omitting
+    empty fields and keeping punctuation.
+  - `text.split_blocks()` groups consecutive nonblank lines. It normalizes
+    CRLF to LF, ignores leading, repeated and trailing blank lines, and
+    preserves the text of nonblank lines, including indentation. A line
+    is blank if trimming it leaves no text. Blocks have no trailing LF.
+
+  ```tb
+  import strings;
+
+  int main():
+      const (x, y) = 'Point(-3, +5)'.ints()
+      print('one   two'.words())            # ['one', 'two']
+      print('a\r\n\r\nb'.split_blocks())    # ['a', 'b']
+      return 0
+  ```
+
 - split(s: string, sep: string) -> string[]
   - Split string on `sep`. Also available as UFCS: `s.split(',')`. A string separator that produces more than 2,147,483,647 fields causes the native runtime to abort before allocating the result array.
   - A matching declared function named `split` keeps direct-call precedence;
