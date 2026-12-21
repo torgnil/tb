@@ -278,7 +278,7 @@ string[] collect_submit_unavailable_names(Node node, string[] names):
 bool program_needs_callback_rewrite(Node node, bool include_submit, bool include_extend):
     if (node.kind == 'Lambda' || node.kind == 'Lambda0' || node.kind == 'Lambda2'):
         return true
-    if (include_extend && node.kind == 'MethodCall' && sequence_method(node.value)):
+    if (include_extend && node.kind == 'MethodCall' && (sequence_method(node.value) || choice_method(node.value))):
         return true
     if (include_extend && (pair_method(node) || (node.kind == 'MethodCall' && collection_key_method(node.value)))):
         return true
@@ -2413,6 +2413,98 @@ private Node grouping_helper(Node node, string name, string source, string key, 
     body.push(Node('Return', '', [output]))
     return Node('Function', result_type + ' ' + name, body)
 
+private bool choice_method(string name):
+    return name == 'combinations' || name == 'permutations'
+
+# Slot zero stores the width. The remaining slots are increasing indices
+# for combinations, or the current lexicographic permutation.
+private Node choice_step(string helper, bool permutations):
+    string code = 'bool step(int[] indices, int n):\n'
+    code += '    int k = indices[0]\n'
+    code += '    if (k < 0):\n        throw \'combinations: negative size\'\n'
+    code += '    if (k > n):\n        return false\n'
+    code += '    if (indices.length() == 1):\n'
+    code += '        for (int i = 0; i < k; i++):\n            indices.push(i)\n'
+    code += '        if (k == 0):\n            indices.push(0)\n'
+    code += '        return true\n'
+    if (permutations):
+        code += '    int pivot = k - 1\n'
+        code += '    while (pivot > 0 && indices[pivot] > indices[pivot + 1]):\n        pivot -= 1\n'
+        code += '    if (pivot < 1):\n        return false\n'
+        code += '    int right = k\n'
+        code += '    while (indices[right] < indices[pivot]):\n        right -= 1\n'
+        code += '    int saved = indices[pivot]\n    indices[pivot] = indices[right]\n    indices[right] = saved\n'
+        code += '    int left = pivot + 1\n    right = k\n'
+        code += '    while (left < right):\n'
+        code += '        saved = indices[left]\n        indices[left] = indices[right]\n        indices[right] = saved\n'
+        code += '        left += 1\n        right -= 1\n'
+    else:
+        code += '    int pivot = k\n'
+        code += '    while (pivot > 0 && indices[pivot] == n - k + pivot - 1):\n        pivot -= 1\n'
+        code += '    if (pivot == 0):\n        return false\n'
+        code += '    indices[pivot] += 1\n'
+        code += '    while (pivot < k):\n        indices[pivot + 1] = indices[pivot] + 1\n        pivot += 1\n'
+    code += '    return true\n'
+    return Node('Function', 'bool ' + helper + '.step', parse_source(code).children[0].children)
+
+private Node choice_row(string helper, string source):
+    Node[] body = [Node('Param', 'const ' + source + ' input', []), Node('Param', 'const int[] indices', [])]
+    Node input = Node('Identifier', 'input', [])
+    Node indices = Node('Identifier', 'indices', [])
+    Node row = Node('Identifier', 'row', [])
+    Node pos = Node('Identifier', 'pos', [])
+    Node one = Node('Int', '1', [])
+    Node width = Node('Index', '', [indices, Node('Int', '0', [])])
+    Node item = Node('Index', '', [input, Node('Index', '', [indices, pos])])
+    Node empty = Node('Array', '', [])
+    Node add = Node('ExprStmt', '', [Node('MethodCall', 'push', [row, item])])
+    if (source == 'string'):
+        empty = Node('String', '', [])
+        add = Node('Assign', '+', [row, Node('Binary', '+', [row, item])])
+    body.push(Node('VarDecl', source + ' row', [empty]))
+    body.push(Node('VarDecl', 'int pos', [one]))
+    Node advance = Node('Assign', '', [pos, Node('Binary', '+', [pos, one])])
+    body.push(Node('While', '', [Node('Binary', '<=', [pos, width]), add, advance]))
+    body.push(Node('Return', '', [row]))
+    return Node('Function', source + ' ' + helper + '.row', body)
+
+private string choice_source(Node node, BindingIR[] bindings, Node[] functions):
+    if (node.value == 'permutations' && node.children.length() != 1):
+        throw 'permutations expects no arguments'
+    if (node.value == 'combinations' && node.children.length() != 2):
+        throw 'combinations expects one integer argument'
+    string source = callback_expression_type(node.children[0], bindings, functions)
+    if (source.ends_with('[][]') || (source != 'string' && !is_supported_call_array_context_type(source))):
+        throw node.value + ' requires a one-dimensional array or string'
+    return source
+
+private Node[] choice_loop(string helper, Node input, Node size, string binding, Node[] statements, string label):
+    string state_name = helper + '.indices'
+    Node indices = Node('Identifier', state_name, [])
+    Node init = Node('VarDecl', 'int[] ' + state_name, [Node('Array', '', [size])])
+    Node length = Node('MethodCall', 'length', [input])
+    Node more = Node('Call', helper + '.step', [indices, length])
+    Node row = Node('Call', helper + '.row', [input, indices])
+    Node[] body = [more, Node('VarDecl', binding, [row])]
+    Node loop = Node('While', '', append_nodes(body, statements))
+    if (label != ''):
+        return [init, Node('LabeledLoop', label, [loop])]
+    return [init, loop]
+
+private Node choice_collection(string helper, string source, bool permutations):
+    Node[] body = [Node('Param', 'const ' + source + ' input', [])]
+    Node input = Node('Identifier', 'input', [])
+    Node size = Node('MethodCall', 'length', [input])
+    if (!permutations):
+        body.push(Node('Param', 'int size', []))
+        size = Node('Identifier', 'size', [])
+    Node result = Node('Identifier', 'result', [])
+    body.push(Node('VarDecl', source + '[] result', [Node('Array', '', [])]))
+    Node push = Node('MethodCall', 'push', [result, Node('Identifier', 'row', [])])
+    body = append_nodes(body, choice_loop(helper, input, size, source + ' row', [Node('ExprStmt', '', [push])], ''))
+    body.push(Node('Return', '', [result]))
+    return Node('Function', source + '[] ' + helper, body)
+
 private bool sequence_method(string name):
     return name == 'take' || name == 'drop' || name == 'windows' || name == 'chunks' || name == 'pairwise'
 
@@ -2613,6 +2705,10 @@ private string callback_expression_type(Node node, BindingIR[] bindings, Node[] 
             if (node.value == 'distinct' || node.value == 'sort_by'):
                 return receiver
             return grouping_map_type(node.value, receiver, key)
+        if (choice_method(node.value)):
+            if (receiver == '' || receiver == '?' || receiver == 'unknown'):
+                return ''
+            return choice_source(node, bindings, declarations) + '[]'
         if (sequence_method(node.value)):
             if (receiver == '' || receiver == '?' || receiver == 'unknown'):
                 return ''
@@ -3022,6 +3118,17 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
         else:
             generated.push(grouping_helper(node, helper, source, key, callback))
         return SubmitScopedRewrite(Node('Call', helper, [rewritten_children[0]]), generated, current_names, current_index + 1, bindings)
+    if (node.kind == 'ChoiceIteration' || (node.kind == 'MethodCall' && choice_method(node.value) && submit_lambda_helper(functions, node.value).kind == '')):
+        string source = choice_source(node, bindings, functions)
+        string helper = 'array.sequence.' + node.value + '.' + current_index.to_string()
+        bool permutations = node.value == 'permutations'
+        generated.push(choice_step(helper, permutations))
+        generated.push(choice_row(helper, source))
+        if (node.kind == 'ChoiceIteration'):
+            Node marker = Node('ChoiceIteration', source + ' ' + helper, rewritten_children)
+            return SubmitScopedRewrite(marker, generated, current_names, current_index + 1, bindings)
+        generated.push(choice_collection(helper, source, permutations))
+        return SubmitScopedRewrite(Node('Call', helper, rewritten_children), generated, current_names, current_index + 1, bindings)
     if (node.kind == 'MethodCall' && sequence_method(node.value) && submit_lambda_helper(functions, node.value).kind == ''):
         string source = callback_expression_type(node.children[0], bindings, functions)
         string helper = 'array.sequence.' + node.value + '.' + current_index.to_string()
@@ -3667,7 +3774,25 @@ SubmitScopedListRewrite rewrite_submit_statement_list(Node[] statements, string[
     BindingIR[] current_bindings = bindings
     for (Node statement : statements):
         SubmitScopedRewrite rewritten = rewrite_submit_statement(statement, current_names, current_index, functions, current_bindings, include_submit)
-        rewritten_nodes.push(rewritten.node)
+        Node loop = rewritten.node
+        string label = ''
+        if (loop.kind == 'LabeledLoop'):
+            label = rewritten.node.value
+            loop = rewritten.node.children[0]
+        if (loop.kind == 'ForEach' && loop.children[0].kind == 'ChoiceIteration'):
+            Node marker = loop.children[0]
+            BindingIR signature = ir_parse_binding_decl(marker.value)
+            string input_name = signature.name + '.input'
+            Node snapshot = Node('Slice', '', [marker.children[0], Node('Int', '0', [])])
+            rewritten_nodes.push(Node('VarDecl', signature.type_name + ' ' + input_name, [snapshot]))
+            Node input = Node('Identifier', input_name, [])
+            Node size = Node('MethodCall', 'length', [input])
+            if (marker.children.length() == 2):
+                size = marker.children[1]
+            Node[] steps = choice_loop(signature.name, input, size, loop.value, tail_nodes(loop.children, 1), label)
+            rewritten_nodes = append_nodes(rewritten_nodes, steps)
+        else:
+            rewritten_nodes.push(rewritten.node)
         generated = append_nodes(generated, rewritten.generated)
         current_names = rewritten.used_names
         current_index = rewritten.next_index
@@ -3712,6 +3837,8 @@ SubmitScopedRewrite rewrite_submit_statement(Node node, string[] used_names, int
         return SubmitScopedRewrite(Node(node.kind, node.value, children), generated, body.used_names, body.next_index, bindings)
     if (node.kind == 'ForEach' && node.children.length() > 0):
         Node source = node.children[0]
+        if (source.kind == 'MethodCall' && choice_method(source.value) && submit_lambda_helper(functions, source.value).kind == ''):
+            source = Node('ChoiceIteration', source.value, source.children)
         if (pair_method(source) && submit_lambda_helper(functions, source.value).kind == ''):
             pair_result_type(source, bindings, functions)
             source = Node('PairIteration', source.value, source.children)
@@ -7404,7 +7531,7 @@ ProgramIR lower_specialized_tokens_ir(Token[] tokens):
         if (token_is(token, 'SYMBOL', '->')):
             has_arrow_symbol = true
         if (follows_dot && token.kind == 'IDENTIFIER'):
-            if (token.value == 'enumerate' || token.value == 'zip' || collection_key_method(token.value) || sequence_method(token.value)):
+            if (token.value == 'enumerate' || token.value == 'zip' || collection_key_method(token.value) || sequence_method(token.value) || choice_method(token.value)):
                 has_collection_method = true
             if (token.value == 'map'):
                 has_map_method = true

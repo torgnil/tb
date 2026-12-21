@@ -1000,6 +1000,27 @@ a pool whose workers are all blocked on tasks queued to it.
   print(values.pairwise()) # [(1, 2), (2, 3)]
   ```
 
+- One-dimensional arrays and strings support `combinations(n)` and
+  `permutations()`. Each result selects distinct **positions** in the input.
+  Equal values at different positions can produce repeated results.
+  - Combinations select `n` positions in increasing order. A negative size
+    raises `combinations: negative size`. A size above the input length
+    produces no results. Size zero produces one empty result.
+  - Permutations use every position once. Empty input has one empty permutation.
+  - Both visit index sequences in lexicographic order, regardless of the
+    values at those positions. Array inputs yield fresh arrays. Strings
+    yield strings using ordinary string indexing.
+  - A direct foreach loop takes a snapshot of the input and builds one
+    result at a time. Use this form to stop early with `break`. Other
+    expressions collect all results into an array, which can be very large.
+
+  ```tb
+  print('abc'.combinations(2))  # ['ab', 'ac', 'bc']
+  print([2, 1].permutations())  # [[2, 1], [1, 2]]
+  for (const (a, b) : [1, 2, 3].combinations(2)):
+      print(a + b)              # 3, 4, 5
+  ```
+
 - Slice notation with `[]` is supported for both arrays and strings. For example, `nums[1:3]` gives a subarray, and `text[2:5]` gives a substring. Open-ended, omitted-start, and negative-end slices are supported, e.g. `arr[1:]`, `text[:3]`, `text[:-1]`.
   - Every explicit slice bound must have type `int`. Const integers are accepted; values of other types produce a compiler diagnostic before LLVM generation.
   - Runtime slices of `int[][]`, `bool[][]`, and `string[][]` copy the selected outer range and each row into an independent mutable result. This also works with const sources, so changing a selected row does not change the source. String values in copied rows may be shared because strings are immutable.
