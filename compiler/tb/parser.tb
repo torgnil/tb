@@ -19,7 +19,7 @@ record ParseResult(Node node, int next_index);
 record ParseNodesResult(Node[] nodes, int next_index);
 record TypeParseResult(string value, int next_index, int pending_closers);
 record BindingParseResult(string binding, int next_index);
-record FunctionDeclParseResult(string return_type, string name, string[] params, Node[] body_nodes, int next_index, bool is_cached, bool is_private);
+record FunctionDeclParseResult(string return_type, string name, string[] type_params, string[] params, Node[] body_nodes, int next_index, bool is_cached, bool is_private);
 
 string token_diagnostic_location(Token token):
     if (DIAGNOSTIC_FILES.is_empty()):
@@ -1220,6 +1220,21 @@ FunctionDeclParseResult parse_function_declaration_parts(Token[] tokens, int ind
     if (is_private && name_token.value == 'main'):
         throw parser_error(name_token, 'private main functions are not supported')
     current += 1
+    string[] type_params = []
+    if (token_is(token_at(tokens, current), 'SYMBOL', '<')):
+        if (is_cached || is_private || name_token.value == 'main'):
+            throw parser_error(name_token, 'generic functions require an ordinary function declaration')
+        current += 1
+        while (true):
+            Token parameter = token_at(tokens, current)
+            if (parameter.kind != 'IDENTIFIER' || type_params.contains(parameter.value)):
+                throw parser_error(parameter, 'expected a distinct type parameter')
+            type_params.push(parameter.value)
+            current += 1
+            if (!token_is(token_at(tokens, current), 'SYMBOL', ',')):
+                break
+            current += 1
+        current = expect_symbol(tokens, current, '>')
     current = expect_symbol(tokens, current, '(')
 
     string[] params = []
@@ -1251,16 +1266,20 @@ FunctionDeclParseResult parse_function_declaration_parts(Token[] tokens, int ind
 
     if (!is_private && !DIAGNOSTIC_FILES.is_empty()):
         FUNCTION_DECLARATION_LOCATIONS[name_token.value + '(' + join_type_strings(params, ', ') + ')'] = token_diagnostic_location(name_token)
-    return FunctionDeclParseResult(return_type, name_token.value, params, body.nodes, body.next_index, is_cached, is_private)
+    return FunctionDeclParseResult(return_type, name_token.value, type_params, params, body.nodes, body.next_index, is_cached, is_private)
 
 ParseResult parse_function_declaration(Token[] tokens, int index, bool is_cached, bool is_private):
     FunctionDeclParseResult function_decl = parse_function_declaration_parts(tokens, index, is_cached, is_private)
     Node[] children = []
+    for (string parameter in function_decl.type_params):
+        children.push(Node('TypeParam', parameter, []))
     for (string param_binding in function_decl.params):
         children.push(Node('Param', param_binding, []))
     for (Node statement in function_decl.body_nodes):
         children.push(statement)
     string kind = 'Function'
+    if (!function_decl.type_params.is_empty()):
+        kind = 'GenericFunction'
     if (function_decl.is_cached):
         kind = 'CachedFunction'
         if (function_decl.is_private):
@@ -1344,7 +1363,7 @@ ParseResult parse_statement(Token[] tokens, int index):
                     if (!token_is(token_at(tokens, probe + 1), 'SYMBOL', ']')):
                         break
                     probe += 2
-                if (probe < tokens.length() && token_is(token_at(tokens, probe), 'SYMBOL', '(')):
+                if (probe < tokens.length() && (token_is(token_at(tokens, probe), 'SYMBOL', '(') || token_is(token_at(tokens, probe), 'SYMBOL', '<'))):
                     return parse_function_declaration(tokens, index, false, false)
                 if (probe < tokens.length() && token_is(token_at(tokens, probe), 'SYMBOL', '=')):
                     return parse_variable_declaration(tokens, index)

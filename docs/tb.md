@@ -322,6 +322,42 @@ captures resolve to the nearest binding visible when submission occurs.
   A record constructor may share a name with a mutating builtin, such as `record pop(bool[] flags);`; passing a const array to that constructor is accepted and the record receives its normal array snapshot. The collision does not affect UFCS dispatch: `flags.pop()` and `words.pop()` still remove and return the last boolean or string, while `pop(flags)` constructs the record. A user-defined function named `pop` keeps its normal precedence.
   By convention, fixed configuration values and named constants use `UPPER_CASE`.
 
+- Generic functions
+
+  Ordinary top-level functions can declare type parameters after the name.
+  Direct calls and UFCS infer them from the arguments.
+
+  ```tb
+  T first<T>(const T[] items):
+      return items[0]
+
+  T[] every_other<T>(const T[] items):
+      T[] result = []
+      for (int i = 0; i < items.length(); i += 2):
+          result.push(items[i])
+      return result
+
+  int main():
+      print(first([3, 5]))                   # 3
+      print(['red', 'blue'].first())         # red
+      print([1, 2, 3, 4].every_other())      # [1, 3]
+      return 0
+  ```
+
+  A parameter can stand for a concrete value type, including a record, or
+  occur inside an array, map or set type. For example,
+  `V lookup<K, V>(const map<K, V> values, K key)` infers both types from
+  the map and checks that the key agrees. Each type parameter must be
+  inferable from arguments. A bare `[]` alone supplies no element type.
+  Give empty arrays a type before calling `first` or similar functions.
+  Ordinary bounds checks still apply.
+
+  The compiler generates one function per concrete type combination and
+  checks operations in the specialized body. For example, subtraction
+  requires numeric operands. Use a distinct function name for each template.
+  Explicit type arguments at call sites, generic overloads, and local,
+  private or cached generic functions are outside this initial support.
+
 - Typed tuples and multiple return values
 
   A tuple groups two or more values in order. A function can return both

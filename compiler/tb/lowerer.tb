@@ -7185,8 +7185,164 @@ Node lower_program_with_default_module(Node program):
         children.push(child)
     return Node(program.kind, program.value, children)
 
+# Infer substitutions from parameter shapes, never from the expected return type.
+private void infer_function_type(string name, string pattern, string actual, map<string, string> types):
+    if (pattern.starts_with('const ')):
+        pattern = pattern.substring(6)
+    if (actual == '' || actual == '?' || actual == 'unknown' || actual == '[]'):
+        return
+    if (types.contains(pattern)):
+        if (types[pattern] != '' && types[pattern] != actual):
+            throw name + ': conflicting types for ' + pattern + ': ' + types[pattern] + ' and ' + actual
+        types[pattern] = actual
+    else if (pattern.ends_with('[]') && actual.ends_with('[]')):
+        infer_function_type(name, array_item_type(pattern), array_item_type(actual), types)
+    else if (pattern.starts_with('map<') && actual.starts_with('map<')):
+        infer_function_type(name, map_key_type(pattern), map_key_type(actual), types)
+        infer_function_type(name, map_value_type(pattern), map_value_type(actual), types)
+    else if (pattern.starts_with('set<') && actual.starts_with('set<')):
+        infer_function_type(name, set_item_type(pattern), set_item_type(actual), types)
+    else if (pattern != actual):
+        throw name + ': expected ' + pattern + ', got ' + actual
+
+private string concrete_function_type(string pattern, map<string, string> types):
+    if (types.contains(pattern)):
+        return types[pattern]
+    if (pattern.starts_with('const ')):
+        return 'const ' + concrete_function_type(pattern.substring(6), types)
+    if (pattern.ends_with('[]')):
+        return concrete_function_type(array_item_type(pattern), types) + '[]'
+    if (pattern.starts_with('map<')):
+        return 'map<' + concrete_function_type(map_key_type(pattern), types) + ', ' + concrete_function_type(map_value_type(pattern), types) + '>'
+    if (pattern.starts_with('set<')):
+        return 'set<' + concrete_function_type(set_item_type(pattern), types) + '>'
+    return pattern
+
+private string concrete_binding(string value, map<string, string> types):
+    BindingIR binding = ir_parse_binding_decl(value)
+    return concrete_function_type(binding.type_name, types) + ' ' + binding.name
+
+private Node concrete_function_node(Node node, map<string, string> types):
+    string value = node.value
+    if (node.kind == 'Param' || node.kind == 'VarDecl' || node.kind == 'ForEach' || node.kind == 'Lambda'):
+        value = concrete_binding(value, types)
+    else if (node.kind == 'Lambda2'):
+        value = concrete_binding(lambda2_left_binding(value), types) + ' | ' + concrete_binding(lambda2_right_binding(value), types)
+    Node[] children = []
+    for (Node child : node.children):
+        children.push(concrete_function_node(child, types))
+    return Node(node.kind, value, children)
+
+private Node specialize_function_call(Node template, Node[] args, BindingIR[] scope, Node[] declarations, Node[] generated, int depth):
+    BindingIR signature = ir_parse_binding_decl(template.value)
+    string name = signature.name
+    map<string, string> types = {}
+    int index = 0
+    for (Node child : template.children):
+        if (child.kind == 'TypeParam'):
+            types[child.value] = ''
+        else if (child.kind == 'Param'):
+            if (index >= args.length()):
+                throw name + ': too few arguments'
+            string actual = callback_expression_type(args[index], scope, declarations)
+            infer_function_type(name, ir_parse_binding_decl(child.value).type_name, actual, types)
+            index += 1
+        else:
+            break
+    if (index != args.length()):
+        throw name + ': too many arguments'
+    string[] concrete = []
+    for (Node child : template.children):
+        if (child.kind != 'TypeParam'):
+            break
+        if (types[child.value] == ''):
+            throw name + ': cannot infer type parameter ' + child.value
+        concrete.push(types[child.value])
+    string symbol = 'generic.' + specialized_record_name(name, concrete)
+    Node call = Node('Call', symbol, args)
+    if (submit_lambda_helper(declarations, symbol).kind != ''):
+        return call
+    if (depth >= 32):
+        throw name + ': generic function specialization exceeds 32 levels'
+    string header = concrete_function_type(signature.type_name, types) + ' ' + symbol
+    # Register first so a recursive call reuses its in-progress specialization.
+    declarations.push(Node('Function', header, []))
+    Node[] body = []
+    for (Node child : template.children):
+        if (child.kind != 'TypeParam'):
+            body.push(concrete_function_node(child, types))
+    Node function = Node('Function', header, body)
+    BindingIR[] globals = submit_unique_global_bindings(declarations)
+    Node resolved = resolve_generic_calls(function, globals, declarations, generated, depth + 1)
+    string module_id = ''
+    for (Node decl : declarations):
+        if (decl.kind == 'ModuleMarker'):
+            module_id = decl.value
+        if (decl.kind == 'GenericFunction' && decl.value == template.value):
+            break
+    if (module_id != ''):
+        generated.push(Node('ModuleMarker', module_id, []))
+    generated.push(resolved)
+    return call
+
+private Node resolve_generic_calls(Node node, BindingIR[] bindings, Node[] declarations, Node[] generated, int depth):
+    if (node.kind == 'GenericFunction'):
+        throw 'generic functions must be declared at top level'
+    BindingIR[] scope = const_copy_bindings(bindings)
+    if (node.kind == 'Lambda'):
+        scope.push(ir_parse_binding_decl(node.value))
+    else if (node.kind == 'Lambda2'):
+        scope.push(ir_parse_binding_decl(lambda2_left_binding(node.value)))
+        scope.push(ir_parse_binding_decl(lambda2_right_binding(node.value)))
+    Node[] children = []
+    for (Node child : node.children):
+        Node argument = child
+        if (node.kind == 'MethodCall' && children.length() == 1 && array_callback_method(node.value)):
+            if ((child.kind == 'Lambda' || child.kind == 'Lambda2') && child.value.starts_with('? ')):
+                Node method = Node('MethodCall', node.value, [children[0], child])
+                argument = infer_receiver_callback(method, scope, declarations).children[1]
+        Node resolved = resolve_generic_calls(argument, scope, declarations, generated, depth)
+        children.push(resolved)
+        if (child.kind == 'Param'):
+            scope.push(ir_parse_binding_decl(child.value))
+        else if (child.kind == 'VarDecl'):
+            scope.push(local_binding_hint(resolved, scope, declarations))
+        else if (node.kind == 'ForEach' && children.length() == 1):
+            scope.push(foreach_binding_hint(Node('ForEach', node.value, [resolved]), scope, declarations))
+    if (node.kind == 'Call' || node.kind == 'MethodCall'):
+        for (Node decl : declarations):
+            if (decl.kind == 'GenericFunction' && ir_parse_binding_decl(decl.value).name == node.value):
+                return specialize_function_call(decl, children, scope, declarations, generated, depth)
+    return Node(node.kind, node.value, children)
+
+private Node specialize_functions(Node program):
+    bool found = false
+    for (Node child : program.children):
+        if (child.kind == 'GenericFunction'):
+            found = true
+            break
+    if (!found):
+        return program
+    Node[] declarations = []
+    map<string, bool> names = {}
+    for (Node child : program.children):
+        if (child.kind == 'GenericFunction'):
+            string name = ir_parse_binding_decl(child.value).name
+            if (names.contains(name) || submit_lambda_helper(program.children, name).kind != ''):
+                throw 'duplicate generic function: ' + name
+            names[name] = true
+        declarations.push(child)
+    BindingIR[] globals = submit_unique_global_bindings(program.children)
+    Node[] generated = []
+    Node[] children = []
+    for (Node child : program.children):
+        if (child.kind != 'GenericFunction'):
+            children.push(resolve_generic_calls(child, globals, declarations, generated, 0))
+    return Node('Program', program.value, append_nodes(children, generated))
+
 string[] lower_program(Node program):
     program = lower_program_with_default_module(program)
+    program = specialize_functions(program)
     program = lift_local_functions_in_program(program)
     program = bind_private_module_records(program)
     program = bind_private_module_globals(program)
@@ -7296,10 +7452,19 @@ bool local_function_declaration_starts(Token[] tokens, int index):
             return false
     return top_level_function_starts(tokens, index)
 
-bool tokens_have_local_function_declaration(Token[] tokens):
+bool tokens_have_local_or_generic_function(Token[] tokens):
     int block_depth = 0
     for (int index = 0; index < tokens.length(); index += 1):
         Token token = token_at(tokens, index)
+        if (index >= 2 && token_is(token, 'SYMBOL', '<') && tokens[index - 1].kind == 'IDENTIFIER'):
+            # A template has a return type before its name and a parameter list after >.
+            Token before = tokens[index - 2]
+            if (before.kind == 'IDENTIFIER' || before.kind == 'KEYWORD' || before.value == ']' || before.value == '>' || before.value == '>>'):
+                int cursor = index + 1
+                while (cursor < tokens.length() && (tokens[cursor].kind == 'IDENTIFIER' || tokens[cursor].value == ',')):
+                    cursor += 1
+                if (cursor + 1 < tokens.length() && tokens[cursor].value == '>' && tokens[cursor + 1].value == '('):
+                    return true
         if (block_depth > 0 && token_starts_statement(tokens, index)):
             if (local_function_declaration_starts(tokens, index)):
                 return true
@@ -7387,6 +7552,7 @@ ParsedFunction lower_logical_global_initializer(Node declaration, int index, str
     return ParsedFunction('func ' + result_type + ' ' + name, name, name, module_id.substring(0), false, result_type, [], collect_function_locals(value.instructions), linear_instructions_to_blocks(value.instructions))
 
 ProgramIR lower_program_ir(Node program):
+    program = specialize_functions(program)
     program = lift_local_functions_in_program(program)
     program = bind_private_module_records(program)
     program = bind_private_module_globals(program)
@@ -7519,7 +7685,7 @@ ProgramIR lower_specialized_tokens_ir(Token[] tokens):
     bool has_flat_map_identifier = false
     bool has_arrow_symbol = false
     bool has_named_array_callback = false
-    bool has_local_function = tokens_have_local_function_declaration(tokens)
+    bool has_local_or_generic_function = tokens_have_local_or_generic_function(tokens)
     bool follows_dot = false
     for (Token token : tokens):
         if (token_is(token, 'SYMBOL', '+=') || (follows_dot && token_is(token, 'IDENTIFIER', 'extend'))):
@@ -7568,11 +7734,11 @@ ProgramIR lower_specialized_tokens_ir(Token[] tokens):
                 if (token_at(tokens, private_name_index).kind == 'IDENTIFIER' && token_is(token_at(tokens, private_name_index + 1), 'SYMBOL', '=')):
                     has_private_global = true
         private_token_index += 1
-    if (needs_program || has_local_function || has_const || has_range_foreach || has_private_global || has_private_record || has_private_enum):
+    if (needs_program || has_local_or_generic_function || has_const || has_range_foreach || has_private_global || has_private_record || has_private_enum):
         Node parsed = parse_specialized_program(tokens)
         if (has_range_foreach && !program_declares_range(parsed)):
             LOWER_DIRECT_RANGE_FOREACH = true
-        if (needs_program || has_local_function || has_private_global || has_private_record || has_private_enum):
+        if (needs_program || has_local_or_generic_function || has_private_global || has_private_record || has_private_enum):
             return lower_program_ir(parsed)
         if (has_const):
             validate_const_bindings(parsed)
