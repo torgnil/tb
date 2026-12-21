@@ -1023,6 +1023,20 @@ a pool whose workers are all blocked on tasks queued to it.
   Predicates run in array order. `all` stops at the first false result, and
   `any` stops at the first true result. An empty array yields true for `all`
   and false for `any` without calling the predicate.
+- `values.count(predicate)` returns the number of items for which the
+  predicate returns `true`. `values.sum_by(f)` adds the `int` returned by
+  `f` for each item using ordinary integer addition. Both return `0` for
+  empty inputs. They accept the same array and grid receivers, callback
+  forms and scalar captures as `all` and `any`. Each visits the items once
+  in order without building a filtered or mapped array. If the callback
+  throws, iteration stops and the exception propagates.
+
+  ```tb
+  string[] words = ['red', '', 'green']
+  print(words.count(word -> !word.is_empty()))  # 2
+  print(words.sum_by(word -> word.length()))    # 8
+  ```
+
 - Runtime arrays are heap-backed when mutation or runtime flow requires it. Helpers: `push`, `pop`, `insert`, `remove_at`, `clear`, `sort`, `map`, `filter`, and `flat_map`.
 - `destination.extend(source)` appends the elements of a matching array in order and returns `void`. The statement `destination += source` performs the same mutation. A self-extension appends the original elements once. Appended managed elements follow the same ownership rules as `push()`.
   - For `int[]`, `bool[]`, `string[]`, record arrays and the three grid types

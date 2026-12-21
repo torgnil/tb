@@ -283,7 +283,7 @@ bool program_needs_callback_rewrite(Node node, bool include_submit, bool include
     if (include_extend && ((node.kind == 'Assign' && node.value == '+') || (node.kind == 'MethodCall' && node.value == 'extend'))):
         return true
     if (node.kind == 'MethodCall'):
-        if (node.value == 'map' || node.value == 'filter' || node.value == 'all' || node.value == 'any' || (include_submit && node.value == 'submit')):
+        if (node.value == 'map' || node.value == 'filter' || array_scan_method(node.value) || (include_submit && node.value == 'submit')):
             return true
     int index = 0
     while (index < node.children.length()):
@@ -2527,6 +2527,8 @@ private string callback_expression_type(Node node, BindingIR[] bindings, Node[] 
             return infer_call_type(node.value, [])
     if (node.kind == 'MethodCall' && node.children.length() > 0):
         string receiver = callback_expression_type(node.children[0], bindings, declarations)
+        if (array_aggregate_method(node.value)):
+            return 'int'
         if (collection_key_method(node.value)):
             if (receiver == '' || receiver == '?' || receiver == 'unknown'):
                 return ''
@@ -2628,7 +2630,7 @@ private bool predicate_returns(Node[] statements):
             return true
     return false
 
-private Node named_array_predicate(Node helper, string operation, string item_type, string parameter):
+private Node named_array_scan_callback(Node helper, string operation, string item_type, string parameter, string result_type, string role):
     BindingIR signature = ir_parse_binding_decl(helper.value)
     int count = 0
     string actual = ''
@@ -2637,30 +2639,34 @@ private Node named_array_predicate(Node helper, string operation, string item_ty
             break
         count += 1
         actual = normalize_llvm_type_name(ir_parse_binding_decl(child.value).type_name)
-    if (count != 1 || actual != item_type || normalize_llvm_type_name(signature.type_name) != 'bool'):
-        throw operation + ' predicate ' + signature.name + ' must have signature bool(' + item_type + ')'
+    if (count != 1 || actual != item_type || normalize_llvm_type_name(signature.type_name) != result_type):
+        throw operation + role + ' ' + signature.name + ' must have signature ' + result_type + '(' + item_type + ')'
     Node call = Node('Call', signature.name, [Node('Identifier', parameter, [])])
     return Node('Lambda', item_type + ' ' + parameter, [call])
 
-private SubmitScopedRewrite rewrite_array_predicate(Node node, Node[] generated, string[] names, int index, Node[] functions, BindingIR[] bindings):
+private SubmitScopedRewrite rewrite_array_scan(Node node, Node[] generated, string[] names, int index, Node[] functions, BindingIR[] bindings):
     Node callback = node.children[1]
     string receiver_type = callback_expression_type(node.children[0], bindings, functions)
     if (!is_supported_call_array_context_type(receiver_type)):
         throw node.value + ' requires an array or grid receiver; got ' + receiver_type
     string item_type = array_item_type(receiver_type)
+    string result_type = node.value == 'sum_by' ? 'int' : 'bool'
+    string role = node.value == 'sum_by' ? ' selector' : ' predicate'
     bool named = callback.kind == 'Identifier'
     if (named):
-        Node helper = unique_array_callback(functions, callback.value, node.value + ' predicate')
+        Node helper = unique_array_callback(functions, callback.value, node.value + role)
+        if (helper.kind == ''):
+            throw 'unknown ' + node.value + ' callback ' + callback.value
         string item_name = submit_capture_name(names, '__tb_predicate_item_', index)
-        callback = named_array_predicate(helper, node.value, item_type, item_name)
+        callback = named_array_scan_callback(helper, node.value, item_type, item_name, result_type, role)
     if (callback.kind != 'Lambda' || callback.children.length() != 1):
-        throw node.value + ' requires a predicate with one parameter'
+        throw node.value + ' requires a' + role + ' with one parameter'
     BindingIR parameter = ir_parse_binding_decl(callback.value)
     if (parameter.type_name != item_type && parameter.type_name != 'const ' + item_type):
-        throw node.value + ' predicate requires ' + item_type + ' parameter; got ' + parameter.type_name
+        throw node.value + role + ' requires ' + item_type + ' parameter; got ' + parameter.type_name
     ArrayScalarCaptureResult captures = int_array_scalar_captures(callback, bindings)
     if (!captures.complete):
-        throw node.value + ' predicate requires visible scalar captures'
+        throw node.value + role + ' requires visible scalar captures'
     string receiver_name = submit_capture_name(names, '__tb_predicate_source_', index)
     names = add_unique_name(names, receiver_name)
     string helper_name = submit_capture_name(names, '__tb_array_predicate_', index)
@@ -2673,13 +2679,13 @@ private SubmitScopedRewrite rewrite_array_predicate(Node node, Node[] generated,
         if (capture_type.starts_with('const ')):
             capture_type = capture_type.substring(6)
         if (!(capture_type == 'int' || capture_type == 'bool' || capture_type == 'string')):
-            throw node.value + ' predicate requires scalar captures; got ' + capture_type
+            throw node.value + role + ' requires scalar captures; got ' + capture_type
         body.push(Node('Param', 'const ' + capture_type + ' ' + capture.name, []))
         arguments.push(Node('Identifier', capture.name, []))
         allowed_names.push(capture.name)
     Node condition = callback.children[0]
     bool scalar = item_type == 'int' || item_type == 'bool' || item_type == 'string'
-    if (condition.kind == 'Block' || (!scalar && !named)):
+    if (condition.kind == 'Block' || (!named && (!scalar || array_aggregate_method(node.value)))):
         # Keep lambda returns local to a single invocation of the predicate.
         string predicate_name = '__tb.predicate.' + node.value + '.' + index.to_string()
         Node[] predicate_body = [Node('Param', callback.value, [])]
@@ -2689,19 +2695,32 @@ private SubmitScopedRewrite rewrite_array_predicate(Node node, Node[] generated,
             predicate_args.push(arguments[i])
         if (condition.kind == 'Block'):
             if (!predicate_returns(condition.children)):
-                throw node.value + ' predicate must return bool on every path'
+                throw node.value + role + ' must return ' + result_type + ' on every path'
             predicate_body = append_nodes(predicate_body, condition.children)
         else:
             predicate_body.push(Node('Return', '', [condition]))
-        generated.push(Node('Function', 'bool ' + predicate_name, predicate_body))
+        generated.push(Node('Function', result_type + ' ' + predicate_name, predicate_body))
         condition = Node('Call', predicate_name, predicate_args)
     else if (!named):
         if (!int_array_scalar_expression(condition, allowed_names, functions)):
-            throw node.value + ' predicate requires a scalar expression'
+            throw node.value + role + ' requires a scalar expression'
         SubmitLambdaScope scope = int_array_scalar_capture_scope(callback, captures.captures)
         string predicate_type = submit_lambda_expression_type_context(condition, scope, functions, true, node.value)
         if (predicate_type != 'bool'):
             throw node.value + ' predicate must return bool; got ' + predicate_type
+    if (array_aggregate_method(node.value)):
+        string total_name = submit_capture_name(names, '__tb_total_', index)
+        names = add_unique_name(names, total_name)
+        Node total = Node('Identifier', total_name, [])
+        Node term = condition
+        if (node.value == 'count'):
+            term = Node('Ternary', '', [condition, Node('Int', '1', []), Node('Int', '0', [])])
+        Node add = Node('Assign', '+', [total, Node('Binary', '+', [total, term])])
+        body.push(Node('VarDecl', 'int ' + total_name, [Node('Int', '0', [])]))
+        body.push(Node('ForEach', callback.value, [Node('Identifier', receiver_name, []), add]))
+        body.push(Node('Return', '', [total]))
+        generated.push(Node('Function', 'int ' + helper_name, body))
+        return SubmitScopedRewrite(Node('Call', helper_name, arguments), generated, names, index + 1, bindings)
     bool require_all = node.value == 'all'
     if (require_all):
         condition = Node('Unary', '!', [condition])
@@ -2886,7 +2905,7 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
     if (node.kind == 'Lambda' || node.kind == 'Lambda0' || node.kind == 'Lambda2'):
         child_bindings = []
     for (Node child : node.children):
-        if (node.kind == 'MethodCall' && (node.value == 'all' || node.value == 'any') && child.kind == 'Lambda' && child.children.length() == 1):
+        if (node.kind == 'MethodCall' && array_scan_method(node.value) && child.kind == 'Lambda' && child.children.length() == 1):
             # A nested row predicate needs the outer item type and captures.
             BindingIR[] predicate_scope = const_copy_bindings(bindings)
             predicate_scope.push(ir_parse_binding_decl(child.value))
@@ -2929,12 +2948,16 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
         string helper = 'array.' + node.value + '.' + current_index.to_string()
         generated.push(pair_collection_helper(node, helper, pair, bindings, functions))
         return SubmitScopedRewrite(Node('Call', helper, rewritten_children), generated, current_names, current_index + 1, bindings)
+    if (node.kind == 'MethodCall' && array_aggregate_method(node.value) && submit_lambda_helper(functions, node.value).kind == ''):
+        if (rewritten_children.length() != 2):
+            throw node.value + ' expects one callback'
+        return rewrite_array_scan(rewritten, generated, current_names, current_index, functions, bindings)
     if (node.kind == 'MethodCall' && (node.value == 'all' || node.value == 'any') && rewritten_children.length() == 2):
         string callback_kind = rewritten_children[1].kind
         if (callback_kind == 'Identifier' && const_lookup_binding(bindings, rewritten_children[1].value).name == '' && submit_lambda_helper(functions, rewritten_children[1].value).kind != ''):
-            return rewrite_array_predicate(rewritten, generated, current_names, current_index, functions, bindings)
+            return rewrite_array_scan(rewritten, generated, current_names, current_index, functions, bindings)
         if (callback_kind == 'Lambda' || callback_kind == 'Lambda0' || callback_kind == 'Lambda2'):
-            return rewrite_array_predicate(rewritten, generated, current_names, current_index, functions, bindings)
+            return rewrite_array_scan(rewritten, generated, current_names, current_index, functions, bindings)
     if (!top_level_global_initializer && node.kind == 'MethodCall' && node.value == 'map' && node.children.length() == 2):
         Node lambda_node = node.children[1]
         ArrayScalarCaptureResult capture_result = string_array_callback_captures(lambda_node, bindings)
@@ -7301,7 +7324,7 @@ ProgramIR lower_specialized_tokens_ir(Token[] tokens):
                 has_collection_method = true
             if (token.value == 'map'):
                 has_map_method = true
-            else if (token.value == 'all' || token.value == 'any'):
+            else if (array_scan_method(token.value)):
                 has_array_predicate = true
         follows_dot = token_is(token, 'SYMBOL', '.')
         if (token_is(token, 'IDENTIFIER', 'filter')):
