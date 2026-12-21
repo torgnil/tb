@@ -278,6 +278,8 @@ string[] collect_submit_unavailable_names(Node node, string[] names):
 bool program_needs_callback_rewrite(Node node, bool include_submit, bool include_extend):
     if (node.kind == 'Lambda' || node.kind == 'Lambda0' || node.kind == 'Lambda2'):
         return true
+    if (include_extend && node.kind == 'MethodCall' && sequence_method(node.value)):
+        return true
     if (include_extend && (pair_method(node) || (node.kind == 'MethodCall' && collection_key_method(node.value)))):
         return true
     if (include_extend && ((node.kind == 'Assign' && node.value == '+') || (node.kind == 'MethodCall' && node.value == 'extend'))):
@@ -2411,6 +2413,79 @@ private Node grouping_helper(Node node, string name, string source, string key, 
     body.push(Node('Return', '', [output]))
     return Node('Function', result_type + ' ' + name, body)
 
+private bool sequence_method(string name):
+    return name == 'take' || name == 'drop' || name == 'windows' || name == 'chunks' || name == 'pairwise'
+
+private string sequence_result_type(Node node, string source):
+    string op = node.value
+    if (op == 'pairwise'):
+        if (node.children.length() != 1):
+            throw 'pairwise expects no arguments'
+    else if (node.children.length() != 2):
+        throw op + ' expects one integer argument'
+    bool prefix = op == 'take' || op == 'drop'
+    if (source.ends_with('[][]')):
+        if (prefix && is_primitive_grid(source)):
+            return source
+        throw op + ' requires a one-dimensional array or string'
+    if (source != 'string' && !is_supported_call_array_context_type(source)):
+        throw op + ' requires a typed array or string'
+    if (prefix):
+        return source
+    if (op == 'pairwise'):
+        string item = pair_item_type(source, op)
+        return tuple_type_name([item, item]) + '[]'
+    return source + '[]'
+
+private Node sequence_helper(Node node, string helper, string source):
+    string op = node.value
+    string output = sequence_result_type(node, source)
+    Node[] body = [Node('Param', 'const ' + source + ' input', [])]
+    Node input = Node('Identifier', 'input', [])
+    Node zero = Node('Int', '0', [])
+    Node one = Node('Int', '1', [])
+    Node size = Node('Identifier', 'size', [])
+    bool prefix = op == 'take' || op == 'drop'
+    if (op == 'pairwise'):
+        size = Node('Int', '2', [])
+    else:
+        body.push(Node('Param', 'int size', []))
+        string message = prefix ? ': negative count' : ': size must be positive'
+        Node invalid = Node('Binary', prefix ? '<' : '<=', [size, zero])
+        body.push(Node('If', '', [invalid, Node('Throw', '', [Node('String', op + message, [])])]))
+    Node length = Node('Identifier', 'length', [])
+    body.push(Node('VarDecl', 'int length', [Node('MethodCall', 'length', [input])]))
+    if (prefix):
+        Node bound = Node('Ternary', '', [Node('Binary', '<', [size, length]), size, length])
+        Node start = op == 'take' ? zero : bound
+        Node end = op == 'take' ? bound : length
+        body.push(Node('Return', '', [Node('Slice', '', [input, start, end])]))
+        return Node('Function', output + ' ' + helper, body)
+
+    Node result = Node('Identifier', 'result', [])
+    Node pos = Node('Identifier', 'pos', [])
+    body.push(Node('VarDecl', output + ' result', [Node('Array', '', [])]))
+    body.push(Node('VarDecl', 'int pos', [zero]))
+    # Compare against the remaining length before adding a potentially huge size.
+    Node remaining = Node('Binary', '-', [length, pos])
+    Node full = Node('Binary', '<=', [size, remaining])
+    Node more = full
+    Node end = Node('Binary', '+', [pos, size])
+    Node next = Node('Binary', '+', [pos, one])
+    if (op == 'chunks'):
+        more = Node('Binary', '<', [pos, length])
+        end = Node('Ternary', '', [full, end, length])
+        next = end
+    Node part = Node('Slice', '', [input, pos, end])
+    if (op == 'pairwise'):
+        Node left = Node('Index', '', [input, pos])
+        Node right = Node('Index', '', [input, next])
+        part = Node('Call', '$tuple', [left, right])
+    Node push = Node('ExprStmt', '', [Node('MethodCall', 'push', [result, part])])
+    body.push(Node('While', '', [more, push, Node('Assign', '', [pos, next])]))
+    body.push(Node('Return', '', [result]))
+    return Node('Function', output + ' ' + helper, body)
+
 private bool pair_method(Node node):
     return node.kind == 'MethodCall' && (node.value == 'enumerate' || node.value == 'zip')
 
@@ -2538,6 +2613,10 @@ private string callback_expression_type(Node node, BindingIR[] bindings, Node[] 
             if (node.value == 'distinct' || node.value == 'sort_by'):
                 return receiver
             return grouping_map_type(node.value, receiver, key)
+        if (sequence_method(node.value)):
+            if (receiver == '' || receiver == '?' || receiver == 'unknown'):
+                return ''
+            return sequence_result_type(node, receiver)
         if (pair_method(node)):
             if (receiver == '' || receiver == '?' || receiver == 'unknown'):
                 return ''
@@ -2943,6 +3022,11 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
         else:
             generated.push(grouping_helper(node, helper, source, key, callback))
         return SubmitScopedRewrite(Node('Call', helper, [rewritten_children[0]]), generated, current_names, current_index + 1, bindings)
+    if (node.kind == 'MethodCall' && sequence_method(node.value) && submit_lambda_helper(functions, node.value).kind == ''):
+        string source = callback_expression_type(node.children[0], bindings, functions)
+        string helper = 'array.sequence.' + node.value + '.' + current_index.to_string()
+        generated.push(sequence_helper(node, helper, source))
+        return SubmitScopedRewrite(Node('Call', helper, rewritten_children), generated, current_names, current_index + 1, bindings)
     if (pair_method(node) && submit_lambda_helper(functions, node.value).kind == ''):
         string pair = pair_result_type(node, bindings, functions)
         string helper = 'array.' + node.value + '.' + current_index.to_string()
@@ -7320,7 +7404,7 @@ ProgramIR lower_specialized_tokens_ir(Token[] tokens):
         if (token_is(token, 'SYMBOL', '->')):
             has_arrow_symbol = true
         if (follows_dot && token.kind == 'IDENTIFIER'):
-            if (token.value == 'enumerate' || token.value == 'zip' || collection_key_method(token.value)):
+            if (token.value == 'enumerate' || token.value == 'zip' || collection_key_method(token.value) || sequence_method(token.value)):
                 has_collection_method = true
             if (token.value == 'map'):
                 has_map_method = true

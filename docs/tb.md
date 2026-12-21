@@ -976,6 +976,30 @@ a pool whose workers are all blocked on tasks queued to it.
 - Empty rows in a typed nested array literal use the row element type, for example `int[][] rows = [[1], []];` creates an empty `int[]` row.
 - Indexing: `arr[0]`, with negative indexing like `arr[-1]` (last element) supported for arrays and strings. Array and string subscript indices must have type `int`; const integer indices are accepted. Const strings support the same indexed reads as mutable strings; the selected character remains valid after the source binding leaves scope. For arrays, negative indices count from the end for both reads and writes: `arr[-length(arr)]` refers to the first element. Indexing the sole use of an owned `int[][]` temporary from a direct helper call or array literal copies the selected row before releasing the outer array. Bind that row to a local before iterating it so the owned row remains live through the loop and is released at scope exit. A recognized owned `int[]` or `bool[]` temporary used only for a scalar indexed read is released after index normalization and the element read. A recognized owned `string[]` temporary used only to read one string element is released after the selected string has been copied. That copied result remains valid when stored or returned and is released after a single-use scalar string operation such as printing, measuring its length, testing whether it is empty, hashing, parsing it as an integer, searching it, checking a prefix or suffix, or testing a character predicate. Named, borrowed, global, record-field, const, and otherwise reused receivers remain available to their owners. Indexed rows and records are outside this cleanup behavior.
 - Indexed assignment to `int[]`, `bool[]`, `string[]`, or an array of any declared record type, including a zero-field record, requires a value of the array's element type. Const values of the matching type are accepted.
+- One-dimensional arrays and strings support the following methods. String
+  positions follow ordinary string indexing and slicing.
+  - `take(n)` returns the first `n` items. `drop(n)` returns the rest.
+    Counts above the length clamp to the length. Negative counts raise an
+    exception. Both also work on `int[][]`, `bool[][]` and `string[][]`.
+  - `windows(n)` returns all full slices of width `n`, moving one position
+    at a time. `chunks(n)` returns consecutive non-overlapping slices and
+    keeps a shorter final slice. Both require a positive integer width,
+    even for empty inputs. Empty inputs produce no slices.
+  - `pairwise()` returns an array of adjacent tuples in input order. Fewer
+    than two items produce an empty array.
+  - These methods leave the input unchanged. Slices use the ownership
+    rules below. Each window or chunk has its own storage, including when
+    windows overlap. Pairs use ordinary tuple value semantics.
+
+  ```tb
+  int[] values = [1, 2, 3]
+  print(values.take(2))    # [1, 2]
+  print(values.drop(2))    # [3]
+  print(values.windows(2)) # [[1, 2], [2, 3]]
+  print(values.chunks(2))  # [[1, 2], [3]]
+  print(values.pairwise()) # [(1, 2), (2, 3)]
+  ```
+
 - Slice notation with `[]` is supported for both arrays and strings. For example, `nums[1:3]` gives a subarray, and `text[2:5]` gives a substring. Open-ended, omitted-start, and negative-end slices are supported, e.g. `arr[1:]`, `text[:3]`, `text[:-1]`.
   - Every explicit slice bound must have type `int`. Const integers are accepted; values of other types produce a compiler diagnostic before LLVM generation.
   - Runtime slices of `int[][]`, `bool[][]`, and `string[][]` copy the selected outer range and each row into an independent mutable result. This also works with const sources, so changing a selected row does not change the source. String values in copied rows may be shared because strings are immutable.
