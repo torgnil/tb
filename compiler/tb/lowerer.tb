@@ -278,7 +278,7 @@ string[] collect_submit_unavailable_names(Node node, string[] names):
 bool program_needs_callback_rewrite(Node node, bool include_submit, bool include_extend):
     if (node.kind == 'Lambda' || node.kind == 'Lambda0' || node.kind == 'Lambda2'):
         return true
-    if (include_extend && (pair_method(node) || (node.kind == 'MethodCall' && grouping_name(node.value)))):
+    if (include_extend && (pair_method(node) || (node.kind == 'MethodCall' && collection_key_method(node.value)))):
         return true
     if (include_extend && ((node.kind == 'Assign' && node.value == '+') || (node.kind == 'MethodCall' && node.value == 'extend'))):
         return true
@@ -2300,35 +2300,81 @@ private BindingIR local_binding_hint(Node node, BindingIR[] bindings, Node[] dec
             return BindingIR(binding.type_name == '?' ? hint : 'const ' + hint, binding.name)
     return binding
 
-private bool grouping_name(string name):
-    return name == 'frequencies' || name == 'distinct' || name == 'group_by'
+private bool ordering_name(string name):
+    return name == 'sort_by' || name == 'min_by' || name == 'max_by'
 
-private string grouping_key_type(Node node, string source, Node[] functions):
-    if (source != 'int[]' && source != 'string[]'):
+private Node key_comparator(string name, string item, string key, string callback):
+    Node[] body = [Node('Param', item + ' a', []), Node('Param', item + ' b', [])]
+    body.push(Node('VarDecl', key + ' left', [Node('Call', callback, [Node('Identifier', 'a', [])])]))
+    body.push(Node('VarDecl', key + ' right', [Node('Call', callback, [Node('Identifier', 'b', [])])]))
+    Node left = Node('Identifier', 'left', [])
+    Node right = Node('Identifier', 'right', [])
+    Node negative = Node('Unary', '-', [Node('Int', '1', [])])
+    body.push(Node('If', '', [Node('Binary', '<', [left, right]), Node('Return', '', [negative])]))
+    body.push(Node('If', '', [Node('Binary', '>', [left, right]), Node('Return', '', [Node('Int', '1', [])])]))
+    body.push(Node('Return', '', [Node('Int', '0', [])]))
+    return Node('Function', 'int ' + name, body)
+
+private Node extremum_helper(string operation, string name, string source, string key, string callback):
+    Node[] body = [Node('Param', 'const ' + source + ' input', [])]
+    Node input = Node('Identifier', 'input', [])
+    Node length = Node('MethodCall', 'length', [input])
+    Node zero = Node('Int', '0', [])
+    Node one = Node('Int', '1', [])
+    Node error = Node('String', operation + ': empty array', [])
+    body.push(Node('If', '', [Node('Binary', '==', [length, zero]), Node('Throw', '', [error])]))
+    Node best = Node('Identifier', 'best', [])
+    Node pos = Node('Identifier', 'pos', [])
+    Node winner = Node('Index', '', [input, best])
+    body.push(Node('VarDecl', 'int best', [zero]))
+    body.push(Node('VarDecl', key + ' selected', [Node('Call', callback, [winner])]))
+    body.push(Node('VarDecl', 'int pos', [one]))
+    Node selected = Node('Identifier', 'selected', [])
+    Node candidate = Node('Identifier', 'candidate', [])
+    Node current = Node('Call', callback, [Node('Index', '', [input, pos])])
+    string comparison = operation == 'min_by' ? '<' : '>'
+    Node better = Node('Binary', comparison, [candidate, selected])
+    Node update = Node('If', '', [better, Node('Assign', '', [best, pos]), Node('Assign', '', [selected, candidate])])
+    Node advance = Node('Assign', '', [pos, Node('Binary', '+', [pos, one])])
+    body.push(Node('While', '', [Node('Binary', '<', [pos, length]), Node('VarDecl', key + ' candidate', [current]), update, advance]))
+    body.push(Node('Return', '', [winner]))
+    return Node('Function', array_item_type(source) + ' ' + name, body)
+
+private bool collection_key_method(string name):
+    return ordering_name(name) || name == 'frequencies' || name == 'distinct' || name == 'group_by'
+
+private string collection_key_type(Node node, string source, Node[] functions):
+    if (ordering_name(node.value)):
+        if (!source.ends_with('[]') || source == '[]'):
+            throw node.value + ' requires a typed array'
+    else if (source != 'int[]' && source != 'string[]'):
         throw node.value + ' requires int[] or string[]'
     string item = array_item_type(source)
-    if (node.value != 'group_by'):
+    if (node.value == 'distinct' || node.value == 'frequencies'):
         if (node.children.length() != 1):
             throw node.value + ' expects no arguments'
         return item
     if (node.children.length() != 2):
-        throw 'group_by expects one callback'
+        throw node.value + ' expects one callback'
     Node callback = node.children[1]
     string key = ''
     if (callback.kind == 'Lambda' && callback.children.length() == 1):
         BindingIR param = ir_parse_binding_decl(callback.value)
         if (param.type_name != '?' && param.type_name != item):
-            throw 'group_by callback parameter must be ' + item
+            throw node.value + ' callback parameter must be ' + item
         key = callback_expression_type(callback.children[0], [BindingIR(item, param.name)], functions)
     else if (callback.kind == 'Identifier'):
-        Node helper = unique_array_callback(functions, callback.value, 'group_by callback')
+        Node helper = unique_array_callback(functions, callback.value, node.value + ' callback')
         if (helper.kind == ''):
-            throw 'unknown group_by callback ' + callback.value
+            throw 'unknown ' + node.value + ' callback ' + callback.value
         key = ir_parse_binding_decl(helper.value).type_name
     else:
-        throw 'group_by expects a unary expression lambda or named function'
-    if (key != 'int' && key != 'string'):
-        throw 'group_by callback must return int or string'
+        throw node.value + ' expects a unary expression lambda or named function'
+    if (ordering_name(node.value)):
+        if (key != 'int' && key != 'string' && key != 'num'):
+            throw node.value + ' callback must return int, num or string'
+    else if (key != 'int' && key != 'string'):
+        throw node.value + ' callback must return int or string'
     return key
 
 private string grouping_map_type(string operation, string source, string key):
@@ -2481,11 +2527,13 @@ private string callback_expression_type(Node node, BindingIR[] bindings, Node[] 
             return infer_call_type(node.value, [])
     if (node.kind == 'MethodCall' && node.children.length() > 0):
         string receiver = callback_expression_type(node.children[0], bindings, declarations)
-        if (grouping_name(node.value)):
+        if (collection_key_method(node.value)):
             if (receiver == '' || receiver == '?' || receiver == 'unknown'):
                 return ''
-            string key = grouping_key_type(node, receiver, declarations)
-            if (node.value == 'distinct'):
+            string key = collection_key_type(node, receiver, declarations)
+            if (node.value == 'min_by' || node.value == 'max_by'):
+                return array_item_type(receiver)
+            if (node.value == 'distinct' || node.value == 'sort_by'):
                 return receiver
             return grouping_map_type(node.value, receiver, key)
         if (pair_method(node)):
@@ -2855,19 +2903,26 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
         current_index = rewritten_child.next_index
 
     Node rewritten = Node(node.kind, node.value, rewritten_children)
-    if (node.kind == 'MethodCall' && grouping_name(node.value) && submit_lambda_helper(functions, node.value).kind == ''):
+    if (node.kind == 'MethodCall' && collection_key_method(node.value) && submit_lambda_helper(functions, node.value).kind == ''):
         string source = callback_expression_type(node.children[0], bindings, functions)
-        string key = grouping_key_type(node, source, functions)
+        string key = collection_key_type(node, source, functions)
         string helper = 'array.' + node.value + '.' + current_index.to_string()
         string callback = ''
-        if (node.value == 'group_by'):
+        if (node.value == 'group_by' || ordering_name(node.value)):
             Node cb = rewritten_children[1]
             callback = cb.value
             if (cb.kind == 'Lambda'):
                 callback = helper + '.key'
                 Node param = Node('Param', cb.value, [])
                 generated.push(Node('Function', key + ' ' + callback, [param, Node('Return', '', cb.children)]))
-        generated.push(grouping_helper(node, helper, source, key, callback))
+        if (node.value == 'sort_by'):
+            generated.push(key_comparator(helper, array_item_type(source), key, callback))
+            Node sort = Node('MethodCall', 'sort', [rewritten_children[0], Node('Identifier', helper, [])])
+            return SubmitScopedRewrite(sort, generated, current_names, current_index + 1, bindings)
+        if (ordering_name(node.value)):
+            generated.push(extremum_helper(node.value, helper, source, key, callback))
+        else:
+            generated.push(grouping_helper(node, helper, source, key, callback))
         return SubmitScopedRewrite(Node('Call', helper, [rewritten_children[0]]), generated, current_names, current_index + 1, bindings)
     if (pair_method(node) && submit_lambda_helper(functions, node.value).kind == ''):
         string pair = pair_result_type(node, bindings, functions)
@@ -7242,7 +7297,7 @@ ProgramIR lower_specialized_tokens_ir(Token[] tokens):
         if (token_is(token, 'SYMBOL', '->')):
             has_arrow_symbol = true
         if (follows_dot && token.kind == 'IDENTIFIER'):
-            if (token.value == 'enumerate' || token.value == 'zip' || grouping_name(token.value)):
+            if (token.value == 'enumerate' || token.value == 'zip' || collection_key_method(token.value)):
                 has_collection_method = true
             if (token.value == 'map'):
                 has_map_method = true
