@@ -2919,7 +2919,19 @@ private string callback_expression_type(Node node, BindingIR[] bindings, Node[] 
             return infer_call_type(node.value, [])
         return result
     if (node.kind == 'Binary'):
-        return infer_binary_type(node.value, callback_expression_type(node.children[0], bindings, declarations), callback_expression_type(node.children[1], bindings, declarations))
+        string left = normalize_llvm_type_name(callback_expression_type(node.children[0], bindings, declarations))
+        string right = normalize_llvm_type_name(callback_expression_type(node.children[1], bindings, declarations))
+        string result = infer_binary_type(node.value, left, right)
+        if (result == 'unknown' && (node.value == '+' || node.value == '-')):
+            string suffix = ' ' + record_operator_name(node.value)
+            for (Node decl : declarations):
+                if (decl.kind != 'Function' || !decl.value.ends_with(suffix) || decl.children.length() < 2):
+                    continue
+                if (decl.children[1].kind != 'Param' || (decl.children.length() > 2 && decl.children[2].kind == 'Param')):
+                    continue
+                if (normalize_llvm_type_name(ir_parse_binding_decl(decl.children[0].value).type_name) == left && normalize_llvm_type_name(ir_parse_binding_decl(decl.children[1].value).type_name) == right):
+                    return ir_parse_binding_decl(decl.value).type_name
+        return result
     if (node.kind == 'Unary'):
         return infer_unary_type(node.value, callback_expression_type(node.children[0], bindings, declarations))
     return ''
@@ -7971,7 +7983,7 @@ ProgramIR lower_specialized_tokens_ir(Token[] tokens):
             functions.push(lowered_function.function_ir)
             current = skip_statement_separators(tokens, lowered_function.next_index)
             continue
-        if (top_level_function_starts(tokens, current)):
+        if (record_operator_header(tokens, current) || top_level_function_starts(tokens, current)):
             FunctionDeclParseResult function_decl = parse_function_declaration_parts(tokens, current, false, false)
             LoweredFunctionDeclIR lowered_function = lower_function_declaration_from_parts(function_decl, current_module_id)
             functions.push(lowered_function.function_ir)

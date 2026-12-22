@@ -560,7 +560,23 @@ relative to that directory.
 6. Expressions and operators
 
 - Arithmetic: `+`, `-`, `*`, `/`, `%`. Unary `-` accepts `int` and `num` values, including `const` values, and preserves the operand type.
-- Known operands for binary `+`, `-`, `*`, and `/` are checked before LLVM generation. Numeric arithmetic accepts `int` and `num` pairs; `+` also concatenates `string` with `string` or `int` in either order. Other known operand pairs receive a compiler diagnostic. An operand whose type is still unknown keeps the existing deferred behavior.
+- Known operands for binary `+`, `-`, `*`, and `/` are checked before LLVM generation. Numeric arithmetic accepts `int` and `num` pairs; `+` also concatenates `string` with `string` or `int` in either order. Two records can use a matching binary overload as shown below. Other known operand pairs receive a compiler diagnostic. An operand whose type is still unknown keeps the existing deferred behavior.
+- Declare binary `+` or `-` for two records with a top-level function. The result can be any declared record type. Matching uses the exact operand types in order. Swapping the operands requires a separate declaration. Neither the result type nor `const` alone distinguishes overloads. Normal precedence and function argument rules apply. These declarations cannot be private or cached and do not define compound assignments.
+
+  ```tb
+  record Point(int x, int y)
+  record Step(int dx, int dy)
+
+  Point operator +(Point p, Step delta):
+      return Point(p.x + delta.dx, p.y + delta.dy)
+
+  int main():
+      Point current = Point(2, 4)
+      Step direction = Step(1, -1)
+      print(current + direction)  # Point(x=3, y=3)
+      return 0
+  ```
+
 - Integer `%`, `&`, `|`, `^`, `<<`, and `>>` require `int` operands when their types are known; `const int` operands use their underlying `int` type. Other known types, including `num` values with scale zero, are rejected. The same rule applies to ordinary compound assignments such as `values[0] ^= mask` and `point.value %= divisor`.
 - Integer `/` and `%` use signed truncating division. Division rounds toward zero, and the remainder keeps the sign of the left operand. Examples: `(0 - 5) / 3` is `-1`, `(0 - 5) % 3` is `-2`, `5 % (0 - 3)` is `2`, and `(0 - 5) % (0 - 3)` is `-2`. A zero divisor, or `INT64_MIN` divided or remaindered by `-1`, aborts the process. Integer remainder with a zero divisor prints `integer remainder by zero` to standard output before aborting. The same rule applies in integer-array `map` operations; an empty source array performs no element operation.
 - Compile-time `num` arithmetic keeps the highest operand precision for `+`, `-`, `*`, and `/`. For example, `1.5 + 2.50` yields `4.00`, `2.50 * 1.5` yields `3.75`, and `2.50 / 1.5` yields `1.67`.

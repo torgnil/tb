@@ -1235,6 +1235,19 @@ ParseResult parse_switch_statement(Token[] tokens, int index):
 
 map<string, string> FUNCTION_DECLARATION_LOCATIONS = {}
 
+# Keep operator available as an ordinary identifier outside this header.
+bool record_operator_header(Token[] tokens, int index):
+    if (index + 3 >= tokens.length() || !token_is(tokens[index + 1], 'IDENTIFIER', 'operator')):
+        return false
+    return tokens[index + 2].kind == 'SYMBOL' && tokens[index + 2].value != '=' && token_is(tokens[index + 3], 'SYMBOL', '(')
+
+string record_operator_name(string symbol):
+    if (symbol == '+'):
+        return 'operator.add'
+    if (symbol == '-'):
+        return 'operator.subtract'
+    return ''
+
 FunctionDeclParseResult parse_function_declaration_parts(Token[] tokens, int index, bool is_cached, bool is_private):
     string return_type = parse_type(tokens, index)
     if (return_type == 'var'):
@@ -1246,6 +1259,15 @@ FunctionDeclParseResult parse_function_declaration_parts(Token[] tokens, int ind
     if (is_private && name_token.value == 'main'):
         throw parser_error(name_token, 'private main functions are not supported')
     current += 1
+    if (record_operator_header(tokens, index)):
+        Token symbol = tokens[current]
+        string internal = record_operator_name(symbol.value)
+        if (internal == ''):
+            throw parser_error(symbol, 'only binary + and - can be overloaded')
+        if (is_private || is_cached):
+            throw parser_error(name_token, 'record operators cannot be private or cached')
+        name_token = Token('IDENTIFIER', internal, symbol.line, symbol.column)
+        current += 1
     string[] type_params = []
     if (token_is(token_at(tokens, current), 'SYMBOL', '<')):
         if (is_cached || is_private || name_token.value == 'main'):
@@ -1737,6 +1759,11 @@ Node parse_specialized_program(Token[] tokens):
             ParseResult private_function = parse_function_declaration(tokens, function_start, false, true)
             statements.push(private_function.node)
             current = skip_statement_separators(tokens, private_function.next_index)
+            continue
+        if (record_operator_header(tokens, current)):
+            ParseResult operator_decl = parse_function_declaration(tokens, current, false, false)
+            statements.push(operator_decl.node)
+            current = skip_statement_separators(tokens, operator_decl.next_index)
             continue
         ParseResult statement = parse_statement(tokens, current)
         statements.push(statement.node)

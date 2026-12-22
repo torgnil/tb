@@ -3611,10 +3611,27 @@ private BindingIR[] combined_refine_bindings(BindingIR[] globals, BindingIR[] pa
         bindings.push(binding)
     return bindings
 
-# Only public names with multiple declarations need a dispatch table.
+# Index overloaded functions and every record operator, including single declarations.
 map<string, int[]> OVERLOAD_INDICES = {}
 
-private void index_overloads(ParsedFunction[] declarations, EnumTypeIR[] enums):
+private string operator_display_name(string name):
+    if (name == 'operator.add'):
+        return 'operator +'
+    if (name == 'operator.subtract'):
+        return 'operator -'
+    return name
+
+private void validate_record_operator(ParsedFunction fn, string[] records):
+    string name = operator_display_name(fn.name)
+    if (fn.params.length() != 2):
+        throw name + ' requires exactly two operands'
+    for (BindingIR param : fn.params):
+        if (!record_type_exists(records, normalize_llvm_type_name(param.type_name))):
+            throw name + ' requires record operands, got ' + param.type_name
+    if (!record_type_exists(records, fn.return_type)):
+        throw name + ' must return a record, got ' + fn.return_type
+
+private void index_overloads(ParsedFunction[] declarations, EnumTypeIR[] enums, string[] records):
     OVERLOAD_INDICES = {}
     map<string, int> first = {}
     for (int i = 0; i < declarations.length(); i++):
@@ -3623,6 +3640,8 @@ private void index_overloads(ParsedFunction[] declarations, EnumTypeIR[] enums):
         string name = declarations[i].name
         if (!first.contains(name)):
             first[name] = i
+            if (name.starts_with('operator.')):
+                OVERLOAD_INDICES[name] = [i]
         else:
             int[] indices = [first[name]]
             if (OVERLOAD_INDICES.contains(name)):
@@ -3634,12 +3653,14 @@ private void index_overloads(ParsedFunction[] declarations, EnumTypeIR[] enums):
         set<string> signatures = {}
         for (int index : OVERLOAD_INDICES[name]):
             ParsedFunction fn = declarations[index]
+            if (name.starts_with('operator.')):
+                validate_record_operator(fn, records)
             string[] types = []
             string[] bindings = []
             for (BindingIR param : fn.params):
                 types.push(normalize_enum_type_name(normalize_llvm_type_name(param.type_name), enums))
                 bindings.push(param.type_name + ' ' + param.name)
-            string signature = name + '(' + join_type_strings(types, ', ') + ')'
+            string signature = operator_display_name(name) + '(' + join_type_strings(types, ', ') + ')'
             if (signatures.contains(signature) || name == 'main'):
                 string key = name + '(' + join_type_strings(bindings, ', ') + ')'
                 string location = ''
@@ -3705,7 +3726,7 @@ private LinearInstruction resolve_overload(LinearInstruction op, FunctionSigIR[]
                 if (literal.result_type.starts_with('array@')):
                     location = literal.result_type.substring(6)
         string reason = ambiguous ? 'ambiguous call to ' : 'no matching overload for '
-        throw diagnostic_at(location, reason + name + '(' + join_type_strings(types, ', ') + ')')
+        throw diagnostic_at(location, reason + operator_display_name(name) + '(' + join_type_strings(types, ', ') + ')')
     string[] args = clone_instruction_args(op.args)
     args[0] = selected
     return LinearInstruction(op.kind, op.lhs, op.result_type, op.ownership_mode, 'call', args)
@@ -3813,6 +3834,13 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
         if (op.kind == 'range_guard'):
             for (string bound in op.args):
                 validate_range_bound_type(bound, temp_types, enum_types)
+        if (!OVERLOAD_INDICES.is_empty() && op.detail == 'binary' && op.args.length() == 3):
+            string operator_name = record_operator_name(op.args[0])
+            if (operator_name != '' && OVERLOAD_INDICES.contains(operator_name)):
+                string left = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
+                string right = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
+                if (record_type_exists(record_names, left) && record_type_exists(record_names, right)):
+                    op = LinearInstruction('value', op.lhs, 'unknown', 'unknown', 'call', [operator_name, op.args[1], op.args[2]])
         if (!OVERLOAD_INDICES.is_empty() && op.kind == 'value' && (op.detail == 'call' || op.detail == 'method-call') && !op.args.is_empty() && OVERLOAD_INDICES.contains(op.args[0])):
             op = resolve_overload(op, functions, enum_types, temp_types, block_refined, prior_instructions, instructions, record_names)
         if (op.kind == 'value' && op.args.length() == 3 && (op.detail == 'call' || op.detail == 'method-call') && (op.args[0] == 'contains' || op.args[0] == 'index_of') && lookup_temp_type_slot(temp_types, op.args[2]) == '[]'):
@@ -4350,6 +4378,12 @@ ParsedFunction refine_function(ParsedFunction function_ir, BindingIR[] globals, 
                 if (!refined_block.terminator.args.is_empty()):
                     location = value_diagnostic_location(refined_block.instructions, prior_instructions, refined_block.terminator.args[0])
                 check_tuple_type(normalized_return_type, returned, location)
+        if (function_ir.source_name.starts_with('operator.') && (refined_block.terminator.kind == 'return' || refined_block.terminator.kind == 'return_owned')):
+            string actual = 'void'
+            if (!refined_block.terminator.args.is_empty()):
+                actual = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, refined_block.terminator.args[0]))
+            if (actual != normalized_return_type):
+                throw operator_display_name(function_ir.source_name) + ' must return ' + normalized_return_type + ', got ' + actual
         if (function_ir.name.starts_with('__tb.predicate.') && refined_block.terminator.kind == 'return'):
             string result = 'void'
             if (refined_block.terminator.args.length() == 1):
@@ -4795,7 +4829,7 @@ ProgramIR refine_program_ir_with_regex(ProgramIR program, bool regex_imported):
         record_fields = collect_record_fields(records)
         record_names = collect_declared_record_names(records)
     BindingIR[] globals = normalize_enum_bindings(collect_global_bindings(program.globals), enum_types)
-    index_overloads(program.functions, enum_types)
+    index_overloads(program.functions, enum_types, record_names)
     FunctionSigIR[] functions = collect_function_sigs(program.functions, enum_types)
     map<string, string> field_types = index_record_field_types(record_fields)
 
