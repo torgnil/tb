@@ -583,7 +583,7 @@ relative to that directory.
 - Bitwise integers: `&`, `|`, `^`, `<<`, `>>`.
 - Integer shifts require a non-negative shift count; a negative runtime count aborts. Counts `>= 64` shift all bits out: `x << 64` becomes `0`, and `x >> 64` becomes `0` for non-negative `x` or `-1` for negative `x`.
 - Comparison: `==`, `!=`, `<`, `<=`, `>`, `>=`.
-- `==` compares matching `int[]` or `int[][]` operands by length and element
+- `==` compares matching `int[]`, `num[]` or `int[][]` operands by length and element
   order, stopping at the first difference. Nested arrays compare row by row.
   `!=` returns the inverse. An empty array literal can take its type from
   the other operand, and skipped rows in a grown grid compare as empty rows.
@@ -1110,7 +1110,7 @@ a pool whose workers are all blocked on tasks queued to it.
   - Example (string): `string s = 'hello'; string sub = s[1:4];  // 'ell'`
 - Function-local `int[]` declarations and reassignment copy borrowed arrays, including const arrays, parameters, globals, indexed rows, and record fields. Mutating the copy leaves its source unchanged. Owned array literals and call results transfer into the local binding. Record construction and field replacement snapshot borrowed `int[]` arrays, and record cloning copies owned `int[]` fields; owned array temporaries transfer into the field. Returning an `int[]` field from a local record snapshots it before the record is released, while returning an owned local array transfers it directly to the caller.
 - Function-local `set<int>` and `set<string>` declarations and reassignment copy borrowed sets, including const bindings, parameters, globals, and record fields. Mutating the copy leaves its source unchanged. Owned set literals and call or method results transfer into the local binding. Direct self-assignment remains valid. String-set copies own their stored strings independently, and indexing retains the selected string so it remains valid when the receiver is a temporary set.
-- Built-in array sort results borrow their receiver, including when sorting rows. Comparator-free `int[]` and `bool[]` sorts order values ascending (signed integer order for `int`, `false` before `true` for `bool`); comparator-free `string[]` sort uses ascending bytewise lexicographic order. Assigning a sort result back to that same local or parameter is redundant because `sort()` already mutates the receiver in place; the compiler keeps the receiver's current owner. Record-field replacement uses the normal array snapshot path. Indexed row replacement in `int[][]` and `string[][]` also snapshots a borrowed row before releasing the old slot, so forms such as `rows[i] = rows[i]` and `rows[i] = rows[i].sort(compare)` keep valid independent rows. The replacement row must have the matching `int[]` or `string[]` type; a bare empty literal such as `rows[i] = [];` receives that type from the target. Owned row literals and call results transfer into the slot.
+- Built-in array sort results borrow their receiver, including when sorting rows. Comparator-free `int[]`, `num[]` and `bool[]` sorts order values ascending (signed integer order for `int`, `false` before `true` for `bool`); comparator-free `string[]` sort uses ascending bytewise lexicographic order. Assigning a sort result back to that same local or parameter is redundant because `sort()` already mutates the receiver in place; the compiler keeps the receiver's current owner. Record-field replacement uses the normal array snapshot path. Indexed row replacement in `int[][]` and `string[][]` also snapshots a borrowed row before releasing the old slot, so forms such as `rows[i] = rows[i]` and `rows[i] = rows[i].sort(compare)` keep valid independent rows. The replacement row must have the matching `int[]` or `string[]` type; a bare empty literal such as `rows[i] = [];` receives that type from the target. Owned row literals and call results transfer into the slot.
 - Function-local `bool[]` declarations and reassignment also copy borrowed arrays, including const arrays, parameters, globals, and record fields. Mutating the copy leaves its source unchanged. Owned array literals and call results transfer into the local binding.
 - Native record-field replacement for `string`, `int[]`, `bool[]`, `string[]`, `int[][]`, `string[][]`, maps, declared records with fields, `set<int>`, and `set<string>` prepares a borrowed value according to its type-specific copy or retain behavior before releasing the old owned field. Managed strings are retained and unmanaged strings are copied; owned literals and call results transfer into the field. This keeps direct self-assignment valid. String elements inside copied arrays may share their immutable values.
 - Constructing a record with a `set<int>` or `set<string>` field snapshots a borrowed set, so later mutation of the source does not change the field. Owned set literals and call results transfer to the field. Replacing a set field prepares the new value before releasing the old one, including for direct self-assignment; copying a record clones its owned set fields.
@@ -1176,8 +1176,8 @@ a pool whose workers are all blocked on tasks queued to it.
   `int`. Negative puts the left item first. Ties preserve insertion order,
   including the order of the initial values. For `bool`, `string` and `num`,
   use a named comparator. An empty literal can infer these types from it.
-  For `num`, supply a literal directly because standalone `num[]` bindings
-  are unsupported.
+  A `prio_q<num>` accepts a literal or a named `num[]`. It copies the
+  initial values so subsequent array edits leave the queue unchanged.
 
   ```tb
   int shortest(string a, string b):
@@ -1888,6 +1888,10 @@ Array helpers
   ```
 
 - Inline callbacks on `map`, `filter`, `flat_map`, `sort`, `reduce`, and `create_prio_q` can omit parameter types when the receiver's array element type is known. For example, `entries.map(e -> e.key)` projects a record field, `entries.sort((a, b) -> b.value - a.value)` sorts by descending value, and `ids.reduce(a, b -> a * b)` multiplies integers. A typed empty array provides an element type. A bare `[]` does not.
+- Decimal arrays preserve each element's scale. For example, `num[] prices = [1.50, 2.0]` prints as `[1.50, 2.0]` and `prices.contains(1.5)` returns `true`. Equality and searches compare numeric values.
+  - Use `num` elements for literals, indexed writes, `push`, `insert` and `fill`. Arrays support iteration, slices, `copy`, `length`, `is_empty`, `last`, `pop`, `remove_at`, `index_of`, `in`, `extend`, `+=`, `clear` and `reverse`.
+  - `prices.sort()` orders values numerically. A named comparator can take two `num` arguments and return an `int`.
+  - `prices.sum()` and `prices.product()` use fixed-point arithmetic and return `num`. Empty arrays return `0` and `1` respectively.
 - `values.product()` multiplies the elements of an `int[]` and returns an `int`. An empty array returns `1`. Multiplication follows the ordinary `int` overflow behavior.
 - `values.reduce(int acc, int item -> expression)` folds an `int[]` from left to right. The first element initializes the accumulator. Each later element is combined with it using the integer expression. A singleton returns its element, and an empty array raises `reduce: empty array`. For example, `values.reduce(int a, int b -> a * b)` multiplies all elements.
 
@@ -1978,7 +1982,8 @@ Array helpers
   - The result is independent of the chunks. Empty input skips the callback. If a callback throws, the runtime releases the partial result and any owned temporary receiver before rethrowing.
 
 - sum(arr: int[] | bool[]) -> int
-  - Only one-dimensional integer and boolean arrays support `sum(values)` and `values.sum()`. Grids are not flattened implicitly. `true` contributes 1 and `false` contributes 0; empty arrays sum to 0. Runtime calls borrow the array and do not modify it. Constant arrays may be folded at compile time. A recognized owned array temporary used only by a direct or UFCS sum query is released after the scalar result is computed; named or reused arrays remain available.
+- sum(arr: num[]) -> num
+  - One-dimensional integer, decimal and boolean arrays support `sum(values)` and `values.sum()`. Grids are not flattened implicitly. `true` contributes 1 and `false` contributes 0; empty arrays sum to 0. Runtime calls borrow the array and do not modify it. Constant arrays may be folded at compile time. A recognized owned array temporary used only by a direct or UFCS sum query is released after the scalar result is computed; named or reused arrays remain available.
   - For a named `int[]`, the compiler can evaluate `numbers.filter(x -> x > 0).map(x -> x * x).sum()` in one loop without intermediate arrays. Both lambdas must be scalar expressions using only their own parameter and literals, returning `bool` and `int` respectively. Calls, captures, indexing, division and remainder retain separate stages so callback effects and errors occur in their original order.
   - When a lowercase record named `sum` is declared, direct `sum(value)` calls construct that record, including when `value` is an `int[]` or `bool[]`. UFCS calls such as `values.sum()` and `flags.sum()` remain native array aggregation. Without a `sum` record, direct `sum(int[])` and `sum(bool[])` keep native builtin precedence over a same-named user function. A matching one-argument `sum` function can provide type context for an empty array literal; native types still use the builtin, while other supported array types call the user function.
 
