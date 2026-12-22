@@ -156,3 +156,21 @@ free:
 done:
   ret void
 }
+
+; Both queue families store boxed decimals in their 64-bit slots.
+define private %tb_bootstrap_num @tb_queue_num(i64 %bits, i1 %peek) {
+entry:
+  %empty = icmp eq i64 %bits, 0
+  br i1 %empty, label %none, label %read
+none:
+  ret %tb_bootstrap_num zeroinitializer
+read:
+  %box = inttoptr i64 %bits to ptr
+  %value = load %tb_bootstrap_num, ptr %box
+  br i1 %peek, label %done, label %drop
+drop:
+  call void @free(ptr %box)
+  br label %done
+done:
+  ret %tb_bootstrap_num %value
+}

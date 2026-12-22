@@ -185,6 +185,7 @@ private int LLVM_SCAN_NEEDS_STRING_SET = 0;
 int LLVM_SCAN_NEEDS_BOOL_ARRAY = 0;
 int LLVM_SCAN_NEEDS_BOOL_ARRAY_ARRAY = 0;
 int LLVM_SCAN_NEEDS_BOOL_ARRAY_MAP_INT_EXPR = 0;
+int LLVM_SCAN_SCALAR_HEAP = 0;
 int LLVM_SCAN_NEEDS_PRIO_Q_INT = 0;
 int LLVM_SCAN_NEEDS_INT_ARRAY = 0;
 int LLVM_SCAN_NEEDS_INT_ARRAY_STRING_FLAT_MAP = 0;
@@ -785,6 +786,7 @@ void reset_llvm_backend_helper_stats():
     LLVM_SCAN_NEEDS_BOOL_ARRAY = 0
     LLVM_SCAN_NEEDS_BOOL_ARRAY_ARRAY = 0
     LLVM_SCAN_NEEDS_BOOL_ARRAY_MAP_INT_EXPR = 0
+    LLVM_SCAN_SCALAR_HEAP = 0
     LLVM_SCAN_NEEDS_PRIO_Q_INT = 0
     LLVM_SCAN_NEEDS_INT_ARRAY = 0
     LLVM_SCAN_NEEDS_INT_ARRAY_STRING_FLAT_MAP = 0
@@ -2014,7 +2016,7 @@ void require_backend_value_type(string type_name, string context):
 
 bool is_backend_managed_type(string type_name):
     type_name = normalize_llvm_type_name(type_name)
-    return type_name == 'string' || is_thread_pool_type_name(type_name) || is_future_type_name(type_name) || type_name == 'string[]' || type_name == 'string[][]' || type_name == 'bool[]' || type_name == 'bool[][]' || type_name == 'int[]' || type_name == 'int[][]' || type_name.starts_with('set<') || type_name.starts_with('queue<') || (type_name.ends_with('[]') && record_array_leaf(type_name) != '') || type_name.starts_with('map<') || record_name_from_type(type_name) != ''
+    return type_name == 'string' || is_thread_pool_type_name(type_name) || is_future_type_name(type_name) || type_name == 'string[]' || type_name == 'string[][]' || type_name == 'bool[]' || type_name == 'bool[][]' || type_name == 'int[]' || type_name == 'int[][]' || type_name.starts_with('set<') || scalar_priority_queue(type_name) || type_name.starts_with('queue<') || (type_name.ends_with('[]') && record_array_leaf(type_name) != '') || type_name.starts_with('map<') || record_name_from_type(type_name) != ''
 
 bool temp_has_owned_semantics(ParsedFunction function_ir, string temp_name):
     LinearInstruction op = lookup_temp_instruction(function_ir, temp_name)
@@ -2228,7 +2230,7 @@ bool temp_needs_backend_free(ParsedFunction function_ir, string temp_name):
         return false
     if (op.kind != 'value'):
         return false
-    if (result_type.starts_with('queue<')):
+    if (scalar_priority_queue(result_type) || result_type.starts_with('queue<')):
         return op.detail == 'array' || op.detail == 'call' || op.detail == 'method-call'
     if (op.detail == 'method-call' && op.args.length() == 2 && op.args[0] == 'pop_left' && normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.args[1])).starts_with('queue<')):
         return true
@@ -2390,6 +2392,8 @@ bool temp_can_transfer_to_local(ParsedFunction function_ir, string temp_name):
 
 string emit_backend_release_ptr(string type_name, string ptr_name):
     type_name = llvm_collection_storage_type(type_name)
+    if (scalar_priority_queue(type_name)):
+        return '  call void @tb_scalar_heap_release(ptr ' + ptr_name + ')'
     if (type_name.starts_with('queue<')):
         return '  call void @tb_fifo_release(ptr ' + ptr_name + ')'
     if (is_thread_pool_type_name(type_name)):
@@ -4145,6 +4149,7 @@ void analyze_program_features(ProgramIR program, string[] map_types):
     LLVM_SCAN_NEEDS_BOOL_ARRAY = 0
     LLVM_SCAN_NEEDS_BOOL_ARRAY_ARRAY = 0
     LLVM_SCAN_NEEDS_BOOL_ARRAY_MAP_INT_EXPR = 0
+    LLVM_SCAN_SCALAR_HEAP = 0
     LLVM_SCAN_NEEDS_PRIO_Q_INT = 0
     LLVM_SCAN_NEEDS_INT_ARRAY = 0
     LLVM_SCAN_NEEDS_INT_ARRAY_STRING_FLAT_MAP = 0
@@ -4311,6 +4316,10 @@ void analyze_program_features(ProgramIR program, string[] map_types):
         if (global_type == 'bool[][]'):
             needs_bool_array = true
             needs_bool_array_array = true
+        if (scalar_priority_queue(global_type)):
+            LLVM_SCAN_SCALAR_HEAP = 1
+        if (global_type == 'queue<string>'):
+            needs_runtime_string_copy = true
         if (global_type == 'prio_q<int>'):
             needs_prio_q_int = true
         if (global_type == 'set<int>'):
@@ -4343,6 +4352,10 @@ void analyze_program_features(ProgramIR program, string[] map_types):
                 needs_int_array_array = true
             if (result_type == 'bool[]'):
                 needs_bool_array = true
+            if (scalar_priority_queue(result_type)):
+                LLVM_SCAN_SCALAR_HEAP = 1
+            if (result_type == 'queue<string>'):
+                needs_runtime_string_copy = true
             if (result_type == 'prio_q<int>'):
                 needs_prio_q_int = true
             if (result_type == 'set<int>'):
@@ -4436,6 +4449,10 @@ void analyze_program_features(ProgramIR program, string[] map_types):
             needs_thread_pool = true
         if (return_type == 'string' || return_type == 'string[]'):
             needs_runtime_string_copy = true
+        if (scalar_priority_queue(return_type)):
+            LLVM_SCAN_SCALAR_HEAP = 1
+        if (return_type == 'queue<string>'):
+            needs_runtime_string_copy = true
         if (return_type == 'prio_q<int>'):
             needs_prio_q_int = true
         for (BindingIR param_decl in function_ir.params):
@@ -4459,6 +4476,10 @@ void analyze_program_features(ProgramIR program, string[] map_types):
             if (type_name == 'bool[][]'):
                 needs_bool_array = true
                 needs_bool_array_array = true
+            if (scalar_priority_queue(type_name)):
+                LLVM_SCAN_SCALAR_HEAP = 1
+            if (type_name == 'queue<string>'):
+                needs_runtime_string_copy = true
             if (type_name == 'prio_q<int>'):
                 needs_prio_q_int = true
             if (type_name == 'set<int>'):
@@ -4492,6 +4513,10 @@ void analyze_program_features(ProgramIR program, string[] map_types):
             if (type_name == 'bool[][]'):
                 needs_bool_array = true
                 needs_bool_array_array = true
+            if (scalar_priority_queue(type_name)):
+                LLVM_SCAN_SCALAR_HEAP = 1
+            if (type_name == 'queue<string>'):
+                needs_runtime_string_copy = true
             if (type_name == 'prio_q<int>'):
                 needs_prio_q_int = true
             if (type_name == 'set<int>'):
@@ -4525,6 +4550,10 @@ void analyze_program_features(ProgramIR program, string[] map_types):
                     needs_int_array_array = true
                 if (result_type == 'bool[]'):
                     needs_bool_array = true
+                if (scalar_priority_queue(result_type)):
+                    LLVM_SCAN_SCALAR_HEAP = 1
+                if (result_type == 'queue<string>'):
+                    needs_runtime_string_copy = true
                 if (result_type == 'prio_q<int>'):
                     needs_prio_q_int = true
                 if (result_type == 'set<int>'):
@@ -4751,6 +4780,10 @@ void analyze_program_features(ProgramIR program, string[] map_types):
     if (needs_int_set):
         needs_int_array = true
     if (needs_string_set):
+        needs_string_array = true
+        needs_runtime_string_copy = true
+    if (LLVM_SCAN_SCALAR_HEAP != 0):
+        needs_bool_array = true
         needs_string_array = true
         needs_runtime_string_copy = true
     if (needs_prio_q_int):
@@ -8415,8 +8448,65 @@ string emit_map_method_call_value_instruction(ParsedFunction function_ir, Linear
         return result
     return ''
 
+private string queue_destructor(string item):
+    if (item == 'int' || item == 'bool'):
+        return 'null'
+    if (item == 'num'):
+        return '@free'
+    if (item == 'string'):
+        return '@tb_release'
+    return '@tb_bootstrap_record_free_' + item
+
+private string emit_scalar_heap_create(ProgramIR program, ParsedFunction fn, LinearInstruction op, string item):
+    if (op.args.length() != 3):
+        throw 'create_prio_q requires exactly one comparator argument'
+    string name = validate_named_array_comparator(program, fn, op.args[2], item, 'create_prio_q')
+    register_named_scalar_sort_comparator(name)
+    string lhs = temp_ref(op.lhs)
+    string source = temp_ref(op.args[1])
+    string[] lines = []
+    if (item == 'num'):
+        lines.push('  ' + lhs + '.size = call i64 @tb_fifo_length(ptr ' + source + ')')
+        lines.push('  ' + lhs + '.len = trunc i64 ' + lhs + '.size to i32')
+    else:
+        lines.push('  ' + lhs + '.len = call i32 @tb_bootstrap_' + item + '_array_length(ptr ' + source + ')')
+    lines.push('  ' + lhs + ' = call ptr @tb_scalar_heap_new(ptr ' + source + ', i32 ' + lhs + '.len, ptr ' + llvm_named_scalar_sort_comparator_symbol(name) + ', ptr @tb_heap_read_' + item + ', ptr ' + queue_destructor(item) + ')')
+    if (item == 'num'):
+        lines.push('  call void @tb_fifo_release(ptr ' + source + ')')
+    else if (temp_needs_backend_free(fn, op.args[1])):
+        lines.push(emit_backend_release_ptr(item + '[]', source))
+    return join_llvm_strings(lines, '\n')
+
+private string emit_scalar_heap_method(ParsedFunction fn, LinearInstruction op, string method, string queue_type):
+    string item = prio_q_item_type(queue_type)
+    string lhs = temp_ref(op.lhs)
+    string source = temp_ref(op.args[1])
+    string line = ''
+    if (method == 'push'):
+        line = emit_queue_push(fn, op.args[1], op.args[2], item, op.lhs, true)
+    else if (method == 'is_empty' || method == 'length'):
+        line = '  ' + lhs + '.len = call i32 @tb_prio_heap_length(ptr ' + source + ')\n  ' + lhs + ' = '
+        if (method == 'length'):
+            line += 'zext i32 ' + lhs + '.len to i64'
+        else:
+            line += 'icmp eq i32 ' + lhs + '.len, 0'
+    else if (method == 'peek' || method == 'pop'):
+        string peek = method == 'peek' ? 'true' : 'false'
+        line = '  ' + lhs + '.bits = call i64 @tb_prio_heap_' + method + '(ptr ' + source + ')\n  ' + lhs + ' = '
+        if (item == 'bool'):
+            line += 'trunc i64 ' + lhs + '.bits to i1'
+        else if (item == 'num'):
+            line += 'call %tb_bootstrap_num @tb_queue_num(i64 ' + lhs + '.bits, i1 ' + peek + ')'
+        else:
+            line += 'call ptr @tb_heap_string(i64 ' + lhs + '.bits, i1 ' + peek + ')'
+    if (line != '' && temp_needs_backend_free(fn, op.args[1]) && !temp_is_moved(fn, op.args[1]) && temp_is_query_only_use_in_producing_block(fn, op.args[1], op.lhs)):
+        line += '\n' + emit_backend_release_ptr(queue_type, source)
+    return line
+
 string emit_prio_q_method_call_value_instruction(ProgramIR program, ParsedFunction function_ir, LinearInstruction op, string method_name, string method_base_type):
     string lhs = temp_ref(op.lhs)
+    if (scalar_priority_queue(method_base_type) && !direct_call_matches_named_function(program, function_ir, op, method_name)):
+        return emit_scalar_heap_method(function_ir, op, method_name, method_base_type)
     if (method_name == 'length' && is_native_prio_q_query_type(method_base_type)):
         if (direct_call_matches_named_function(program, function_ir, op, method_name)):
             return ''
@@ -8640,22 +8730,36 @@ string emit_set_method_call_value_instruction(ProgramIR program, ParsedFunction 
         return '  ' + lhs + ' = call ptr @tb_bootstrap_record_set_' + method_name + '_' + record_name + '(ptr ' + temp_ref(op.args[1]) + ', ptr ' + temp_ref(op.args[2]) + ')'
     return ''
 
-private string emit_fifo_push(ParsedFunction function_ir, string queue_name, string item_name, string item_type, string result_name):
+private string emit_queue_push(ParsedFunction function_ir, string queue_name, string item_name, string item_type, string result_name, bool heap):
     string item = temp_ref(item_name)
     string result = temp_ref(result_name)
     string[] lines = []
-    if (item_type != 'int'):
-        if (!temp_needs_backend_free(function_ir, item_name)):
+    if (item_type == 'bool'):
+        lines.push('  ' + result + '.bits = zext i1 ' + item + ' to i64')
+        item = result + '.bits'
+    else if (item_type != 'int'):
+        if (item_type == 'num'):
+            lines.push('  ' + result + '.box = call ptr @tb_checked_alloc(i64 16)')
+            lines.push('  store %tb_bootstrap_num ' + item + ', ptr ' + result + '.box')
+            item = result + '.box'
+        else if (item_type == 'string' && !temp_needs_backend_free(function_ir, item_name)):
+            lines.push('  ' + result + '.ref = call ptr @tb_bootstrap_string_copy(ptr ' + item + ')')
+            item = result + '.ref'
+        else if (!temp_needs_backend_free(function_ir, item_name)):
             lines.push('  ' + result + '.clone = call ptr @tb_bootstrap_record_clone_' + item_type + '(ptr ' + item + ')')
             item = result + '.clone'
         lines.push('  ' + result + '.bits = ptrtoint ptr ' + item + ' to i64')
         item = result + '.bits'
-    lines.push('  ' + result + ' = call i64 @tb_fifo_push(ptr ' + temp_ref(queue_name) + ', i64 ' + item + ')')
+    if (heap):
+        lines.push('  ' + result + '.len = call i32 @tb_prio_heap_push(ptr ' + temp_ref(queue_name) + ', i64 ' + item + ')')
+        lines.push('  ' + result + ' = zext i32 ' + result + '.len to i64')
+    else:
+        lines.push('  ' + result + ' = call i64 @tb_fifo_push(ptr ' + temp_ref(queue_name) + ', i64 ' + item + ')')
     return join_llvm_strings(lines, '\n')
 
 private string emit_fifo_literal(ParsedFunction function_ir, LinearInstruction op, string queue_type):
     string item_type = fifo_item_type(queue_type)
-    string destroy = item_type == 'int' ? 'null' : '@tb_bootstrap_record_free_' + item_type
+    string destroy = queue_destructor(item_type)
     # Masked ring indices require a power of two. Literal counts fit in i32,
     # so rounding up and converting slots to bytes both fit in i64.
     int count = op.args.length()
@@ -8664,7 +8768,7 @@ private string emit_fifo_literal(ParsedFunction function_ir, LinearInstruction o
         capacity = capacity * 2
     string[] lines = ['  ' + temp_ref(op.lhs) + ' = call ptr @tb_fifo_new(ptr ' + destroy + ', i64 ' + capacity + ')']
     for (int i = 0; i < op.args.length(); i++):
-        lines.push(emit_fifo_push(function_ir, op.lhs, op.args[i], item_type, op.lhs + '.push.' + i))
+        lines.push(emit_queue_push(function_ir, op.lhs, op.args[i], item_type, op.lhs + '.push.' + i, false))
     return join_llvm_strings(lines, '\n')
 
 private string emit_fifo_method(ParsedFunction function_ir, LinearInstruction op, string queue_type):
@@ -8674,10 +8778,16 @@ private string emit_fifo_method(ParsedFunction function_ir, LinearInstruction op
     string item_type = fifo_item_type(queue_type)
     string line = ''
     if (method == 'push'):
-        line = emit_fifo_push(function_ir, op.args[1], op.args[2], item_type, op.lhs)
+        line = emit_queue_push(function_ir, op.args[1], op.args[2], item_type, op.lhs, false)
     else if (method == 'pop_left'):
         if (item_type == 'int'):
             line = '  ' + lhs + ' = call i64 @tb_fifo_pop_left(ptr ' + receiver + ')'
+        else if (item_type == 'bool' || item_type == 'num'):
+            line = '  ' + lhs + '.bits = call i64 @tb_fifo_pop_left(ptr ' + receiver + ')\n  ' + lhs + ' = '
+            if (item_type == 'bool'):
+                line += 'trunc i64 ' + lhs + '.bits to i1'
+            else:
+                line += 'call %tb_bootstrap_num @tb_queue_num(i64 ' + lhs + '.bits, i1 false)'
         else:
             line = '  ' + lhs + '.bits = call i64 @tb_fifo_pop_left(ptr ' + receiver + ')\n  ' + lhs + ' = inttoptr i64 ' + lhs + '.bits to ptr'
     else if (method == 'length'):
@@ -8688,12 +8798,12 @@ private string emit_fifo_method(ParsedFunction function_ir, LinearInstruction op
         line += '\n' + emit_backend_release_ptr(queue_type, receiver)
     return line
 
-private string emit_fifo_local_binding(ParsedFunction function_ir, BindingIR binding, string temp_name, string suffix):
+private string emit_queue_local_binding(ParsedFunction function_ir, BindingIR binding, string temp_name, string suffix):
     string value = temp_ref(temp_name)
     string[] lines = []
     if (!temp_needs_backend_free(function_ir, temp_name)):
         string retained = '%queue.retain.' + suffix
-        lines.push('  ' + retained + ' = call ptr @tb_fifo_retain(ptr ' + value + ')')
+        lines.push('  ' + retained + ' = call ptr ' + llvm_value_clone_name(normalize_llvm_type_name(binding.type_name)) + '(ptr ' + value + ')')
         value = retained
     lines.push('  store ptr ' + value + ', ptr ' + slot_ref(binding.name))
     lines.push('  store i1 true, ptr ' + owned_slot_ref(binding.name))
@@ -8894,6 +9004,8 @@ string emit_method_call_value_instruction_core(ProgramIR program, ParsedFunction
                 register_named_scalar_sort_comparator(name)
                 return '  ' + lhs + ' = call ptr @tb_bootstrap_bool_array_sort_by(ptr ' + temp_ref(op.args[1]) + ', ptr ' + llvm_named_scalar_sort_comparator_symbol(name) + ')'
             return '  ' + lhs + ' = call ptr @tb_bootstrap_bool_array_sort_asc(ptr ' + temp_ref(op.args[1]) + ')'
+    if (method_name == 'create_prio_q' && scalar_priority_queue(op.result_type) && !direct_call_matches_named_function(program, function_ir, op, method_name)):
+        return emit_scalar_heap_create(program, function_ir, op, prio_q_item_type(op.result_type))
     if (method_name == 'create_prio_q' && method_base_type == 'int[]'):
         if (op.args.length() != 3):
             throw 'create_prio_q requires exactly one comparator argument'
@@ -10070,8 +10182,8 @@ string emit_set_instruction(ProgramIR program, ParsedFunction function_ir, Linea
         lines.push('  store ptr ' + stored_value + ', ptr ' + slot_ref(binding.name))
         lines.push('  store i1 ' + owned_flag + ', ptr ' + owned_slot_ref(binding.name))
         return join_llvm_strings(lines, '\n')
-    if (normalize_llvm_type_name(binding.type_name).starts_with('queue<')):
-        return emit_fifo_local_binding(function_ir, binding, op.args[0], temp_suffix)
+    if (scalar_priority_queue(normalize_llvm_type_name(binding.type_name)) || normalize_llvm_type_name(binding.type_name).starts_with('queue<')):
+        return emit_queue_local_binding(function_ir, binding, op.args[0], temp_suffix)
     if (llvm_collection_storage_type(binding.type_name).starts_with('map<')):
         string[] lines = []
         string stored_value = temp_ref(op.args[0]).substring(0)
@@ -10317,8 +10429,8 @@ string emit_assign_local_instruction(ProgramIR program, ParsedFunction function_
         return emit_string_set_local_binding(function_ir, binding, op.args[0], temp_suffix)
     if (is_thread_pool_or_future_type(binding.type_name)):
         return emit_thread_pool_or_future_local_binding(function_ir, binding, op.args[0], temp_suffix)
-    if (normalize_llvm_type_name(binding.type_name).starts_with('queue<')):
-        return emit_fifo_local_binding(function_ir, binding, op.args[0], temp_suffix)
+    if (scalar_priority_queue(normalize_llvm_type_name(binding.type_name)) || normalize_llvm_type_name(binding.type_name).starts_with('queue<')):
+        return emit_queue_local_binding(function_ir, binding, op.args[0], temp_suffix)
     if (llvm_collection_storage_type(binding.type_name).starts_with('map<')):
         string[] lines = []
         string stored_value = temp_ref(op.args[0]).substring(0)
@@ -11454,11 +11566,11 @@ string[] emit_terminator(ParsedFunction function_ir, BlockIR block, TerminatorIR
             string[] lines = emit_try_restore_lines(try_suffix, temp_suffix)
             lines.push('  ret ptr ' + temp_ref(terminator.args[0]))
             return lines
-        if (normalize_llvm_type_name(result_type).starts_with('queue<')):
+        if (scalar_priority_queue(normalize_llvm_type_name(result_type)) || normalize_llvm_type_name(result_type).starts_with('queue<')):
             string value = temp_ref(terminator.args[0])
             string[] lines = []
             if (!temp_needs_backend_free(function_ir, terminator.args[0]) && transferable_local_binding_name(function_ir, terminator.args[0]) == ''):
-                lines.push('  %queue.return.' + temp_suffix + ' = call ptr @tb_fifo_retain(ptr ' + value + ')')
+                lines.push('  %queue.return.' + temp_suffix + ' = call ptr ' + llvm_value_clone_name(normalize_llvm_type_name(result_type)) + '(ptr ' + value + ')')
                 value = '%queue.return.' + temp_suffix
             for (string line in emit_try_restore_lines(try_suffix, temp_suffix)):
                 lines.push(line)
@@ -12731,12 +12843,16 @@ string[] emit_int_set_helpers():
 string[] emit_named_scalar_sort_helper(ProgramIR program, string comparator_name):
     string item = llvm_type(lookup_named_function_decl(program, comparator_name).params[0].type_name)
     string comparator_symbol = llvm_named_scalar_sort_comparator_symbol(comparator_name)
+    bool boxed = item == '%tb_bootstrap_num'
+    string deref = ''
+    if (boxed):
+        deref = '  %left = load ptr, ptr %left.slot\n  %right = load ptr, ptr %right.slot\n'
     return [
         'define private i32 ' + comparator_symbol + '(ptr %left.slot, ptr %right.slot) {',
         'entry:',
-        '  %left = load ' + item + ', ptr %left.slot',
-        '  %right = load ' + item + ', ptr %right.slot',
-        '  %cmp64 = call i64 @' + comparator_name + '(' + item + ' %left, ' + item + ' %right)',
+        deref + '  %left.value = load ' + item + (boxed ? ', ptr %left' : ', ptr %left.slot'),
+        '  %right.value = load ' + item + (boxed ? ', ptr %right' : ', ptr %right.slot'),
+        '  %cmp64 = call i64 @' + comparator_name + '(' + item + ' %left.value, ' + item + ' %right.value)',
         '  %is.neg = icmp slt i64 %cmp64, 0',
         '  %is.pos = icmp sgt i64 %cmp64, 0',
         '  %signed = select i1 %is.neg, i32 -1, i32 0',
@@ -13091,11 +13207,19 @@ private void format_sequence(string[] lines, string t):
             lines.push('  %raw = add i64 %head, %index')
             lines.push('  %pos = urem i64 %raw, %cap')
             lines.push('  %slot = getelementptr inbounds i64, ptr %data, i64 %pos')
-            lines.push('  %item = load ' + llvm_type(item) + ', ptr %slot')
+            if (item == 'num'):
+                lines.push('  %box = load ptr, ptr %slot')
+                lines.push('  %item = load %tb_bootstrap_num, ptr %box')
+            else:
+                lines.push('  %item = load ' + llvm_type(item) + ', ptr %slot')
         else if (t.starts_with('prio_q<')):
             lines.push('  %data = load ptr, ptr %value')
             lines.push('  %slot = getelementptr inbounds %tb_prio_entry, ptr %data, i64 %index')
-            lines.push('  %item = load ' + llvm_type(item) + ', ptr %slot')
+            if (item == 'num'):
+                lines.push('  %box = load ptr, ptr %slot')
+                lines.push('  %item = load %tb_bootstrap_num, ptr %box')
+            else:
+                lines.push('  %item = load ' + llvm_type(item) + ', ptr %slot')
         else:
             lines.push('  %item = call ' + llvm_type(item) + ' ' + sequence_reader(t, item, 'get') + '(ptr %value, i32 %i)')
         format_item(lines, '%next', '%prefix', item, '%item')
@@ -13537,6 +13661,8 @@ private string[] emit_map_values_helper_lines(string type_name):
     return values_block_lines
 
 private string llvm_value_clone_name(string value_type):
+    if (scalar_priority_queue(value_type)):
+        return '@tb_scalar_heap_retain'
     if (value_type.starts_with('queue<')):
         return '@tb_fifo_retain'
     if (value_type == 'set<int>'):
@@ -14149,7 +14275,7 @@ string[] llvm_codegen_ir_borrowed(ProgramIR program):
     load_program_lookup_cache(program, record_decls)
     LLVM_PHASE_PROGRAM_CACHE_MS += time_ms() - program_cache_start_ms
     bool needs_records = !record_decls.is_empty()
-    bool needs_fifo = program_uses_fifo_queue(program)
+    bool needs_fifo = LLVM_SCAN_SCALAR_HEAP != 0 || program_uses_fifo_queue(program)
     int string_constants_start_ms = time_ms()
     StringConstIR[] string_constants = collect_string_constants(program)
     LLVM_PHASE_STRING_CONSTANTS_MS += time_ms() - string_constants_start_ms
@@ -14335,8 +14461,11 @@ string[] llvm_codegen_ir_borrowed(ProgramIR program):
     if (needs_bool_array):
         for (string helper in emit_bool_array_helpers()):
             lines.push(helper)
-    if (needs_int_array || needs_record_array || !record_set_types.is_empty()):
+    if (LLVM_SCAN_SCALAR_HEAP != 0 || needs_int_array || needs_record_array || !record_set_types.is_empty()):
         for (string helper in llvm_embedded_helper_text('prio_q_heap.ll').split_lines()):
+            lines.push(helper)
+    if (LLVM_SCAN_SCALAR_HEAP != 0):
+        for (string helper in llvm_embedded_helper_text('scalar_prio_q.ll').split_lines()):
             lines.push(helper)
     if (needs_int_array):
         for (string helper in emit_int_array_helpers()):
@@ -14550,7 +14679,7 @@ void llvm_print_ir(ProgramIR program):
     bool needs_flat_map_edges_for_point = LLVM_SCAN_NEEDS_FLAT_MAP_EDGES_FOR_POINT != 0
     RecordDeclIR[] record_decls = effective_record_decls_for_scan(program, needs_map_to_parse_point, needs_map_to_edge_distance, needs_flat_map_edges_for_point)
     bool needs_records = !record_decls.is_empty()
-    bool needs_fifo = program_uses_fifo_queue(program)
+    bool needs_fifo = LLVM_SCAN_SCALAR_HEAP != 0 || program_uses_fifo_queue(program)
     StringConstIR[] string_constants = collect_string_constants(program)
     bool needs_runtime_string_copy = LLVM_SCAN_NEEDS_RUNTIME_STRING_COPY != 0
     bool needs_backend_free = LLVM_SCAN_NEEDS_BACKEND_FREE != 0
@@ -14819,8 +14948,11 @@ void llvm_print_ir(ProgramIR program):
         string[] bool_array_helper_lines = emit_bool_array_helpers()
         for (string line in bool_array_helper_lines):
             print(line)
-    if (needs_int_array || needs_record_array || !record_set_types.is_empty()):
+    if (LLVM_SCAN_SCALAR_HEAP != 0 || needs_int_array || needs_record_array || !record_set_types.is_empty()):
         for (string line in llvm_embedded_helper_text('prio_q_heap.ll').split_lines()):
+            print(line)
+    if (LLVM_SCAN_SCALAR_HEAP != 0):
+        for (string line in llvm_embedded_helper_text('scalar_prio_q.ll').split_lines()):
             print(line)
     if (needs_int_array):
         string[] int_array_helper_lines = emit_int_array_helpers()

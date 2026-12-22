@@ -602,14 +602,17 @@ relative to that directory.
 - FIFO and priority queues accept `int` and declared records. Both check
   the element type on `push`. To queue a `bool`, a `string` or an array,
   wrap it in a record such as `record Job(int rank, string name)`.
-- A FIFO `queue<int>` or `queue<Record>` can be initialized with `[]` or
+- A FIFO `queue<T>` accepts `int`, `bool`, `num`, `string` and declared records. Initialize it with `[]` or
   a list of items, such as `queue<int> pending = [1, 2]`. Use `push(item)`
   to enqueue and get the new length, `pop_left()` to remove and return the
   oldest item, and `length()` or `is_empty()` to query the queue. Popping
   from an empty queue aborts. Popping takes constant time, and pushing takes
   amortized constant time. Queue bindings share the same queue. Inserting a
   borrowed record copies it, and popping a record transfers ownership to the
-  caller. Unpopped records are released when the last queue binding goes away.
+  caller. A queued string remains valid if the original variable changes.
+  Decimal items preserve their scale. Unpopped items are released when the
+  last FIFO binding goes away. Direct `push(q, item)` and `pop_left(q)`
+  also work.
   Queue types are supported for local variables, parameters, and function
   results.
 - Native `set<int>` supports up to 2147483647 distinct values. Adding another distinct value at that limit aborts. Adding an existing value preserves the length. Construction and growth also abort if a required allocation fails.
@@ -1166,10 +1169,44 @@ a pool whose workers are all blocked on tasks queued to it.
     Record arrays and grids reserve space once and clone each appended record or row.
 - `array.push(value)` requires exactly one value whose type matches the array element type. This is supported for `int[]`, `bool[]`, `string[]`, `int[][]`, `bool[][]`, `string[][]`, and arrays of any declared record type, including zero-field records; const values of the matching type are accepted. Native `int[]`, `bool[]`, and `string[]` lengths are limited to `2147483647`; growth checks the limit before increasing the length and aborts if required storage cannot be allocated. Their constructors also abort on invalid negative lengths or failed required allocations; an empty `bool[]` does not require backing storage. String-array growth doubles capacity without exceeding the length limit, and splitting a string into characters aborts if its length exceeds that limit. Integer-array `insert` and integer priority-queue `push` use the same checked growth path. Array `push` resolves to the built-in method even when a user function has the same name; scalar and record-field UFCS calls can still resolve to a same-named user function.
 - `filter` keeps the elements whose predicate returns `true` and returns a new array of the same item type.
-- Create a `prio_q<int>` or `prio_q<Record>` with `values.create_prio_q(comparator)`. Named comparators also support `create_prio_q(values, comparator)`. Mutate it with `pq.push(value)`, test with `is_empty(pq)` or `pq.is_empty()`, and remove the highest-priority item with `pop(pq)` or `pq.pop()`. For native `int[]` and record-array queue methods, a named comparator must be an `int`-returning function with exactly two parameters matching the array element type, for example `int compare(int left, int right)`. Inline comparator lambdas remain supported. For record arrays, `items.create_prio_q((a, b) -> a.priority - b.priority)` pops the lowest priority value first. Use `(a, b) -> b.priority - a.priority` for the highest value first. The field must be an `int`. Both parameter types can be inferred or explicitly declared to match the element record. Invalid named comparators and missing or non-`int` inline comparator fields produce a compiler diagnostic before LLVM is passed to clang. The queue copies the source array, so later mutations of the original array do not affect the queue. Native integer and record queues use a binary heap with linear-time construction, amortized logarithmic push, and logarithmic pop. Items with equal priority are popped in insertion order, including items in the initial array. If the native integer or record queue header cannot be allocated, construction aborts before copying or sorting the input.
-- `pq.length()` and `length(pq)` return the current number of items in a native integer or record priority queue in constant time.
-- Direct `pop(pq)` now uses the native implementation for `prio_q<int>` and queues of declared record types, matching `pq.pop()` for those queue item types.
-- `peek(pq)` and `pq.peek()` return the item that the next `pop()` would remove without changing the queue. This is supported for `prio_q<int>` and queues of declared record types. Empty integer queues return `0`; empty record queues return null, so check `is_empty()` before reading record fields. A record result is an independent deep copy, including managed fields. A declared function named `peek` keeps normal direct and UFCS precedence.
+- Priority queues support `int`, `bool`, `num`, `string` and declared records.
+  Use `values.create_prio_q(compare)` or `create_prio_q(values, compare)`.
+  A named comparator takes two parameters of the item type and returns an
+  `int`. Negative puts the left item first. Ties preserve insertion order,
+  including the order of the initial values. For `bool`, `string` and `num`,
+  use a named comparator. An empty literal can infer these types from it.
+  For `num`, supply a literal directly because standalone `num[]` bindings
+  are unsupported.
+
+  ```tb
+  int shortest(string a, string b):
+      return a.length() - b.length()
+
+  int main():
+      string[] words = ['peach', 'fig']
+      prio_q<string> pending = words.create_prio_q(shortest)
+      pending.push('pear')
+      print(pending.pop())  # fig
+      return 0
+  ```
+
+- Integer and record arrays also support inline comparators. For records,
+  `items.create_prio_q((a, b) -> a.priority - b.priority)` pops the lowest
+  priority value first. Reverse the operands for the highest first. The
+  field must be an `int`. Both parameter types can be inferred or explicitly
+  declared to match the element record. Invalid named comparator signatures
+  and invalid inline fields produce a compiler diagnostic.
+- The binary heap copies its input in linear time. Later changes to the
+  source array do not change the queue. Use `pq.push(value)` to insert,
+  `pq.peek()` to inspect the next item and `pq.pop()` to remove it. Push is
+  amortized logarithmic and pop is logarithmic. Use `pq.length()` and
+  `pq.is_empty()` to query the queue. These operations also accept direct
+  calls such as `pop(pq)`. A matching user-defined `peek` takes precedence.
+- Empty priority queues return zero for numbers, `false` for booleans,
+  an empty string for strings and null for records. Check `is_empty()`
+  before reading record fields. A peeked record is an independent deep
+  copy. A peeked string stays valid after removal. If allocation of the
+  queue header fails, construction aborts before copying or sorting.
 - For known arguments to calls that resolve to named tb functions, `prio_q<T>` must match the parameter's complete queue type, including its element type. Const-qualified matching queues are accepted; different element types, nominal record types, or queue/non-queue pairs are rejected before LLVM generation. Existing unknown and untyped-array argument handling is unchanged.
 - `fill(array, value)` and `array.fill(value)` replace every element in a mutable `int[]`, `bool[]`, or `string[]`, preserve the array length, and return `void`. For mutable `int[][]`, `bool[][]`, and `string[][]`, the value is a matching row copied independently into every slot; later row or source changes do not affect the others. The input row is copied before replacement, so it may alias a row in the destination grid. Empty outer arrays are unchanged, and typed empty rows are supported. Const scalar and row values are accepted, while const array receivers cannot be mutated. String values retain their immutable text safely, including when the value aliases an array element being replaced. A user-defined function named `fill` takes precedence.
 - For `Record[]` and `Record[][]`, each slot receives an independent deep copy of the record or row, including mutable array fields. For example, after `items.fill(items[0])`, changing `items[0].ids` leaves the other records unchanged. Use `rows.fill([])` to replace each row with a separate empty record array.
