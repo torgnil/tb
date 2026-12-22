@@ -3195,7 +3195,68 @@ private SubmitScopedRewrite rewrite_submit_grids(Node lambda_node, Node[] childr
     generated.push(Node('Function', 'future<' + result_type + '> ' + wrapper, pack))
     return SubmitScopedRewrite(Node('Call', wrapper, arguments), generated, names, index, bindings)
 
+# Interleaving filter and map is safe only when neither callback can
+# observe the other or fail. Unknown expressions keep the eager pipeline.
+private bool fusion_scalar(Node expr, string parameter):
+    if (expr.kind == 'Identifier'):
+        return expr.value == parameter
+    if (expr.kind == 'Int' || expr.kind == 'Bool'):
+        return true
+    if (expr.kind != 'Binary' && expr.kind != 'Unary'):
+        return false
+    if (expr.value == '/' || expr.value == '%'):
+        return false
+    for (Node child : expr.children):
+        if (!fusion_scalar(child, parameter)):
+            return false
+    return true
+
+private bool fusion_callback(Node cb, string method, string expected, Node[] functions):
+    if (cb.kind != 'Lambda' || cb.children.length() != 1):
+        return false
+    BindingIR param = ir_parse_binding_decl(cb.value)
+    if (param.type_name != '?' && param.type_name != 'int'):
+        return false
+    Node expr = cb.children[0]
+    if (!fusion_scalar(expr, param.name) || !int_array_scalar_expression(expr, [param.name], functions)):
+        return false
+    SubmitLambdaScope scope = SubmitLambdaScope([param.name], ['int'], [], [param.name], [param.name], [], param.name)
+    return submit_lambda_expression_type_context(expr, scope, functions, true, method) == expected
+
+private bool can_fuse_int_sum(Node mapped, BindingIR[] bindings, Node[] functions):
+    if (mapped.kind != 'MethodCall' || mapped.value != 'map' || mapped.children.length() != 2):
+        return false
+    Node filtered = mapped.children[0]
+    if (filtered.kind != 'MethodCall' || filtered.value != 'filter' || filtered.children.length() != 2):
+        return false
+    Node source = filtered.children[0]
+    if (source.kind != 'Identifier' || callback_expression_type(source, bindings, functions) != 'int[]'):
+        return false
+    return fusion_callback(filtered.children[1], 'filter', 'bool', functions) && fusion_callback(mapped.children[1], 'map', 'int', functions)
+
+private SubmitScopedRewrite fuse_int_sum(Node mapped, string[] names, int index, BindingIR[] bindings):
+    Node filtered = mapped.children[0]
+    Node predicate = filtered.children[1]
+    Node projection = mapped.children[1]
+    string item = ir_parse_binding_decl(predicate.value).name
+    string value = ir_parse_binding_decl(projection.value).name
+    string helper = 'array.filter.map.sum.' + index.to_string()
+    Node total = Node('Identifier', helper + '.total', [])
+    Node source = Node('Identifier', helper + '.source', [])
+    Node[] branch = [predicate.children[0]]
+    if (item != value):
+        branch.push(Node('VarDecl', 'int ' + value, [Node('Identifier', item, [])]))
+    branch.push(Node('Assign', '', [total, Node('Binary', '+', [total, projection.children[0]])]))
+    Node[] body = [Node('Param', 'const int[] ' + source.value, [])]
+    body.push(Node('VarDecl', 'int ' + total.value, [Node('Int', '0', [])]))
+    body.push(Node('ForEach', 'int ' + item, [source, Node('If', '', branch)]))
+    body.push(Node('Return', '', [total]))
+    Node fn = Node('Function', 'int ' + helper, body)
+    return SubmitScopedRewrite(Node('Call', helper, [filtered.children[0]]), [fn], names, index + 1, bindings)
+
 SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, int next_index, Node[] functions, BindingIR[] bindings, bool include_submit, bool top_level_global_initializer):
+    if (node.kind == 'MethodCall' && node.value == 'sum' && node.children.length() == 1 && can_fuse_int_sum(node.children[0], bindings, functions)):
+        return fuse_int_sum(node.children[0], used_names, next_index, bindings)
     if (node.kind == 'Comprehension'):
         return rewrite_comprehension(node, used_names, next_index, functions, bindings, include_submit)
     if (node.kind == 'MethodCall' && node.children.length() == 2):
