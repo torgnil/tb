@@ -636,7 +636,7 @@ relative to that directory.
     second set. Intersection and difference keep matching and nonmatching
     rows respectively, in receiver order. For example, `[1, 2]` and `[2, 1]`
     are distinct rows in all three operations.
-- `values.to_array()` and `to_array(values)` copy a `set<int>` to an independent mutable `int[]` in insertion order. For example, `values.to_array().sum()` sums the unique elements.
+- `values.to_array()` and `to_array(values)` return an independent mutable array in insertion order, including for a const set. The result is `int[]` for `set<int>`, `string[]` for `set<string>`, `Record[]` for `set<Record>`, and `int[][]` for `set<int[]>`. Records and rows are copied so editing them leaves the set unchanged. For example, `string[] words = unique_words.to_array()` lets you sort the words without changing their order in the set.
 - `print(values)` displays integer, string, and record sets in insertion order, enclosed in braces. Record elements print their field names and values.
 - `set<Record>.union(other)` returns a new set containing the receiver's values followed by values from `other` that are not structurally equal to an earlier value. Both operands must have the same declared record type; record fields supported by set equality are `int`, `bool`, and `string`. The result owns cloned records, so adding or removing result values does not change either input. A const receiver is allowed, and a matching user-defined `union` method takes precedence.
 - `set<int>`, `set<string>`, and `set<Record>` support `intersection(other)` and
