@@ -602,7 +602,7 @@ relative to that directory.
 - FIFO and priority queues accept `int` and declared records. Both check
   the element type on `push`. To queue a `bool`, a `string` or an array,
   wrap it in a record such as `record Job(int rank, string name)`.
-- A FIFO `queue<T>` accepts `int`, `bool`, `num`, `string` and declared records. Initialize it with `[]` or
+- A FIFO `queue<T>` accepts `int`, `bool`, `num`, `string`, declared records, arrays and grids. Initialize it with `[]` or
   a list of items, such as `queue<int> pending = [1, 2]`. Use `push(item)`
   to enqueue and get the new length, `pop_left()` to remove and return the
   oldest item, and `length()` or `is_empty()` to query the queue. Popping
@@ -1169,7 +1169,8 @@ a pool whose workers are all blocked on tasks queued to it.
     Record arrays and grids reserve space once and clone each appended record or row.
 - `array.push(value)` requires exactly one value whose type matches the array element type. This is supported for `int[]`, `bool[]`, `string[]`, `int[][]`, `bool[][]`, `string[][]`, and arrays of any declared record type, including zero-field records; const values of the matching type are accepted. Native `int[]`, `bool[]`, and `string[]` lengths are limited to `2147483647`; growth checks the limit before increasing the length and aborts if required storage cannot be allocated. Their constructors also abort on invalid negative lengths or failed required allocations; an empty `bool[]` does not require backing storage. String-array growth doubles capacity without exceeding the length limit, and splitting a string into characters aborts if its length exceeds that limit. Integer-array `insert` and integer priority-queue `push` use the same checked growth path. Array `push` resolves to the built-in method even when a user function has the same name; scalar and record-field UFCS calls can still resolve to a same-named user function.
 - `filter` keeps the elements whose predicate returns `true` and returns a new array of the same item type.
-- Priority queues support `int`, `bool`, `num`, `string` and declared records.
+- Priority queues support `int`, `bool`, `num`, `string`, declared records,
+  arrays and grids.
   Use `values.create_prio_q(compare)` or `create_prio_q(values, compare)`.
   A named comparator takes two parameters of the item type and returns an
   `int`. Negative puts the left item first. Ties preserve insertion order,
@@ -1190,6 +1191,31 @@ a pool whose workers are all blocked on tasks queued to it.
       return 0
   ```
 
+- Both queue families accept arrays and grids of `int`, `bool`, `string`
+  or a declared record. Insertion takes a snapshot, including borrowed
+  rows and records. Later changes to the source do not affect the queue.
+  A priority queue's `peek()` returns a separate copy. Removing an item
+  transfers it to the caller. The queue releases remaining items when its
+  last binding goes away. Copying costs time proportional to the data copied.
+- Use a named comparator for array and grid items. For `prio_q<int[]>`,
+  pass an `int[][]` or a list of rows. For `prio_q<int[][]>`, pass a literal
+  list of grids, such as `create_prio_q([grid], compare_grids)`. An empty
+  list uses the comparator's parameter type. Standalone three-dimensional
+  arrays are unsupported.
+
+  ```tb
+  int shortest_row(int[] a, int[] b):
+      return a.length() - b.length()
+
+  int main():
+      int[][] rows = [[1, 2], [3]]
+      prio_q<int[]> pending = rows.create_prio_q(shortest_row)
+      queue<int[]> ordered = []
+      ordered.push(pending.pop())
+      print(ordered.pop_left())  # [3]
+      return 0
+  ```
+
 - Integer and record arrays also support inline comparators. For records,
   `items.create_prio_q((a, b) -> a.priority - b.priority)` pops the lowest
   priority value first. Reverse the operands for the highest first. The
@@ -1203,7 +1229,8 @@ a pool whose workers are all blocked on tasks queued to it.
   `pq.is_empty()` to query the queue. These operations also accept direct
   calls such as `pop(pq)`. A matching user-defined `peek` takes precedence.
 - Empty priority queues return zero for numbers, `false` for booleans,
-  an empty string for strings and null for records. Check `is_empty()`
+  an empty string for strings, empty arrays or grids for those item types,
+  and null for records. Check `is_empty()`
   before reading record fields. A peeked record is an independent deep
   copy. A peeked string stays valid after removal. If allocation of the
   queue header fails, construction aborts before copying or sorting.

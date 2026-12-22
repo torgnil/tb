@@ -234,12 +234,12 @@ string map_value_type(string type_name):
 string fifo_item_type(string type_name):
     return type_name.substring(6, type_name.length() - 1)
 
-bool scalar_priority_queue(string t):
-    return t == 'prio_q<bool>' || t == 'prio_q<string>' || t == 'prio_q<num>'
+bool managed_priority_queue(string t):
+    return (t.starts_with('prio_q<') && t.ends_with('[]>')) || t == 'prio_q<bool>' || t == 'prio_q<string>' || t == 'prio_q<num>'
 
 private void validate_queue_item(string kind, string item_type, string[] record_names, string location):
-    if (item_type != 'int' && item_type != 'bool' && item_type != 'num' && item_type != 'string' && !record_type_exists(record_names, item_type)):
-        throw diagnostic_at(location, kind + ' requires int, bool, num, string or a declared record element type; got ' + item_type)
+    if (item_type != 'int' && item_type != 'bool' && item_type != 'num' && item_type != 'string' && !is_array_copy_type(item_type, record_names) && !record_type_exists(record_names, item_type)):
+        throw diagnostic_at(location, kind + ' requires a supported scalar, record, array or grid element type; got ' + item_type)
 
 private void validate_queue_type(string type_name, string[] record_names, bool standalone, string location):
     string normalized = normalize_llvm_type_name(type_name)
@@ -282,6 +282,10 @@ private RefineInstructionsResult contextualize_fifo_literal(LinearInstruction[] 
     LinearInstruction candidate = lookup_instruction(instructions, value_name)
     if (candidate.kind == 'value' && candidate.detail == 'array'):
         for (string arg in candidate.args):
+            if (item_type.ends_with('[]')):
+                RefineInstructionsResult resolved = contextualize_call_array_literal(instructions, temp_types, arg, item_type)
+                instructions = resolved.instructions
+                temp_types = resolved.temp_types
             string actual = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, arg))
             if (actual != item_type):
                 throw diagnostic_at(location, 'queue requires item type ' + item_type + '; got ' + actual)
@@ -1708,7 +1712,7 @@ bool is_native_set_query_type(string base_type):
     return record_name_from_type(set_item_type(base_type)) != ''
 
 bool is_native_prio_q_query_type(string base_type):
-    if (base_type == 'prio_q<int>' || scalar_priority_queue(base_type)):
+    if (base_type == 'prio_q<int>' || managed_priority_queue(base_type)):
         return true
     if (!base_type.starts_with('prio_q<')):
         return false
@@ -1759,7 +1763,7 @@ private bool is_native_direct_query_receiver_type(string query_name, string rece
             return set_item == 'int' || set_item == 'int[]' || record_type_exists(record_names, record_name_from_type(set_item))
         if (is_native_prio_q_query_type(normalized_type)):
             string queue_item = prio_q_item_type(normalized_type)
-            return scalar_priority_queue(normalized_type) || queue_item == 'int' || record_type_exists(record_names, record_name_from_type(queue_item))
+            return managed_priority_queue(normalized_type) || queue_item == 'int' || record_type_exists(record_names, record_name_from_type(queue_item))
         return is_native_record_array_query_type(normalized_type) && record_type_exists(record_names, record_array_leaf(normalized_type))
     return false
 
@@ -1895,7 +1899,7 @@ bool is_managed_ir_type(string type_name):
         return true
     if (type_name.ends_with('[]')):
         return true
-    if (scalar_priority_queue(type_name) || type_name.starts_with('set<') || type_name.starts_with('map<') || type_name.starts_with('queue<')):
+    if (managed_priority_queue(type_name) || type_name.starts_with('set<') || type_name.starts_with('map<') || type_name.starts_with('queue<')):
         return true
     if (record_name_from_type(type_name) != ''):
         return true
@@ -3843,13 +3847,24 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                 string receiver = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
                 if (receiver.starts_with('queue<') || (name == 'push' && receiver.starts_with('prio_q<'))):
                     op = LinearInstruction('value', op.lhs, op.result_type, op.ownership_mode, 'method-call', op.args)
-            if (name == 'create_prio_q' && op.args.length() == 3 && lookup_temp_type_slot(temp_types, op.args[1]) == '[]' && lookup_function_return_type(functions, name) == 'unknown'):
+            if (name == 'push' && op.args.length() == 3 && is_untyped_array_shape(lookup_temp_type_slot(temp_types, op.args[2]))):
+                string receiver = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
+                if ((receiver.starts_with('queue<') || receiver.starts_with('prio_q<')) && receiver.ends_with('[]>') && !has_matching_ufcs_signature(op, name, functions, enum_types, temp_types)):
+                    string item = receiver.starts_with('queue<') ? fifo_item_type(receiver) : prio_q_item_type(receiver)
+                    RefineInstructionsResult resolved = contextualize_call_array_literal(block_refined, temp_types, op.args[2], item)
+                    block_refined = resolved.instructions
+                    temp_types = resolved.temp_types
+            if (name == 'create_prio_q' && op.args.length() == 3 && is_untyped_array_shape(lookup_temp_type_slot(temp_types, op.args[1])) && lookup_function_return_type(functions, name) == 'unknown'):
                 LinearInstruction comparator = lookup_instruction(block_refined, op.args[2])
                 if (comparator.detail == 'identifier'):
                     FunctionSigIR sig = lookup_function_sig(functions, comparator.args[0])
                     if (sig.param_types.length() == 2):
                         string item = normalize_llvm_type_name(sig.param_types[0])
-                        if (scalar_priority_queue('prio_q<' + item + '>')):
+                        if (item.ends_with('[]') && is_array_copy_type(item, record_names)):
+                            RefineInstructionsResult resolved = contextualize_fifo_literal(block_refined, temp_types, op.args[1], 'queue<' + item + '>', '')
+                            block_refined = set_temp_type(resolved.instructions, op.args[1], item + '[]')
+                            temp_types = set_temp_type_slot(resolved.temp_types, op.args[1], item + '[]')
+                        else if (lookup_temp_type_slot(temp_types, op.args[1]) == '[]' && managed_priority_queue('prio_q<' + item + '>')):
                             block_refined = set_temp_type(block_refined, op.args[1], item + '[]')
                             temp_types = set_temp_type_slot(temp_types, op.args[1], item + '[]')
         if (!OVERLOAD_INDICES.is_empty() && op.detail == 'binary' && op.args.length() == 3):
@@ -4007,12 +4022,14 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                         join_arg_index += 1
                     value_op = LinearInstruction('value', op.lhs, op.result_type, op.ownership_mode, 'method-call', join_args)
         LinearInstruction current = refine_value_instruction(value_op, bindings, functions, record_fields, field_types, record_names, enum_types, temp_types, block_refined, prior_instructions)
-        # Decimal literals use the FIFO's boxed storage until heap construction.
-        if (current.result_type == 'prio_q<num>' && current.detail == 'method-call' && current.args[0] == 'create_prio_q'):
+        # Decimal and grid lists have no standalone array storage. Stage
+        # their elements in a FIFO and transfer the slots into the heap.
+        if ((current.result_type == 'prio_q<num>' || current.result_type.ends_with('[][]>')) && current.result_type.starts_with('prio_q<') && current.detail == 'method-call' && current.args[0] == 'create_prio_q'):
             string source = current.args[1]
+            string item = prio_q_item_type(current.result_type)
             if (lookup_instruction(block_refined, source).detail != 'array'):
-                throw 'prio_q<num> requires a decimal array literal'
-            RefineInstructionsResult literal = contextualize_fifo_literal(block_refined, temp_types, source, 'queue<num>', value_diagnostic_location(block_refined, prior_instructions, source))
+                throw current.result_type + ' requires an array literal'
+            RefineInstructionsResult literal = contextualize_fifo_literal(block_refined, temp_types, source, 'queue<' + item + '>', value_diagnostic_location(block_refined, prior_instructions, source))
             block_refined = literal.instructions
             temp_types = literal.temp_types
         if (current.kind == 'value' && (current.detail == 'call' || current.detail == 'method-call')):

@@ -1,7 +1,8 @@
 ; The heap stores bool bits, managed string references or boxed decimals.
 ; Only the new scalar queues use the reference count and destructor.
-define private ptr @tb_scalar_heap_new(ptr %source, i32 %len, ptr %cmp, ptr %read, ptr %destroy) {
+define private ptr @tb_scalar_heap_new(ptr %source, i32 %len, ptr %cmp, ptr %read, ptr %destroy, ptr %snapshot) {
 entry:
+  %plain = icmp eq ptr %snapshot, null
   %heap = call ptr @tb_prio_heap_allocate(i32 %len, ptr %cmp, i64 48)
   %refs = getelementptr inbounds %tb_prio_heap, ptr %heap, i32 0, i32 5
   store i64 1, ptr %refs
@@ -9,11 +10,21 @@ entry:
   store ptr %destroy, ptr %dtor
   br label %loop
 loop:
-  %i = phi i32 [0, %entry], [%next, %item]
+  %i = phi i32 [0, %entry], [%next, %seed]
   %done = icmp eq i32 %i, %len
   br i1 %done, label %build, label %item
 item:
-  %bits = call i64 %read(ptr %source, i32 %i)
+  br i1 %plain, label %scalar, label %row
+scalar:
+  %raw = call i64 %read(ptr %source, i32 %i)
+  br label %seed
+row:
+  %borrowed = call ptr %read(ptr %source, i32 %i)
+  %owned = call ptr %snapshot(ptr %borrowed)
+  %copy = ptrtoint ptr %owned to i64
+  br label %seed
+seed:
+  %bits = phi i64 [%raw, %scalar], [%copy, %row]
   call void @tb_prio_heap_seed(ptr %heap, i32 %i, i64 %bits)
   %next = add i32 %i, 1
   br label %loop
@@ -35,7 +46,7 @@ define private i64 @tb_heap_read_string(ptr %source, i32 %i) {
   ret i64 %bits
 }
 
-define private i64 @tb_heap_read_num(ptr %source, i32 %i) {
+define private i64 @tb_heap_read_fifo(ptr %source, i32 %i) {
   %bits = call i64 @tb_fifo_pop_left(ptr %source)
   ret i64 %bits
 }
@@ -95,6 +106,23 @@ read:
   br i1 %peek, label %copy, label %take
 copy:
   %owned = call ptr @tb_retain(ptr %value)
+  ret ptr %owned
+take:
+  ret ptr %value
+}
+
+define private ptr @tb_heap_array(i64 %bits, i1 %peek, ptr %new, ptr %snapshot) {
+entry:
+  %empty = icmp eq i64 %bits, 0
+  br i1 %empty, label %none, label %read
+none:
+  %blank = call ptr %new(i32 0)
+  ret ptr %blank
+read:
+  %value = inttoptr i64 %bits to ptr
+  br i1 %peek, label %copy, label %take
+copy:
+  %owned = call ptr %snapshot(ptr %value)
   ret ptr %owned
 take:
   ret ptr %value
