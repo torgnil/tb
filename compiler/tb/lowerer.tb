@@ -2867,6 +2867,8 @@ private string callback_expression_type(Node node, BindingIR[] bindings, Node[] 
             return infer_call_type(node.value, [])
     if (node.kind == 'MethodCall' && node.children.length() > 0):
         string receiver = callback_expression_type(node.children[0], bindings, declarations)
+        if (receiver == 'num' && (node.value == 'floor' || node.value == 'ceil')):
+            return 'int'
         if (node.value == 'parse'):
             return parse_text_pattern(node).result_type
         if (array_aggregate_method(node.value)):
@@ -2918,6 +2920,11 @@ private string callback_expression_type(Node node, BindingIR[] bindings, Node[] 
         if (result == 'unknown'):
             return infer_call_type(node.value, [])
         return result
+    if (node.kind == 'Ternary'):
+        string yes = callback_expression_type(node.children[1], bindings, declarations)
+        string no = callback_expression_type(node.children[2], bindings, declarations)
+        if (yes == no):
+            return yes
     if (node.kind == 'Binary'):
         string left = normalize_llvm_type_name(callback_expression_type(node.children[0], bindings, declarations))
         string right = normalize_llvm_type_name(callback_expression_type(node.children[1], bindings, declarations))
@@ -3005,6 +3012,50 @@ private Node named_array_scan_callback(Node helper, string operation, string ite
         throw operation + role + ' ' + signature.name + ' must have signature ' + result_type + '(' + item_type + ')'
     Node call = Node('Call', signature.name, [Node('Identifier', parameter, [])])
     return Node('Lambda', item_type + ' ' + parameter, [call])
+
+private SubmitScopedRewrite rewrite_num_transform(Node node, Node source, Node[] generated, string[] names, int index, Node[] functions, BindingIR[] bindings):
+    Node callback = node.children[1]
+    BindingIR parameter = ir_parse_binding_decl(callback.value)
+    if (normalize_llvm_type_name(parameter.type_name) != 'num'):
+        throw node.value + ' on num[] requires a num parameter'
+    Node expression = callback.children[0]
+    if (expression.kind == 'Block'):
+        throw node.value + ' on num[] requires an expression lambda'
+
+    string helper = 'array.num.' + node.value + '.' + index.to_string()
+    string input = submit_capture_name(names, '__tb_num_source_', index)
+    string output = submit_capture_name(names, '__tb_num_result_', index)
+    Node[] body = [Node('Param', 'const num[] ' + input, [])]
+    Node[] args = [source]
+    for (string name : submit_lambda_free_identifiers(expression, [parameter.name], [])):
+        BindingIR binding = const_lookup_binding(bindings, name)
+        string kind = normalize_llvm_type_name(binding.type_name)
+        if (!(kind == 'num' || kind == 'int' || kind == 'bool' || kind == 'string')):
+            throw node.value + ' on num[] requires a visible scalar capture; got ' + name
+        body.push(Node('Param', 'const ' + kind + ' ' + name, []))
+        args.push(Node('Identifier', name, []))
+
+    BindingIR[] scope = const_copy_bindings(bindings)
+    scope.push(parameter)
+    string result = normalize_llvm_type_name(callback_expression_type(expression, scope, functions))
+    Node value = expression
+    if (node.value == 'filter'):
+        if (result != 'bool'):
+            throw 'num[] filter predicate must return bool; got ' + result
+        result = 'num'
+        value = Node('Identifier', parameter.name, [])
+    else if (!(result == 'num' || result == 'int' || result == 'bool' || result == 'string')):
+        throw 'num[] map requires a scalar result; got ' + result
+
+    Node target = Node('Identifier', output, [])
+    Node append = Node('ExprStmt', '', [Node('MethodCall', 'push', [target, value])])
+    if (node.value == 'filter'):
+        append = Node('If', '', [expression, append])
+    body.push(Node('VarDecl', result + '[] ' + output, [Node('Array', '', [])]))
+    body.push(Node('ForEach', callback.value, [Node('Identifier', input, []), append]))
+    body.push(Node('Return', '', [target]))
+    generated.push(Node('Function', result + '[] ' + helper, body))
+    return SubmitScopedRewrite(Node('Call', helper, args), generated, names, index + 1, bindings)
 
 private SubmitScopedRewrite rewrite_array_scan(Node node, Node[] generated, string[] names, int index, Node[] functions, BindingIR[] bindings):
     Node callback = node.children[1]
@@ -3347,6 +3398,9 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
         current_index = rewritten_child.next_index
 
     Node rewritten = Node(node.kind, node.value, rewritten_children)
+    if (node.kind == 'MethodCall' && (node.value == 'map' || node.value == 'filter') && node.children.length() == 2 && node.children[1].kind == 'Lambda'):
+        if (callback_expression_type(node.children[0], bindings, functions) == 'num[]'):
+            return rewrite_num_transform(node, rewritten_children[0], generated, current_names, current_index, functions, bindings)
     if (node.kind == 'MethodCall' && collection_key_method(node.value) && submit_lambda_helper(functions, node.value).kind == ''):
         string source = callback_expression_type(node.children[0], bindings, functions)
         string key = collection_key_type(node, source, functions)
