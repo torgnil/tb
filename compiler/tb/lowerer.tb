@@ -2912,6 +2912,8 @@ private string callback_expression_type(Node node, BindingIR[] bindings, Node[] 
                 BindingIR param = ir_parse_binding_decl(cb.value)
                 BindingIR[] inner = const_copy_bindings(bindings)
                 inner.push(BindingIR(receiver.substring(0, receiver.length() - 2), param.name))
+                if (receiver == 'num[]' && node.value == 'map' && cb.children[0].kind == 'Block'):
+                    return num_block_result(cb.children[0].children, inner, declarations, '') + '[]'
                 string result = callback_expression_type(cb.children[0], inner, declarations)
                 if (result != '' && result != 'unknown' && node.value == 'map'):
                     return result + '[]'
@@ -3013,21 +3015,44 @@ private Node named_array_scan_callback(Node helper, string operation, string ite
     Node call = Node('Call', signature.name, [Node('Identifier', parameter, [])])
     return Node('Lambda', item_type + ' ' + parameter, [call])
 
+# Infer the generated callback signature before lowering the enclosing array.
+private string num_block_result(Node[] statements, BindingIR[] bindings, Node[] functions, string previous):
+    BindingIR[] scope = const_copy_bindings(bindings)
+    string result = previous
+    for (Node statement : statements):
+        if (statement.kind == 'VarDecl'):
+            scope.push(ir_parse_binding_decl(statement.value))
+        else if (statement.kind == 'If'):
+            result = num_block_result(if_then_nodes(statement), scope, functions, result)
+            result = num_block_result(if_else_nodes(statement), scope, functions, result)
+        else if (statement.kind == 'Return'):
+            if (statement.children.length() != 1):
+                throw 'num[] callback requires a value return'
+            string actual = normalize_llvm_type_name(callback_expression_type(statement.children[0], scope, functions))
+            if (actual == '' || actual == 'unknown' || actual == '?'):
+                throw 'cannot infer num[] callback return type'
+            if (result != '' && result != actual):
+                throw 'num[] callback returns must have the same type; got ' + result + ' and ' + actual
+            result = actual
+        else if (statement.kind != 'Assign' && statement.kind != 'Throw'):
+            throw 'unsupported num[] callback statement: ' + statement.kind
+    return result
+
 private SubmitScopedRewrite rewrite_num_transform(Node node, Node source, Node[] generated, string[] names, int index, Node[] functions, BindingIR[] bindings):
     Node callback = node.children[1]
     BindingIR parameter = ir_parse_binding_decl(callback.value)
     if (normalize_llvm_type_name(parameter.type_name) != 'num'):
         throw node.value + ' on num[] requires a num parameter'
     Node expression = callback.children[0]
-    if (expression.kind == 'Block'):
-        throw node.value + ' on num[] requires an expression lambda'
+    bool block = expression.kind == 'Block'
 
     string helper = 'array.num.' + node.value + '.' + index.to_string()
     string input = submit_capture_name(names, '__tb_num_source_', index)
     string output = submit_capture_name(names, '__tb_num_result_', index)
     Node[] body = [Node('Param', 'const num[] ' + input, [])]
     Node[] args = [source]
-    for (string name : submit_lambda_free_identifiers(expression, [parameter.name], [])):
+    string[] locals = submit_lambda_local_names(expression, [parameter.name])
+    for (string name : submit_lambda_free_identifiers(expression, locals, [])):
         BindingIR binding = const_lookup_binding(bindings, name)
         string kind = normalize_llvm_type_name(binding.type_name)
         if (!(kind == 'num' || kind == 'int' || kind == 'bool' || kind == 'string')):
@@ -3038,6 +3063,19 @@ private SubmitScopedRewrite rewrite_num_transform(Node node, Node source, Node[]
     BindingIR[] scope = const_copy_bindings(bindings)
     scope.push(parameter)
     string result = normalize_llvm_type_name(callback_expression_type(expression, scope, functions))
+    if (block):
+        result = num_block_result(expression.children, scope, functions, '')
+        if (result == '' || !predicate_returns(expression.children)):
+            throw 'num[] ' + node.value + ' block must return a value on every path'
+        # A return exits one callback invocation, not the array traversal.
+        string worker = helper + '.item'
+        Node[] params = [Node('Param', callback.value, [])]
+        Node[] inputs = [Node('Identifier', parameter.name, [])]
+        for (int i = 1; i < body.length(); i += 1):
+            params.push(body[i])
+            inputs.push(args[i])
+        generated.push(Node('Function', result + ' ' + worker, append_nodes(params, expression.children)))
+        expression = Node('Call', worker, inputs)
     Node value = expression
     if (node.value == 'filter'):
         if (result != 'bool'):
