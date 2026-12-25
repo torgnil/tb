@@ -1907,7 +1907,7 @@ Array helpers
   - `prices.sort()` orders values numerically in place and returns the sorted array. For example, `prices.copy().sort().last()` gets the largest price from a nonempty array without changing the original. A named comparator can take two `num` arguments and return an `int`.
   - `prices.sum()` and `prices.product()` use fixed-point arithmetic and return `num`. Empty arrays return `0` and `1` respectively.
 - `values.product()` multiplies the elements of an `int[]` and returns an `int`. An empty array returns `1`. Multiplication follows the ordinary `int` overflow behavior.
-- `values.reduce(int acc, int item -> expression)` folds an `int[]` from left to right. The first element initializes the accumulator. Each later element is combined with it using the integer expression. A singleton returns its element, and an empty array raises `reduce: empty array`. For example, `values.reduce(int a, int b -> a * b)` multiplies all elements.
+- `values.reduce(acc, item -> expression)` folds an `int[]`, `num[]`, `bool[]` or `string[]` from left to right. Both parameters and the expression result must have the element type. The first element initializes the accumulator. A singleton returns its element without calling the lambda, and an empty array raises `reduce: empty array`. For example, `values.reduce(int a, int b -> a * b)` multiplies integers and `words.reduce(a, b -> a + '/' + b)` joins nonempty lists of strings.
 
 - map(arr: T[], item -> expr) -> U[]
   - Transform each element with a single-parameter lambda and return a new array containing the lambda results.

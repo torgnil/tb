@@ -1574,14 +1574,19 @@ bool flat_map_scalar_captures(BindingIR[] captured):
             return false
     return true
 
-private SubmitLambdaRewrite rewrite_int_array_reduce(Node receiver, Node callback, Node[] generated, string[] names, int index):
+private SubmitLambdaRewrite rewrite_scalar_array_reduce(Node receiver, Node callback, Node[] generated, string[] names, int index):
     BindingIR left = ir_parse_binding_decl(lambda2_left_binding(callback.value))
     BindingIR right = ir_parse_binding_decl(lambda2_right_binding(callback.value))
-    if (left.type_name != 'int' || right.type_name != 'int' || left.name == right.name):
-        throw 'int[] reduce requires two distinct int parameters'
+    string item = left.type_name
+    if (!(item == 'int' || item == 'num' || item == 'bool' || item == 'string')):
+        throw 'reduce requires an int[], num[], bool[] or string[] receiver'
+    if (right.type_name != item || left.name == right.name):
+        throw item + '[] reduce requires two distinct ' + item + ' parameters'
+    if (callback.children.length() != 1 || callback.children[0].kind == 'Block'):
+        throw 'reduce requires an expression lambda'
     string step = 'reduce.step.' + index
     string fold = 'reduce.fold.' + index
-    generated.push(Node('Function', 'int ' + step, [Node('Param', 'int ' + left.name, []), Node('Param', 'int ' + right.name, []), Node('Return', '', callback.children)]))
+    generated.push(Node('Function', item + ' ' + step, [Node('Param', item + ' ' + left.name, []), Node('Param', item + ' ' + right.name, []), Node('Return', '', callback.children)]))
     Node source = Node('Identifier', 'source', [])
     Node length = Node('MethodCall', 'length', [source])
     Node zero = Node('Int', '0', [])
@@ -1589,13 +1594,13 @@ private SubmitLambdaRewrite rewrite_int_array_reduce(Node receiver, Node callbac
     Node acc = Node('Identifier', 'acc', [])
     Node pos = Node('Identifier', 'pos', [])
     Node next_value = Node('Call', step, [acc, Node('Index', '', [source, pos])])
-    Node[] body = [Node('Param', 'const int[] source', [])]
+    Node[] body = [Node('Param', 'const ' + item + '[] source', [])]
     body.push(Node('If', '', [Node('Binary', '==', [length, zero]), Node('Throw', '', [Node('String', 'reduce: empty array', [])])]))
-    body.push(Node('VarDecl', 'int acc', [Node('Index', '', [source, zero])]))
+    body.push(Node('VarDecl', item + ' acc', [Node('Index', '', [source, zero])]))
     body.push(Node('VarDecl', 'int pos', [one]))
     body.push(Node('While', '', [Node('Binary', '<', [pos, length]), Node('Assign', '', [acc, next_value]), Node('Assign', '', [pos, Node('Binary', '+', [pos, one])])]))
     body.push(Node('Return', '', [acc]))
-    generated.push(Node('Function', 'int ' + fold, body))
+    generated.push(Node('Function', item + ' ' + fold, body))
     return SubmitLambdaRewrite(Node('Call', fold, [receiver]), generated, names, index + 1)
 
 SubmitLambdaRewrite rewrite_array_map_expression(Node node, string[] used_names, int next_index, Node[] functions, Node[] records, bool allow_global_flat_map):
@@ -1612,7 +1617,7 @@ SubmitLambdaRewrite rewrite_array_map_expression(Node node, string[] used_names,
         current_names = rewritten_child.used_names
         current_index = rewritten_child.next_index
     if (node.kind == 'MethodCall' && node.value == 'reduce' && children.length() == 2 && children[1].kind == 'Lambda2'):
-        return rewrite_int_array_reduce(children[0], children[1], generated, current_names, current_index)
+        return rewrite_scalar_array_reduce(children[0], children[1], generated, current_names, current_index)
     Node rewritten = Node(node.kind, node.value, children)
     if (node.kind == 'MethodCall' && (node.value == 'map' || node.value == 'filter') && children.length() == 2 && children[1].kind == 'Identifier'):
         Node named_helper = named_int_array_callback_helper(functions, children[1].value, node.value)
