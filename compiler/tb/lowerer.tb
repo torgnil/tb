@@ -2913,7 +2913,7 @@ private string callback_expression_type(Node node, BindingIR[] bindings, Node[] 
                 BindingIR[] inner = const_copy_bindings(bindings)
                 inner.push(BindingIR(receiver.substring(0, receiver.length() - 2), param.name))
                 if (receiver == 'num[]' && node.value == 'map' && cb.children[0].kind == 'Block'):
-                    return num_block_result(cb.children[0].children, inner, declarations, '') + '[]'
+                    return num_block_result(cb.children[0].children, inner, declarations, '', false) + '[]'
                 string result = callback_expression_type(cb.children[0], inner, declarations)
                 if (result != '' && result != 'unknown' && node.value == 'map'):
                     return result + '[]'
@@ -3016,15 +3016,31 @@ private Node named_array_scan_callback(Node helper, string operation, string ite
     return Node('Lambda', item_type + ' ' + parameter, [call])
 
 # Infer the generated callback signature before lowering the enclosing array.
-private string num_block_result(Node[] statements, BindingIR[] bindings, Node[] functions, string previous):
+private string num_block_result(Node[] statements, BindingIR[] bindings, Node[] functions, string previous, bool in_loop):
     BindingIR[] scope = const_copy_bindings(bindings)
     string result = previous
     for (Node statement : statements):
         if (statement.kind == 'VarDecl'):
             scope.push(ir_parse_binding_decl(statement.value))
         else if (statement.kind == 'If'):
-            result = num_block_result(if_then_nodes(statement), scope, functions, result)
-            result = num_block_result(if_else_nodes(statement), scope, functions, result)
+            result = num_block_result(if_then_nodes(statement), scope, functions, result, in_loop)
+            result = num_block_result(if_else_nodes(statement), scope, functions, result, in_loop)
+        else if (statement.kind == 'While' || statement.kind == 'For' || statement.kind == 'ForEach'):
+            BindingIR[] loop_scope = const_copy_bindings(scope)
+            int body_start = 1
+            if (statement.kind == 'For'):
+                body_start = 3
+                if (statement.children[0].kind == 'VarDecl'):
+                    loop_scope.push(ir_parse_binding_decl(statement.children[0].value))
+            else if (statement.kind == 'ForEach'):
+                Node source = statement.children[0]
+                if (source.kind == 'Call' && source.value == 'range' && (source.children.is_empty() || source.children.length() > 3)):
+                    throw 'num[] callback range requires one to three arguments'
+                loop_scope.push(ir_parse_binding_decl(statement.value))
+            result = num_block_result(tail_nodes(statement.children, body_start), loop_scope, functions, result, true)
+        else if (statement.kind == 'Break' || statement.kind == 'Continue'):
+            if (!in_loop):
+                throw 'num[] callback loop control requires an enclosing loop'
         else if (statement.kind == 'Return'):
             if (statement.children.length() != 1):
                 throw 'num[] callback requires a value return'
@@ -3064,7 +3080,7 @@ private SubmitScopedRewrite rewrite_num_transform(Node node, Node source, Node[]
     scope.push(parameter)
     string result = normalize_llvm_type_name(callback_expression_type(expression, scope, functions))
     if (block):
-        result = num_block_result(expression.children, scope, functions, '')
+        result = num_block_result(expression.children, scope, functions, '', false)
         if (result == '' || !predicate_returns(expression.children)):
             throw 'num[] ' + node.value + ' block must return a value on every path'
         # A return exits one callback invocation, not the array traversal.
@@ -3074,7 +3090,10 @@ private SubmitScopedRewrite rewrite_num_transform(Node node, Node source, Node[]
         for (int i = 1; i < body.length(); i += 1):
             params.push(body[i])
             inputs.push(args[i])
-        generated.push(Node('Function', result + ' ' + worker, append_nodes(params, expression.children)))
+        SubmitRangeListRewrite normalized = rewrite_submit_range_foreach_list(expression.children, names, index)
+        names = normalized.used_names
+        index = normalized.next_index
+        generated.push(Node('Function', result + ' ' + worker, append_nodes(params, normalized.nodes)))
         expression = Node('Call', worker, inputs)
     Node value = expression
     if (node.value == 'filter'):
