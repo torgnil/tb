@@ -2254,6 +2254,19 @@ private string num_array_result(LinearInstruction op, string[] temps):
 private LinearInstruction refine_value_instruction(LinearInstruction op, BindingIR[] bindings, FunctionSigIR[] functions, RecordFieldIR[] record_fields, map<string, string> field_types, string[] record_names, EnumTypeIR[] enum_types, string[] temp_types, LinearInstruction[] current, LinearInstruction[] prior):
     if (op.kind != 'value'):
         return op
+    if ((op.detail == 'call' || op.detail == 'method-call') && !op.args.is_empty() && (op.args[0] == 'read_bytes' || op.args[0] == 'write_bytes')):
+        string operation = op.args[0]
+        if (lookup_function_return_type(functions, operation) == 'unknown' && !record_type_exists(record_names, operation)):
+            bool reading = operation == 'read_bytes'
+            if (op.args.length() != (reading ? 2 : 3)):
+                throw operation + ' has invalid argument count'
+            if (normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1])) != 'string'):
+                throw operation + ' requires a string path'
+            if (reading):
+                return LinearInstruction('value', op.lhs, 'int[]', 'owned', 'call', ['bytes.read', op.args[1]])
+            if (normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2])) != 'int[]'):
+                throw 'write_bytes requires int[] data'
+            return LinearInstruction('value', op.lhs, 'void', 'plain', 'call', ['bytes.write', op.args[1], op.args[2]])
     if (op.args.length() >= 2 && (op.detail == 'call' || op.detail == 'method-call' || op.detail == 'method-call-lambda')):
         if (op.detail != 'method-call-lambda' && normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1])) == 'num[]' && !has_matching_ufcs_signature(op, op.args[0], functions, enum_types, temp_types) && !record_type_exists(record_names, op.args[0])):
             string result = num_array_result(op, temp_types)
@@ -3938,6 +3951,10 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                 RefineInstructionsResult row = contextualize_call_array_literal(block_refined, temp_types, op.args[op.args.length() - 1], array_item_type(grid))
                 block_refined = row.instructions
                 temp_types = row.temp_types
+        if (op.kind == 'value' && op.args.length() == 3 && (op.detail == 'call' || op.detail == 'method-call') && op.args[0] == 'write_bytes' && lookup_temp_type_slot(temp_types, op.args[2]) == '[]' && lookup_function_return_type(functions, 'write_bytes') == 'unknown' && !record_type_exists(record_names, 'write_bytes')):
+            RefineInstructionsResult bytes = contextualize_call_array_literal(block_refined, temp_types, op.args[2], 'int[]')
+            block_refined = bytes.instructions
+            temp_types = bytes.temp_types
         if (needs_user_array_context(op, temp_types, record_names)):
             RefineInstructionsResult contextual_call = contextualize_user_call_arrays(op, block_refined, temp_types, functions, enum_types, record_names)
             block_refined = contextual_call.instructions

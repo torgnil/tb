@@ -1520,6 +1520,20 @@ Core IO and string helpers
     or closing the file fails, the reader discards the partial array and
     raises `read_lines: unable to read <path>`.
 
+- read_bytes(path: string) -> int[]
+  - Read a binary file into a new array of integers from 0 through 255.
+    Empty files produce an empty array. NUL, LF and CRLF bytes are preserved.
+    A failed open, read or close raises `read_bytes: unable to read <path>`.
+- write_bytes(path: string, data: int[]) -> void
+  - Replace the file with the exact bytes in `data`. An empty array creates
+    or truncates the file. Values outside 0 through 255 raise
+    `write_bytes: value outside 0..255 for <path>` before the file is opened.
+    A failed open, write or close raises `write_bytes: unable to write <path>`.
+    An I/O failure after opening can leave a partial file.
+  - Both functions support method syntax. For example,
+    `path.write_bytes([0, 13, 10, 255])` followed by `path.read_bytes()`
+    returns `[0, 13, 10, 255]` on every platform.
+
 - read_file(path: string) -> string
   - Read the file as one tb string in binary mode (`rb`). Like `write_all`
     and `append_all`, this preserves LF and CRLF exactly on every platform.

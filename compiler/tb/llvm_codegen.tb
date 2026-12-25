@@ -200,6 +200,7 @@ int LLVM_SCAN_NEEDS_FLAT_MAP_EDGES_FOR_POINT = 0;
 int LLVM_SCAN_NEEDS_RUNTIME_STRING_COPY = 0;
 int LLVM_SCAN_NEEDS_BACKEND_FREE = 0;
 int LLVM_SCAN_NEEDS_MAIN_ARGS = 0;
+int LLVM_SCAN_BYTE_IO = 0;
 int LLVM_SCAN_NUM_ARRAY = 0;
 int LLVM_SCAN_NEEDS_NUM = 0;
 string[] LLVM_FORMAT_TYPES = [];
@@ -803,6 +804,7 @@ void reset_llvm_backend_helper_stats():
     LLVM_SCAN_NEEDS_RUNTIME_STRING_COPY = 0
     LLVM_SCAN_NEEDS_BACKEND_FREE = 0
     LLVM_SCAN_NEEDS_MAIN_ARGS = 0
+    LLVM_SCAN_BYTE_IO = 0
     LLVM_SCAN_NUM_ARRAY = 0
     LLVM_SCAN_NEEDS_NUM = 0
     LLVM_FORMAT_TYPES = []
@@ -2381,6 +2383,13 @@ string emit_checked_to_int_call(ParsedFunction function_ir, string receiver_name
     consumer_line += '\n' + valid_label + ':'
     consumer_line += '\n  ' + result_ref + ' = add i64 ' + temp_ref(value_name) + ', 0'
     return consumer_line
+
+# Give a throwing file helper only the temporaries it can release on both exits.
+private string byte_io_cleanup_ptr(ParsedFunction function_ir, LinearInstruction op, int index):
+    string arg = op.args[index]
+    if (temp_needs_backend_free(function_ir, arg) && !temp_is_moved(function_ir, arg) && temp_is_query_only_use_in_producing_block(function_ir, arg, op.lhs)):
+        return temp_ref(arg)
+    return 'null'
 
 string emit_owned_container_query_release(ParsedFunction function_ir, string value_name, string consumer_temp_name, string consumer_line):
     string value_type = normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, value_name))
@@ -4180,6 +4189,7 @@ void analyze_program_features(ProgramIR program, string[] map_types):
     LLVM_SCAN_NEEDS_RUNTIME_STRING_COPY = 0
     LLVM_SCAN_NEEDS_BACKEND_FREE = 0
     LLVM_SCAN_NEEDS_MAIN_ARGS = 0
+    LLVM_SCAN_BYTE_IO = 0
     LLVM_SCAN_NUM_ARRAY = 0
     LLVM_SCAN_NEEDS_NUM = 0
     LLVM_FORMAT_TYPES = []
@@ -4408,6 +4418,8 @@ void analyze_program_features(ProgramIR program, string[] map_types):
                     needs_path_classification = true
                 if (op.args[0] == '__tb_internal_process_capture' || op.args[0] == '__tb_internal_process_capture_in_directory' || op.args[0] == '__tb_internal_process_capture_nul' || op.args[0] == '__tb_internal_process_capture_timeout' || op.args[0] == '__tb_internal_process_capture_input_timeout' || op.args[0] == '__tb_internal_process_capture_directory_timeout'):
                     needs_process = true
+                if (op.args[0] == 'bytes.read' || op.args[0] == 'bytes.write'):
+                    LLVM_SCAN_BYTE_IO = 1
                 if (op.args[0] == 'read_file'):
                     needs_read_file = true
                 if (op.args[0] == 'write_all' && !has_user_write_all):
@@ -4683,6 +4695,8 @@ void analyze_program_features(ProgramIR program, string[] map_types):
                         needs_path_classification = true
                     if (op.args[0] == '__tb_internal_process_capture' || op.args[0] == '__tb_internal_process_capture_in_directory' || op.args[0] == '__tb_internal_process_capture_nul' || op.args[0] == '__tb_internal_process_capture_timeout' || op.args[0] == '__tb_internal_process_capture_input_timeout' || op.args[0] == '__tb_internal_process_capture_directory_timeout'):
                         needs_process = true
+                    if (op.args[0] == 'bytes.read' || op.args[0] == 'bytes.write'):
+                        LLVM_SCAN_BYTE_IO = 1
                     if (op.args[0] == 'read_file'):
                         needs_read_file = true
                     if (op.args[0] == 'write_all' && !has_user_write_all):
@@ -4830,6 +4844,8 @@ void analyze_program_features(ProgramIR program, string[] map_types):
             needs_string_array_array = true
         if (scan_record_array(item)):
             needs_record_array = true
+    if (LLVM_SCAN_BYTE_IO != 0):
+        needs_int_array = true
     if (LLVM_SCAN_NUM_ARRAY != 0):
         needs_int_array = true
         needs_num = true
@@ -7506,6 +7522,12 @@ string emit_call_value_instruction_core(ProgramIR program, ParsedFunction functi
         if (op.args.length() != 3):
             throw 'unsupported llvm run_process_in_directory arity'
         return emit_tracked_builtin_call_line('  ' + lhs + ' = call ptr @tb_bootstrap_process_capture_in_directory(ptr ' + temp_ref(op.args[1]) + ', ptr ' + temp_ref(op.args[2]) + ')')
+    if (call_name == 'bytes.read'):
+        return emit_tracked_builtin_call_line('  ' + lhs + ' = call ptr @tb_read_bytes(ptr ' + temp_ref(op.args[1]) + ', ptr ' + byte_io_cleanup_ptr(function_ir, op, 1) + ')')
+    if (call_name == 'bytes.write'):
+        if (function_uses_temp(function_ir, op.lhs)):
+            throw 'write_bytes result cannot be used as a value'
+        return emit_tracked_builtin_call_line('  call void @tb_write_bytes(ptr ' + temp_ref(op.args[1]) + ', ptr ' + temp_ref(op.args[2]) + ', ptr ' + byte_io_cleanup_ptr(function_ir, op, 1) + ', ptr ' + byte_io_cleanup_ptr(function_ir, op, 2) + ')')
     if (call_name == 'read_file'):
         if (op.args.length() != 2):
             throw 'unsupported llvm read_file arity'
@@ -13018,6 +13040,8 @@ string[] emit_string_array_array_helpers():
 
 string[] emit_int_array_helpers():
     string[] lines = llvm_embedded_helper_text('int_array_base.ll').split_lines()
+    if (LLVM_SCAN_BYTE_IO != 0):
+        lines = append_lines(lines, llvm_embedded_helper_text('byte_io.ll').split_lines())
     if (LLVM_SCAN_NUM_ARRAY != 0):
         lines = append_lines(lines, llvm_embedded_helper_text('num_array.ll').split_lines())
     for (string line in llvm_embedded_helper_text('int_array_map_ops.ll').split_lines()):
@@ -14449,7 +14473,7 @@ string[] llvm_codegen_ir_borrowed(ProgramIR program):
     bool needs_read_file = LLVM_SCAN_NEEDS_READ_FILE != 0
     bool needs_write_all = LLVM_SCAN_NEEDS_WRITE_ALL != 0
     bool needs_append_all = LLVM_SCAN_NEEDS_APPEND_ALL != 0
-    bool needs_path_write = needs_write_all || needs_append_all
+    bool needs_path_write = needs_write_all || needs_append_all || LLVM_SCAN_BYTE_IO != 0
     bool needs_getenv = LLVM_SCAN_NEEDS_GETENV != 0 || program_uses_getenv(program)
     bool needs_time_ms = LLVM_SCAN_NEEDS_TIME_MS != 0
     bool needs_secure_random = LLVM_SCAN_NEEDS_SECURE_RANDOM != 0
@@ -14600,7 +14624,7 @@ string[] llvm_codegen_ir_borrowed(ProgramIR program):
         lines.push('declare i32 @fputc(i32, ptr)')
     if (needs_read_lines || needs_read_file || needs_file_output || needs_path_write):
         lines.push('declare i32 @fclose(ptr)')
-    if (needs_read_lines || needs_read_file):
+    if (needs_read_lines || needs_read_file || LLVM_SCAN_BYTE_IO != 0):
         lines.push('declare i32 @ferror(ptr)')
         lines.push('declare i32 @feof(ptr)')
     if (needs_read_lines || needs_read_file):
@@ -14904,7 +14928,7 @@ void llvm_print_ir(ProgramIR program):
     bool needs_read_file = LLVM_SCAN_NEEDS_READ_FILE != 0
     bool needs_write_all = LLVM_SCAN_NEEDS_WRITE_ALL != 0
     bool needs_append_all = LLVM_SCAN_NEEDS_APPEND_ALL != 0
-    bool needs_path_write = needs_write_all || needs_append_all
+    bool needs_path_write = needs_write_all || needs_append_all || LLVM_SCAN_BYTE_IO != 0
     bool needs_getenv = LLVM_SCAN_NEEDS_GETENV != 0 || program_uses_getenv(program)
     bool needs_time_ms = LLVM_SCAN_NEEDS_TIME_MS != 0
     bool needs_secure_random = LLVM_SCAN_NEEDS_SECURE_RANDOM != 0
@@ -15084,7 +15108,7 @@ void llvm_print_ir(ProgramIR program):
     if (needs_read_lines || needs_read_file || needs_file_output || needs_path_write):
         print('declare i32 @fclose(ptr)')
         emitted_any_header = true
-    if (needs_read_lines || needs_read_file):
+    if (needs_read_lines || needs_read_file || LLVM_SCAN_BYTE_IO != 0):
         print('declare i32 @ferror(ptr)')
         print('declare i32 @feof(ptr)')
         emitted_any_header = true
