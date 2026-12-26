@@ -2871,6 +2871,20 @@ private bool record_array_call_temporary_is_releasable(ProgramIR program, Parsed
         return false
     return fresh_record_array_literal(program, caller, argument_temp, array_type) || record_array_producer_literal_is_owned(program, caller, argument_temp, array_type)
 
+# A chained method has no token of its own in the IR. Follow its receiver.
+private string reduce_receiver_location(LinearInstruction[] instructions, string temp):
+    string location = value_diagnostic_location(instructions, [], temp)
+    while (location == ''):
+        LinearInstruction source = lookup_instruction(instructions, temp)
+        if (source.args.length() < 2):
+            break
+        # The type checker rewrites array.copy() to copy(array).
+        if (source.detail != 'method-call' && !(source.detail == 'call' && source.args[0] == 'copy')):
+            break
+        temp = source.args[1]
+        location = value_diagnostic_location(instructions, [], temp)
+    return location
+
 void validate_named_user_call_arguments(ProgramIR program, ParsedFunction caller, string call_name, string[] call_args, int first_arg_index):
     int call_meta_index = lookup_call_meta_index(call_name)
     if (call_meta_index < 0 || call_meta_index >= program.functions.length()):
@@ -2886,6 +2900,13 @@ void validate_named_user_call_arguments(ProgramIR program, ParsedFunction caller
         string expected_type = normalize_llvm_type_name(program.functions[call_meta_index].params[param_index].type_name)
         string actual_type = normalize_llvm_type_name(lookup_temp_llvm_type(caller, call_args[arg_index]))
         if (!llvm_named_call_arg_types_compatible(expected_type, actual_type)):
+            if (param_index == 0 && display_name.starts_with('reduce.fold.')):
+                string receiver_location = reduce_receiver_location(flatten_function_instructions(caller), call_args[arg_index])
+                if (!(actual_type == 'int[]' || actual_type == 'num[]' || actual_type == 'bool[]' || actual_type == 'string[]')):
+                    throw diagnostic_token_at(receiver_location, 'reduce requires int[], num[], bool[] or string[], got ' + tuple_display_type(actual_type))
+                string item = tuple_display_type(array_item_type(actual_type))
+                string declared = array_item_type(expected_type)
+                throw diagnostic_token_at(receiver_location, 'reduce on ' + tuple_display_type(actual_type) + ' requires two ' + item + ' parameters, got two ' + declared + ' parameters')
             string location = value_diagnostic_location(flatten_function_instructions(caller), [], call_args[arg_index])
             if (param_index == 1 && display_name.starts_with('array.sequence.')):
                 string method = display_name.split('.')[2]
