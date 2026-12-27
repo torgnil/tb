@@ -1839,11 +1839,16 @@ Array helpers
   record arrays. For two-dimensional arrays, it reverses the order of the rows.
   Empty and single-element arrays keep their order.
 - `print(records)` displays records with their field names in declaration order. Fields use the same formatting recursively, including arrays and other records. For example, an array containing `Entry('x', 2)` prints `[Entry(key='x', value=2)]`.
+- `items.distinct()` returns an independent array of the first occurrence of
+  each value, in input order. It accepts `int[]`, `num[]`, `bool[]` and
+  `string[]`, including const arrays. Strings compare case-sensitively.
+  Decimals compare by numeric value and retain the first occurrence's scale.
+  For example, `[2.50, 2.5, 0.0].distinct()` returns `[2.50, 0.0]`.
+  Empty inputs produce empty arrays.
 - For `int[]` and `string[]`, these methods return new collections and leave
   the input unchanged. Empty inputs produce empty results. Keys use ordinary
   map equality (integer value or exact, case-sensitive string content).
   - `items.frequencies()` returns a map from each item to its occurrence count.
-  - `items.distinct()` returns an array in order of first occurrence.
   - `items.group_by(f)` calls a named function or noncapturing expression
     lambda once per item in input order. The key must be an `int` or `string`.
     Each key maps to an array of matching items in input order, including duplicates.

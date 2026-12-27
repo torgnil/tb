@@ -297,3 +297,29 @@ equal:
 different:
   ret i1 false
 }
+
+; Produce an equality key without changing the original element's scale.
+define private void @tb_num_distinct_key(%tb_bootstrap_num %item, ptr %pair) {
+entry:
+  %value = extractvalue %tb_bootstrap_num %item, 0
+  %scale = extractvalue %tb_bootstrap_num %item, 1
+  %zero = icmp eq i64 %value, 0
+  %initial = select i1 %zero, i64 0, i64 %scale
+  br label %check
+check:
+  %coeff = phi i64 [%value, %entry], [%quotient, %strip]
+  %digits = phi i64 [%initial, %entry], [%next, %strip]
+  %fractional = icmp sgt i64 %digits, 0
+  %rem = srem i64 %coeff, 10
+  %exact = icmp eq i64 %rem, 0
+  %trailing = and i1 %fractional, %exact
+  br i1 %trailing, label %strip, label %done
+strip:
+  %quotient = sdiv i64 %coeff, 10
+  %next = sub i64 %digits, 1
+  br label %check
+done:
+  call void @tb_bootstrap_int_array_set(ptr %pair, i32 0, i64 %coeff)
+  call void @tb_bootstrap_int_array_set(ptr %pair, i32 1, i64 %digits)
+  ret void
+}

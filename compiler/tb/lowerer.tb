@@ -2375,6 +2375,9 @@ private string collection_key_type(Node node, string source, Node[] functions):
     if (ordering_name(node.value)):
         if (!source.ends_with('[]') || source == '[]'):
             throw node.value + ' requires a typed array'
+    else if (node.value == 'distinct'):
+        if (source != 'int[]' && source != 'string[]' && source != 'num[]' && source != 'bool[]'):
+            throw 'distinct requires int[], num[], bool[] or string[]'
     else if (source != 'int[]' && source != 'string[]'):
         throw node.value + ' requires int[] or string[]'
     string item = array_item_type(source)
@@ -2409,23 +2412,42 @@ private string grouping_map_type(string operation, string source, string key):
     string value = operation == 'group_by' ? source : 'int'
     return 'map<' + key + ', ' + value + '>'
 
+private Node distinct_helper(string name, string source):
+    string item_type = array_item_type(source)
+    Node item = Node('Identifier', 'item', [])
+    Node output = Node('Identifier', 'unique', [])
+    Node[] body = [Node('Param', 'const ' + source + ' input', []), Node('VarDecl', source + ' unique', [Node('Array', '', [])])]
+    Node[] loop = [Node('Identifier', 'input', [])]
+    # The boolean output itself contains at most two values.
+    Node missing = Node('Unary', '!', [Node('MethodCall', 'contains', [output, item])])
+    Node key = item
+    Node[] insert = []
+    if (item_type != 'bool'):
+        Node seen = Node('Identifier', 'seen', [])
+        string key_type = item_type
+        if (item_type == 'num'):
+            # Maps snapshot inserted row keys, so one scratch pair suffices.
+            key_type = 'int[]'
+            key = Node('Identifier', 'pair', [])
+            body.push(Node('VarDecl', 'int[] pair', [Node('Array', '', [Node('Int', '0', []), Node('Int', '0', [])])]))
+            loop.push(Node('ExprStmt', '', [Node('Call', 'distinct.num_key', [item, key])]))
+        body.push(Node('VarDecl', 'map<' + key_type + ', int> seen', [Node('Map', '', [])]))
+        missing = Node('Binary', 'not in', [key, seen])
+        insert.push(Node('Assign', '', [Node('Index', '', [seen, key]), Node('Int', '1', [])]))
+    insert.push(Node('ExprStmt', '', [Node('MethodCall', 'push', [output, item])]))
+    loop.push(Node('If', '', append_nodes([missing], insert)))
+    body.push(Node('ForEach', item_type + ' item', loop))
+    body.push(Node('Return', '', [output]))
+    return Node('Function', source + ' ' + name, body)
+
 private Node grouping_helper(Node node, string name, string source, string key, string callback):
     string result_type = grouping_map_type(node.value, source, key)
     Node result = Node('Identifier', 'result', [])
     Node input = Node('Identifier', 'input', [])
     Node item = Node('Identifier', 'item', [])
     Node[] body = [Node('Param', 'const ' + source + ' input', []), Node('VarDecl', result_type + ' result', [Node('Map', '', [])])]
-    Node output = result
     Node[] loop = [input]
-    if (node.value == 'distinct'):
-        result_type = source
-        output = Node('Identifier', 'unique', [])
-        body.push(Node('VarDecl', source + ' unique', [Node('Array', '', [])]))
-        Node missing = Node('Binary', 'not in', [item, result])
-        Node mark = Node('Assign', '', [Node('Index', '', [result, item]), Node('Int', '1', [])])
-        Node push = Node('ExprStmt', '', [Node('MethodCall', 'push', [output, item])])
-        loop.push(Node('If', '', [missing, mark, push]))
-    else if (node.value == 'group_by'):
+    if (node.value == 'group_by'):
         Node group = Node('Identifier', 'group', [])
         loop.push(Node('VarDecl', key + ' group', [Node('Call', callback, [item])]))
         Node bucket = Node('Index', '', [result, group])
@@ -2436,7 +2458,7 @@ private Node grouping_helper(Node node, string name, string source, string key, 
         Node count = Node('Index', '', [result, item])
         loop.push(Node('Assign', '+', [count, Node('Binary', '+', [count, Node('Int', '1', [])])]))
     body.push(Node('ForEach', array_item_type(source) + ' item', loop))
-    body.push(Node('Return', '', [output]))
+    body.push(Node('Return', '', [result]))
     return Node('Function', result_type + ' ' + name, body)
 
 record TextPattern(string[] literals, string[] types, string result_type)
@@ -3484,7 +3506,9 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
             generated.push(key_comparator(helper, array_item_type(source), key, callback))
             Node sort = Node('MethodCall', 'sort', [rewritten_children[0], Node('Identifier', helper, [])])
             return SubmitScopedRewrite(sort, generated, current_names, current_index + 1, bindings)
-        if (ordering_name(node.value)):
+        if (node.value == 'distinct'):
+            generated.push(distinct_helper(helper, source))
+        else if (ordering_name(node.value)):
             generated.push(extremum_helper(node.value, helper, source, key, callback))
         else:
             generated.push(grouping_helper(node, helper, source, key, callback))
