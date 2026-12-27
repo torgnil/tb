@@ -282,7 +282,7 @@ bool program_needs_callback_rewrite(Node node, bool include_submit, bool include
         return true
     if (include_extend && node.kind == 'MethodCall' && (node.value == 'parse' || sequence_method(node.value) || choice_method(node.value))):
         return true
-    if (include_extend && (pair_method(node) || (node.kind == 'MethodCall' && collection_key_method(node.value)))):
+    if (include_extend && (pair_method(node) || ((node.kind == 'MethodCall' || node.kind == 'Call') && collection_key_method(node.value)))):
         return true
     if (include_extend && ((node.kind == 'Assign' && node.value == '+') || (node.kind == 'MethodCall' && node.value == 'extend'))):
         return true
@@ -2323,9 +2323,6 @@ private BindingIR local_binding_hint(Node node, BindingIR[] bindings, Node[] dec
             return BindingIR(binding.type_name == '?' ? hint : 'const ' + hint, binding.name)
     return binding
 
-private bool ordering_name(string name):
-    return name == 'sort_by' || name == 'min_by' || name == 'max_by'
-
 # Compare stored keys so a boolean selector runs only once per candidate.
 private Node key_less(string key, Node left, Node right):
     if (key == 'bool'):
@@ -2367,9 +2364,6 @@ private Node extremum_helper(string operation, string name, string source, strin
     body.push(Node('While', '', [Node('Binary', '<', [pos, length]), Node('VarDecl', key + ' candidate', [current]), update, advance]))
     body.push(Node('Return', '', [winner]))
     return Node('Function', array_item_type(source) + ' ' + name, body)
-
-private bool collection_key_method(string name):
-    return ordering_name(name) || name == 'frequencies' || name == 'distinct' || name == 'group_by'
 
 private string collection_key_type(Node node, string source, Node[] functions):
     if (ordering_name(node.value)):
@@ -2899,7 +2893,10 @@ private string callback_expression_type(Node node, BindingIR[] bindings, Node[] 
         if (const_record_name_exists(declarations, node.value)):
             return node.value
         if (node.kind == 'Call'):
-            return infer_call_type(node.value, [])
+            if (collection_key_method(node.value)):
+                node = Node('MethodCall', node.value, node.children)
+            else:
+                return infer_call_type(node.value, [])
     if (node.kind == 'MethodCall' && node.children.length() > 0):
         string receiver = callback_expression_type(node.children[0], bindings, declarations)
         if (receiver == 'num' && (node.value == 'floor' || node.value == 'ceil')):
@@ -3407,6 +3404,10 @@ private SubmitScopedRewrite fuse_int_sum(Node mapped, string[] names, int index,
     return SubmitScopedRewrite(Node('Call', helper, [filtered.children[0]]), [fn], names, index + 1, bindings)
 
 SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, int next_index, Node[] functions, BindingIR[] bindings, bool include_submit, bool top_level_global_initializer):
+    if (node.kind == 'Call' && collection_key_method(node.value) && submit_lambda_helper(functions, node.value).kind == ''):
+        if (node.children.is_empty()):
+            throw node.value + ' requires an array argument'
+        node = Node('MethodCall', node.value, node.children)
     if (node.kind == 'MethodCall' && node.value == 'sum' && node.children.length() == 1 && can_fuse_int_sum(node.children[0], bindings, functions)):
         return fuse_int_sum(node.children[0], used_names, next_index, bindings)
     if (node.kind == 'Comprehension'):
@@ -8109,7 +8110,7 @@ ProgramIR lower_specialized_tokens_ir(Token[] tokens):
     bool follows_dot = false
     bool follows_for = false
     for (Token token : tokens):
-        if (follows_for && token.kind == 'IDENTIFIER'):
+        if (token.kind == 'IDENTIFIER' && (follows_for || collection_key_method(token.value))):
             has_collection_method = true
         follows_for = token_is(token, 'KEYWORD', 'for')
         if (token_is(token, 'SYMBOL', '+=') || (follows_dot && token_is(token, 'IDENTIFIER', 'extend'))):
@@ -8121,7 +8122,7 @@ ProgramIR lower_specialized_tokens_ir(Token[] tokens):
         if (token_is(token, 'SYMBOL', '->')):
             has_arrow_symbol = true
         if (follows_dot && token.kind == 'IDENTIFIER'):
-            if (token.value == 'parse' || token.value == 'enumerate' || token.value == 'zip' || collection_key_method(token.value) || sequence_method(token.value) || choice_method(token.value)):
+            if (token.value == 'parse' || token.value == 'enumerate' || token.value == 'zip' || sequence_method(token.value) || choice_method(token.value)):
                 has_collection_method = true
             if (token.value == 'map'):
                 has_map_method = true

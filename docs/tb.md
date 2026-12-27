@@ -1845,6 +1845,9 @@ Array helpers
   Decimals compare by numeric value and retain the first occurrence's scale.
   For example, `[2.50, 2.5, 0.0].distinct()` returns `[2.50, 0.0]`.
   Empty inputs produce empty arrays.
+- `distinct`, `frequencies`, `group_by`, `sort_by`, `min_by` and `max_by` also
+  accept the array as the first argument in a direct call. For example,
+  `group_by(ids, n -> n % 2)` is equivalent to `ids.group_by(n -> n % 2)`.
 - For `int[]` and `string[]`, these methods return new collections and leave
   the input unchanged. Empty inputs produce empty results. Keys use ordinary
   map equality (integer value or exact, case-sensitive string content).
