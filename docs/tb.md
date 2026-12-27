@@ -1131,6 +1131,9 @@ a pool whose workers are all blocked on tasks queued to it.
 - Returning `int[][]` or `string[][]` snapshots a borrowed parameter, global, or record field before local cleanup. Returning an owned local transfers it to the caller; nested array structure is independent while immutable strings are shared.
 - `copy(array)` and `array.copy()` return an independent mutable snapshot for `int[]`, `bool[]`, `string[]`, `int[][]`, `bool[][]`, and `string[][]`. For one-dimensional arrays of a declared record type, they return a new owned array, clone owned record elements, and preserve borrowed record elements as borrowed aliases; higher-rank record arrays are unsupported. Nested array copies clone both array structure levels, and record fields follow the existing record-clone ownership rules. Const sources are accepted.
 - A copied array can be queried or copied again in the same expression. For example, `make_values(seed).copy().sum()` sums a snapshot of an `int[]` result, and `flags.copy().sum()` counts the `true` values in a `bool[]` snapshot.
+- `all`, `any`, `count` and `sum_by` accept the array as the first argument
+  in direct calls. For example, `count(values, n -> n > limit)` is equivalent
+  to `values.count(n -> n > limit)`.
 - `values.all(predicate)` and `values.any(predicate)` accept a named function,
   an expression lambda, or a block lambda on `int[]`, `bool[]`, `string[]`,
   record arrays, and grids of those types. The predicate takes one element
