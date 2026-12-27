@@ -1929,6 +1929,10 @@ Array helpers
   `sort(values, (a, b) -> b - a)` sorts integers in place in descending order.
 - `values.reduce(acc, item -> expression)` folds an `int[]`, `num[]`, `bool[]` or `string[]` from left to right. Both parameters and the expression result must have the element type. For example, on a `num[]` use `prices.reduce(a, b -> a + b)` or declare both parameters as `num`. The first element initializes the accumulator. A singleton returns its element without calling the lambda, and an empty array raises `reduce: empty array`. For example, `values.reduce(int a, int b -> a * b)` multiplies integers and `words.reduce(a, b -> a + '/' + b)` joins nonempty lists of strings.
 
+- `map`, `filter` and `flat_map` accept the array as the first argument in
+  direct calls. For example, `map(filter(values, x -> x > 0), x -> x * 2)`
+  is equivalent to `values.filter(x -> x > 0).map(x -> x * 2)`. The same
+  callback restrictions apply to both forms.
 - map(arr: T[], item -> expr) -> U[]
   - Transform each element with a single-parameter lambda and return a new array containing the lambda results.
   - Example: `lines.map(string line -> parse_point(line))`

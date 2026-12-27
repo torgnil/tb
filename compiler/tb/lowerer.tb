@@ -286,11 +286,10 @@ bool program_needs_callback_rewrite(Node node, bool include_submit, bool include
         return true
     if (include_extend && ((node.kind == 'Assign' && node.value == '+') || (node.kind == 'MethodCall' && node.value == 'extend'))):
         return true
-    if ((node.kind == 'Call' || node.kind == 'MethodCall') && array_scan_method(node.value)):
+    if ((node.kind == 'Call' || node.kind == 'MethodCall') && (array_scan_method(node.value) || array_transform_method(node.value))):
         return true
-    if (node.kind == 'MethodCall'):
-        if (node.value == 'map' || node.value == 'filter' || (include_submit && node.value == 'submit')):
-            return true
+    if (include_submit && node.kind == 'MethodCall' && node.value == 'submit'):
+        return true
     int index = 0
     while (index < node.children.length()):
         if (program_needs_callback_rewrite(node.children[index], include_submit, include_extend)):
@@ -2895,7 +2894,7 @@ private string callback_expression_type(Node node, BindingIR[] bindings, Node[] 
         if (const_record_name_exists(declarations, node.value)):
             return node.value
         if (node.kind == 'Call'):
-            if (collection_key_method(node.value) || array_scan_method(node.value)):
+            if (collection_key_method(node.value) || array_scan_method(node.value) || array_transform_method(node.value)):
                 node = Node('MethodCall', node.value, node.children)
             else:
                 return infer_call_type(node.value, [])
@@ -3408,7 +3407,7 @@ private SubmitScopedRewrite fuse_int_sum(Node mapped, string[] names, int index,
 SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, int next_index, Node[] functions, BindingIR[] bindings, bool include_submit, bool top_level_global_initializer):
     if (node.kind == 'Call' && array_binary_method(node.value) && node.children.length() == 2 && node.children[1].kind == 'Lambda2' && submit_lambda_helper(functions, node.value).kind == ''):
         node = Node('MethodCall', node.value, node.children)
-    if (node.kind == 'Call' && (collection_key_method(node.value) || array_scan_method(node.value)) && submit_lambda_helper(functions, node.value).kind == ''):
+    if (node.kind == 'Call' && (collection_key_method(node.value) || array_scan_method(node.value) || array_transform_method(node.value)) && submit_lambda_helper(functions, node.value).kind == ''):
         if (node.children.is_empty()):
             throw node.value + ' requires an array argument'
         node = Node('MethodCall', node.value, node.children)
@@ -4321,7 +4320,7 @@ SubmitScopedRewrite rewrite_submit_statement(Node node, string[] used_names, int
     return SubmitScopedRewrite(rewritten.node, rewritten.generated, rewritten.used_names, rewritten.next_index, bindings)
 
 bool global_array_callback_has_unsupported_capture(Node node, BindingIR[] globals):
-    if (node.kind == 'MethodCall' && (node.value == 'map' || node.value == 'filter') && node.children.length() == 2):
+    if ((node.kind == 'Call' || node.kind == 'MethodCall') && (node.value == 'map' || node.value == 'filter') && node.children.length() == 2):
         Node lambda_node = node.children[1]
         if (lambda_node.kind == 'Lambda' && lambda_node.children.length() == 1):
             bool legacy_map = false
@@ -7353,7 +7352,7 @@ int local_function_name_index(string name, string[] local_names):
     return -1
 
 string local_function_callback_reference_in_node(Node node, string[] local_names):
-    if (node.kind == 'MethodCall' && (node.value == 'map' || node.value == 'filter') && node.children.length() == 2 && node.children[1].kind == 'Identifier'):
+    if ((node.kind == 'Call' || node.kind == 'MethodCall') && (node.value == 'map' || node.value == 'filter') && node.children.length() == 2 && node.children[1].kind == 'Identifier'):
         if (local_function_name_index(node.children[1].value, local_names) >= 0):
             return node.children[1].value
     for (Node child : node.children):
@@ -8107,6 +8106,7 @@ ProgramIR lower_specialized_tokens_ir(Token[] tokens):
     bool has_map_method = false
     bool has_array_predicate = false
     bool follows_scan_name = false
+    bool follows_direct_transform = false
     bool has_filter_identifier = false
     bool has_flat_map_identifier = false
     bool has_arrow_symbol = false
@@ -8126,6 +8126,9 @@ ProgramIR lower_specialized_tokens_ir(Token[] tokens):
             has_submit_identifier = true
         if (token_is(token, 'SYMBOL', '->')):
             has_arrow_symbol = true
+        if (follows_direct_transform && token_is(token, 'SYMBOL', '(')):
+            has_collection_method = true
+        follows_direct_transform = !follows_dot && token.kind == 'IDENTIFIER' && array_transform_method(token.value)
         if (follows_scan_name && token_is(token, 'SYMBOL', '(')):
             has_array_predicate = true
         follows_scan_name = token.kind == 'IDENTIFIER' && array_scan_method(token.value)
