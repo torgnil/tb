@@ -1947,9 +1947,11 @@ Array helpers
   arrays are released before the exception is rethrown. Top-level global
   initializers retain their existing `int`/`bool` capture limit.
 
-  - For native `bool[]`, a scalar-expression `map` callback may use a typed
-  `bool` parameter, scalar operators and ternaries, and matching declared
-  scalar helper calls to produce an independent owned `int[]`. Items are
+  - For native `bool[]`, a scalar-expression `map` callback may use an inferred or
+  explicitly typed `bool` parameter, scalar operators and ternaries, and matching declared
+  scalar helper calls. The result is a new `bool[]` or `int[]` according to the
+  callback result type. For example, `flags.map(x -> !x)` inverts each flag
+  without changing the source. Items are
   visited in source order; empty input skips the callback, and a throwing
   callback releases the partial result before rethrowing. This form does not
   support captures or brace blocks. For example,
