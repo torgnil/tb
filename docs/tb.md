@@ -1849,7 +1849,11 @@ Array helpers
   the input unchanged. Empty inputs produce empty results. Keys use ordinary
   map equality (integer value or exact, case-sensitive string content).
   - `items.frequencies()` returns a map from each item to its occurrence count.
-  - `items.group_by(f)` calls a named function or noncapturing expression
+  - `items.group_by(f)` also accepts one-dimensional arrays of declared records.
+    For example, `items.group_by(x -> x.id)` returns a `map<int, Item[]>` for
+    an `Item[]` with integer IDs. Each bucket holds independent copies of its
+    records, so clearing the source leaves the groups intact.
+    The method calls a named function or noncapturing expression
     lambda once per item in input order. The key must be an `int` or `string`.
     Each key maps to an array of matching items in input order, including duplicates.
   - Both maps use normal map iteration order. String keys follow first occurrence.
