@@ -2326,6 +2326,12 @@ private BindingIR local_binding_hint(Node node, BindingIR[] bindings, Node[] dec
 private bool ordering_name(string name):
     return name == 'sort_by' || name == 'min_by' || name == 'max_by'
 
+# Compare stored keys so a boolean selector runs only once per candidate.
+private Node key_less(string key, Node left, Node right):
+    if (key == 'bool'):
+        return Node('Binary', '&&', [Node('Unary', '!', [left]), right])
+    return Node('Binary', '<', [left, right])
+
 private Node key_comparator(string name, string item, string key, string callback):
     Node[] body = [Node('Param', item + ' a', []), Node('Param', item + ' b', [])]
     body.push(Node('VarDecl', key + ' left', [Node('Call', callback, [Node('Identifier', 'a', [])])]))
@@ -2333,8 +2339,8 @@ private Node key_comparator(string name, string item, string key, string callbac
     Node left = Node('Identifier', 'left', [])
     Node right = Node('Identifier', 'right', [])
     Node negative = Node('Unary', '-', [Node('Int', '1', [])])
-    body.push(Node('If', '', [Node('Binary', '<', [left, right]), Node('Return', '', [negative])]))
-    body.push(Node('If', '', [Node('Binary', '>', [left, right]), Node('Return', '', [Node('Int', '1', [])])]))
+    body.push(Node('If', '', [key_less(key, left, right), Node('Return', '', [negative])]))
+    body.push(Node('If', '', [key_less(key, right, left), Node('Return', '', [Node('Int', '1', [])])]))
     body.push(Node('Return', '', [Node('Int', '0', [])]))
     return Node('Function', 'int ' + name, body)
 
@@ -2355,8 +2361,7 @@ private Node extremum_helper(string operation, string name, string source, strin
     Node selected = Node('Identifier', 'selected', [])
     Node candidate = Node('Identifier', 'candidate', [])
     Node current = Node('Call', callback, [Node('Index', '', [input, pos])])
-    string comparison = operation == 'min_by' ? '<' : '>'
-    Node better = Node('Binary', comparison, [candidate, selected])
+    Node better = operation == 'min_by' ? key_less(key, candidate, selected) : key_less(key, selected, candidate)
     Node update = Node('If', '', [better, Node('Assign', '', [best, pos]), Node('Assign', '', [selected, candidate])])
     Node advance = Node('Assign', '', [pos, Node('Binary', '+', [pos, one])])
     body.push(Node('While', '', [Node('Binary', '<', [pos, length]), Node('VarDecl', key + ' candidate', [current]), update, advance]))
@@ -2394,8 +2399,8 @@ private string collection_key_type(Node node, string source, Node[] functions):
     else:
         throw node.value + ' expects a unary expression lambda or named function'
     if (ordering_name(node.value)):
-        if (key != 'int' && key != 'string' && key != 'num'):
-            throw node.value + ' callback must return int, num or string'
+        if (key != 'int' && key != 'string' && key != 'num' && key != 'bool'):
+            throw node.value + ' callback must return int, num, bool or string'
     else if (key != 'int' && key != 'string'):
         throw node.value + ' callback must return int or string'
     return key

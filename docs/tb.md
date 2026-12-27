@@ -1882,8 +1882,10 @@ Array helpers
   - Invalid named comparators for those native array sort methods produce a compiler diagnostic. Scalar functions named `sort` keep normal method-call dispatch, for example `value.sort()` can call `int sort(int value)`.
 
 - `values.sort_by(f)`, `values.min_by(f)` and `values.max_by(f)` select an
-  `int`, `num` or `string` key with a named function or a noncapturing
-  expression lambda. They compare keys with ordinary `<` and `>`.
+  `int`, `num`, `bool` or `string` key with a named function or a noncapturing
+  expression lambda. Boolean keys order `false` before `true`. For example,
+  `tasks.max_by(t -> t.urgent)` returns the first urgent task, or the first
+  task if none are urgent. Other keys use ordinary `<` and `>` comparisons.
   - `sort_by` sorts in place by ascending key and borrows the array like
     `sort`. An empty array stays empty. Equal keys have no guaranteed
     relative order. The sort can evaluate a key multiple times, so use a
