@@ -2940,6 +2940,10 @@ private string callback_expression_type(Node node, BindingIR[] bindings, Node[] 
             return receiver
         if ((node.value == 'map' || node.value == 'flat_map') && receiver.ends_with('[]') && node.children.length() == 2):
             Node cb = node.children[1]
+            if (receiver == 'num[]' && node.value == 'map' && cb.kind == 'Identifier'):
+                Node selector = submit_lambda_helper(declarations, cb.value)
+                if (selector.kind != ''):
+                    return normalize_llvm_type_name(ir_parse_binding_decl(selector.value).type_name) + '[]'
             if (cb.kind == 'Lambda'):
                 BindingIR param = ir_parse_binding_decl(cb.value)
                 BindingIR[] inner = const_copy_bindings(bindings)
@@ -3088,6 +3092,11 @@ private string num_block_result(Node[] statements, BindingIR[] bindings, Node[] 
 
 private SubmitScopedRewrite rewrite_num_transform(Node node, Node source, Node[] generated, string[] names, int index, Node[] functions, BindingIR[] bindings):
     Node callback = node.children[1]
+    if (callback.kind == 'Identifier'):
+        Node selector = unique_array_callback(functions, callback.value, 'num[] ' + node.value + ' callback')
+        string expected = node.value == 'filter' ? 'bool' : normalize_llvm_type_name(ir_parse_binding_decl(selector.value).type_name)
+        string param = submit_capture_name(names, '__tb_num_item_', index)
+        callback = named_array_scan_callback(selector, node.value, 'num', param, expected, ' callback')
     BindingIR parameter = ir_parse_binding_decl(callback.value)
     if (normalize_llvm_type_name(parameter.type_name) != 'num'):
         throw node.value + ' on num[] requires a num parameter'
@@ -3487,9 +3496,11 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
         current_index = rewritten_child.next_index
 
     Node rewritten = Node(node.kind, node.value, rewritten_children)
-    if (node.kind == 'MethodCall' && (node.value == 'map' || node.value == 'filter') && node.children.length() == 2 && node.children[1].kind == 'Lambda'):
-        if (callback_expression_type(node.children[0], bindings, functions) == 'num[]'):
-            return rewrite_num_transform(node, rewritten_children[0], generated, current_names, current_index, functions, bindings)
+    if (node.kind == 'MethodCall' && (node.value == 'map' || node.value == 'filter') && node.children.length() == 2):
+        Node transform = node.children[1]
+        if ((transform.kind == 'Lambda' || transform.kind == 'Identifier') && callback_expression_type(node.children[0], bindings, functions) == 'num[]'):
+            if (transform.kind == 'Lambda' || (const_lookup_binding(bindings, transform.value).name == '' && submit_lambda_helper(functions, transform.value).kind != '')):
+                return rewrite_num_transform(node, rewritten_children[0], generated, current_names, current_index, functions, bindings)
     if (node.kind == 'MethodCall' && collection_key_method(node.value) && submit_lambda_helper(functions, node.value).kind == ''):
         string source = callback_expression_type(node.children[0], bindings, functions)
         string key = collection_key_type(node, source, functions)
@@ -8023,7 +8034,8 @@ ProgramIR lower_program_ir(Node program):
 
 bool node_has_visible_named_array_callback(Node node, Node[] functions):
     if (node.kind == 'MethodCall' && (node.value == 'map' || node.value == 'filter') && node.children.length() == 2 && node.children[1].kind == 'Identifier'):
-        if (named_int_array_callback_helper(functions, node.children[1].value, node.value).kind != ''):
+        # Signature validation needs the receiver type from the scoped rewrite.
+        if (submit_lambda_helper(functions, node.children[1].value).kind != ''):
             return true
     for (Node child : node.children):
         if (node_has_visible_named_array_callback(child, functions)):
