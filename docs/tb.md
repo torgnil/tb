@@ -1053,6 +1053,11 @@ a pool whose workers are all blocked on tasks queued to it.
   using them as sources. The result expression determines the array's
   element type. Sources follow ordinary foreach iteration order.
 
+- `take`, `drop`, `windows`, `chunks`, `pairwise`, `enumerate`, `zip`,
+  `combinations` and `permutations` also accept the input as the first
+  argument in a direct call. For example, `windows(values, 2)` is equivalent
+  to `values.windows(2)`. Direct calls preserve lazy iteration in the same
+  `for` loops as their method forms.
 - One-dimensional arrays and strings support the following methods. String
   positions follow ordinary string indexing and slicing.
   - `take(n)` returns the first `n` items. `drop(n)` returns the rest.
