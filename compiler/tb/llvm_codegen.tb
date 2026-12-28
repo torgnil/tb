@@ -3535,7 +3535,7 @@ bool llvm_map_int_literal_uses_unique_keys(string type_name):
     if (normalize_llvm_type_name(map_key_type(type_name)) != 'int'):
         return false
     string value_type = normalize_llvm_type_name(map_value_type(type_name))
-    if (value_type == 'int[]' || value_type == 'bool[]' || value_type == 'string[]' || value_type == 'int[][]' || value_type == 'string[][]' || value_type == 'bool' || value_type == 'string' || value_type.starts_with('map<')):
+    if (value_type == 'int[]' || is_plain_array(value_type) || value_type == 'string[]' || value_type == 'int[][]' || value_type == 'string[][]' || value_type == 'bool' || value_type == 'string' || value_type.starts_with('map<')):
         return true
     if (record_name_from_type(value_type) != ''):
         return true
@@ -3584,7 +3584,7 @@ string llvm_zero_value(string type_name):
         return 'false'
     if (type_name == 'num'):
         return 'zeroinitializer'
-    if (type_name == 'string' || type_name == 'bool[]' || type_name == 'string[]' || type_name == 'string[][]' || type_name == 'int[]' || type_name == 'int[][]' || type_name.starts_with('set<') || (type_name.ends_with('[]') && record_array_leaf(type_name) != '') || type_name.starts_with('map<') || record_name_from_type(type_name) != ''):
+    if (type_name == 'string' || is_plain_array(type_name) || type_name == 'string[]' || type_name == 'string[][]' || type_name == 'int[]' || type_name == 'int[][]' || type_name.starts_with('set<') || (type_name.ends_with('[]') && record_array_leaf(type_name) != '') || type_name.starts_with('map<') || record_name_from_type(type_name) != ''):
         return 'null'
     throw 'unsupported llvm zero value type: ' + type_name
 
@@ -4339,6 +4339,8 @@ void analyze_program_features(ProgramIR program, string[] map_types):
         if (map_value == 'int[]'):
             needs_int_array = true
             needs_int_array_array = true
+        if (map_value == 'num[]'):
+            LLVM_SCAN_NUM_ARRAY = 1
         if (map_value == 'bool' || map_value == 'bool[]'):
             needs_bool_array = true
         if (map_value == 'bool[]'):
@@ -7100,10 +7102,10 @@ string emit_map_value_instruction(ProgramIR program, ParsedFunction function_ir,
             if (temp_is_int_array(function_ir, value_name) && !temp_needs_backend_free(function_ir, value_name)):
                 stored_value = emit_int_array_owned_value(function_ir, value_name, value_suffix)
             stored_owned = 'true'
-        else if (value_type == 'bool[]'):
+        else if (is_plain_array(value_type)):
             for (string line in emit_plain_array_materialize_if_needed(function_ir, value_name, value_suffix)):
                 lines.push(line)
-            if (temp_is_bool_array(function_ir, value_name) && !temp_needs_backend_free(function_ir, value_name)):
+            if (is_plain_array(normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, value_name))) && !temp_needs_backend_free(function_ir, value_name)):
                 stored_value = emit_plain_array_owned_value(function_ir, value_name, value_suffix)
             stored_owned = 'true'
         else if (value_type == 'string[][]'):
@@ -10172,7 +10174,7 @@ string emit_value_instruction(ProgramIR program, ParsedFunction function_ir, Lin
             return line
         if (base_type.starts_with('map<') && normalize_llvm_type_name(map_key_type(base_type)) == 'string'):
             string map_value = normalize_llvm_type_name(map_value_type(base_type))
-            if (map_value == 'bool[]' || llvm_map_value_is_grid_or_record_array(map_value)):
+            if (is_plain_array(map_value) || llvm_map_value_is_grid_or_record_array(map_value)):
                 return '  ' + lhs + ' = call ptr @tb_bootstrap_string_copy(ptr ' + temp_ref(op.args[1]) + ')'
         if (base_type.ends_with('[]')):
             return emit_array_index_materialize(base_type, op.args[0], op.args[1], op.lhs) + '\n  ' + lhs + ' = sext i32 ' + llvm_i32_index_temp(op.lhs) + ' to i64'
@@ -10191,7 +10193,7 @@ string emit_value_instruction(ProgramIR program, ParsedFunction function_ir, Lin
             return line
         if (base_type.starts_with('map<') && normalize_llvm_type_name(map_key_type(base_type)) == 'string'):
             string map_value = normalize_llvm_type_name(map_value_type(base_type))
-            if (map_value == 'bool[]' || llvm_map_value_is_grid_or_record_array(map_value)):
+            if (is_plain_array(map_value) || llvm_map_value_is_grid_or_record_array(map_value)):
                 return '  ' + lhs + ' = call ptr @tb_bootstrap_string_copy(ptr ' + temp_ref(op.args[1]) + ')'
         string index_type = llvm_type(normalize_llvm_type_name(op.result_type))
         return '  ' + lhs + ' = select i1 true, ' + index_type + ' ' + temp_ref(op.args[1]) + ', ' + index_type + ' ' + temp_ref(op.args[1])
@@ -11144,10 +11146,10 @@ string emit_assign_index_instruction(ProgramIR program, ParsedFunction function_
                 stored_value = emit_int_array_owned_value(function_ir, op.args[2], 'index.' + temp_suffix)
             stored_owned = 'true'.substring(0)
             lines.push(emit_release_index_instruction(program, function_ir, LinearInstruction('release_index', '', '', '', '', [op.args[0], map_key_temp]), 'map.replace.' + temp_suffix))
-        else if (value_type == 'bool[]' || llvm_map_value_is_grid_or_record_array(value_type)):
-            if (value_type == 'bool[]'):
+        else if (is_plain_array(value_type) || llvm_map_value_is_grid_or_record_array(value_type)):
+            if (is_plain_array(value_type)):
                 lines = emit_plain_array_materialize_if_needed(function_ir, op.args[2], 'index.' + temp_suffix)
-                if (temp_is_bool_array(function_ir, op.args[2]) && !temp_needs_backend_free(function_ir, op.args[2])):
+                if (is_plain_array(normalize_llvm_type_name(lookup_temp_llvm_type(function_ir, op.args[2]))) && !temp_needs_backend_free(function_ir, op.args[2])):
                     stored_value = emit_plain_array_owned_value(function_ir, op.args[2], 'index.' + temp_suffix)
             else if (value_type == 'string[][]'):
                 lines = emit_string_array_array_materialize_if_needed(function_ir, op.args[2], 'index.' + temp_suffix)
@@ -11576,7 +11578,7 @@ string emit_instruction(ProgramIR program, ParsedFunction function_ir, string bl
             return '  ; defer release_index ' + temp_ref(op.args[0]) + ' ' + temp_ref(op.args[1]) + ' until assign_index materializes the replacement'
         if (base_type.starts_with('map<')):
             string map_value = normalize_llvm_type_name(map_value_type(base_type))
-            if (map_value == 'set<int>' || map_value == 'int[]' || map_value == 'bool[]' || llvm_map_value_is_grid_or_record_array(map_value) || llvm_is_array_key_string_array_map_type(base_type)):
+            if (map_value == 'set<int>' || map_value == 'int[]' || is_plain_array(map_value) || llvm_map_value_is_grid_or_record_array(map_value) || llvm_is_array_key_string_array_map_type(base_type)):
                 return '  ; defer release_index ' + temp_ref(op.args[0]) + ' ' + temp_ref(op.args[1]) + ' until assign_index prepares the replacement'
         return emit_release_index_instruction(program, function_ir, op, temp_suffix)
     if (op.kind == 'assign_index'):
@@ -14307,7 +14309,7 @@ private string[] emit_map_helpers(ProgramIR program, string type_name):
         clone_value_copy_lines = ['  %value.copy = call ptr @tb_bootstrap_string_array_clone(ptr %value.raw)']
         clone_stored_value = '%value.copy'
         clone_stored_owned = 'true'
-    else if (value_type == 'int[]' || value_type == 'set<int>'):
+    else if (value_type == 'int[]' || value_type == 'num[]' || value_type == 'set<int>'):
         clone_value_copy_lines = ['  %value.copy = call ptr ' + llvm_value_clone_name(value_type) + '(ptr %value.raw)']
         clone_stored_value = '%value.copy'
         clone_stored_owned = 'true'
