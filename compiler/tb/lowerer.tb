@@ -2945,7 +2945,7 @@ private string callback_expression_type(Node node, BindingIR[] bindings, Node[] 
         if ((node.value == 'map' || node.value == 'flat_map') && receiver.ends_with('[]') && node.children.length() == 2):
             Node cb = node.children[1]
             bool record_source = const_record_name_exists(declarations, array_item_type(receiver))
-            if ((receiver == 'num[]' || receiver == 'bool[]' || record_source) && node.value == 'map' && cb.kind == 'Identifier'):
+            if (node.value == 'map' && cb.kind == 'Identifier'):
                 Node selector = submit_lambda_helper(declarations, cb.value)
                 if (selector.kind != ''):
                     return normalize_llvm_type_name(ir_parse_binding_decl(selector.value).type_name) + '[]'
@@ -3097,7 +3097,7 @@ private string transform_block_result(string receiver, Node[] statements, Bindin
 
 private SubmitScopedRewrite rewrite_array_transform(string receiver, Node node, Node source, Node[] generated, string[] names, int index, Node[] functions, BindingIR[] bindings):
     string item = array_item_type(receiver)
-    string tag = item == 'num' || item == 'bool' ? item : 'record'
+    string tag = const_record_name_exists(functions, item) ? 'record' : item
     Node callback = node.children[1]
     if (callback.kind == 'Identifier'):
         Node selector = unique_array_callback(functions, callback.value, receiver + ' ' + node.value + ' callback')
@@ -3150,8 +3150,6 @@ private SubmitScopedRewrite rewrite_array_transform(string receiver, Node node, 
         result = item
         value = Node('Identifier', parameter.name, [])
     else if (!(result == 'num' || result == 'int' || result == 'bool' || result == 'string')):
-        if (!const_record_name_exists(functions, item)):
-            throw receiver + ' map requires a scalar result; got ' + result
         if (!const_record_name_exists(functions, result)):
             throw receiver + ' map requires a scalar or record result; got ' + result
 
@@ -3439,7 +3437,17 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
     BindingIR[] captured = []
     string worker_return_type = ''
     bool rewrite_worker = false
-    ArrayScalarCallbackRewrite callback_rewrite = int_array_scalar_callback_rewrite(node, bindings, functions)
+    # Record results use the shared array builder instead of scalar callback validation.
+    bool builds_records = false
+    if (node.kind == 'MethodCall' && node.value == 'map' && node.children.length() == 2):
+        string source_type = callback_expression_type(node.children[0], bindings, functions)
+        # The specialized distance loop supports record and array captures.
+        if ((source_type == 'int[]' || source_type == 'string[]') && !is_edge_distance_map_lambda(node.children[1])):
+            string mapped = callback_expression_type(node, bindings, functions)
+            builds_records = mapped.ends_with('[]') && const_record_name_exists(functions, array_item_type(mapped))
+    ArrayScalarCallbackRewrite callback_rewrite = ArrayScalarCallbackRewrite([], '', false)
+    if (!builds_records):
+        callback_rewrite = int_array_scalar_callback_rewrite(node, bindings, functions)
     BindingIR[] array_callback_captures = callback_rewrite.captures
     if (top_level_global_initializer && callback_rewrite.recognized && callback_rewrite.result_type == 'string'):
         for (BindingIR binding in callback_rewrite.captures):
@@ -3526,7 +3534,7 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
             if (int_array_scalar_expression(transform.children[0], [parameter.name], functions)):
                 string output = callback_expression_type(node, bindings, functions)
                 bool_transform = output != 'int[]' && output != 'bool[]'
-        if (receiver == 'num[]' || bool_transform || record_transform):
+        if (receiver == 'num[]' || bool_transform || record_transform || builds_records):
             if (transform.kind == 'Lambda' || (transform.kind == 'Identifier' && const_lookup_binding(bindings, transform.value).name == '' && submit_lambda_helper(functions, transform.value).kind != '')):
                 return rewrite_array_transform(receiver, node, rewritten_children[0], generated, current_names, current_index, functions, bindings)
     if (node.kind == 'MethodCall' && collection_key_method(node.value) && submit_lambda_helper(functions, node.value).kind == ''):

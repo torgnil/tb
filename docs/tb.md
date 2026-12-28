@@ -1944,9 +1944,13 @@ Array helpers
   callback restrictions apply to both forms.
 - map(arr: T[], item -> expr) -> U[]
   - Transform each element with a single-parameter lambda and return a new array containing the lambda results.
-  - Example: `lines.map(string line -> parse_point(line))`
-  - For `num[]`, use an expression lambda such as `prices.filter(p -> p > minimum).map(p -> p + fee)`. The parameter can be inferred or declared as `num`. A filter requires a boolean result and keeps the original values and decimal scales. A map can produce `num[]`, `int[]`, `bool[]` or `string[]`. For example, `prices.map(p -> p.floor())` produces integers. Both methods read scalar captures, visit elements in order and return independent arrays. Empty input skips the callback.
-  - A decimal array also accepts a named function, as in `prices.filter(positive).map(twice)`. Each function takes one `num` or `const num` parameter. A filter must return `bool`. A map returns an array of the function's scalar result type. Use a unique function name for each callback.
+  - Arrays of `int`, `string`, `num` and `bool` can map to declared records
+    with an expression lambda or named function. For example,
+    `words.map(w -> Item(w, w.length()))` builds an `Item[]` in input order.
+    If `parse_point` accepts a string and returns a `Point`, both
+    `lines.map(parse_point)` and `map(lines, parse_point)` produce a `Point[]`.
+  - For `num[]`, use an expression lambda such as `prices.filter(p -> p > minimum).map(p -> p + fee)`. The parameter can be inferred or declared as `num`. A filter requires a boolean result and keeps the original values and decimal scales. A map can produce `num[]`, `int[]`, `bool[]`, `string[]` or a record array. For example, `prices.map(p -> p.floor())` produces integers. Both methods read scalar captures, visit elements in order and return independent arrays. Empty input skips the callback.
+  - A decimal array also accepts a named function, as in `prices.filter(positive).map(twice)`. Each function takes one `num` or `const num` parameter. A filter must return `bool`. A map returns an array of the function's scalar or record result type. Use a unique function name for each callback.
   - Decimal `map` and `filter` also accept brace blocks with local declarations, assignments, `if`, `return` and `throw`. Blocks can use `while`, C-style `for` and `for (int i : range(n))` loops with `break` and `continue`. A return inside a loop ends the current callback. Provide a fallback return or throw because a loop can run zero times. Each path must return a value or throw, and all value returns must agree on one scalar type. A filter must return `bool`. Changing the parameter affects only that invocation. Captures are read-only.
 
     ```tb
@@ -1979,7 +1983,7 @@ Array helpers
   initializers retain their existing `int`/`bool` capture limit.
 
   - For `bool[]`, use a named function, expression lambda or brace block
-    returning `bool`, `int`, `num` or `string`. The parameter can be inferred
+    returning `bool`, `int`, `num`, `string` or a declared record. The parameter can be inferred
     or declared as `bool` or `const bool`. Lambdas can capture scalar values.
     For example, `flags.map(x -> !x)` inverts each flag and
     `flags.map(x -> x ? 1.50 : 0.25)` produces a new `num[]`.
