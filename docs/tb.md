@@ -1983,6 +1983,10 @@ Array helpers
   weights.
 
 - filter(arr: T[], item -> bool) -> T[]
+  - One-dimensional arrays of declared records accept a named predicate,
+    expression lambda or brace block returning `bool`. For example,
+    `items.filter(x -> x.score >= minimum)` copies matching records into a
+    new array in input order. Clearing the source leaves the result intact.
   - For `bool[]`, use an expression, a brace block or a named function
     taking a `bool` and returning a `bool`. Lambdas can capture visible
     scalar values. For example, `flags.filter(x -> !x)` keeps every false

@@ -3094,13 +3094,14 @@ private string transform_block_result(string receiver, Node[] statements, Bindin
             throw 'unsupported ' + receiver + ' callback statement: ' + statement.kind
     return result
 
-private SubmitScopedRewrite rewrite_scalar_transform(string receiver, Node node, Node source, Node[] generated, string[] names, int index, Node[] functions, BindingIR[] bindings):
+private SubmitScopedRewrite rewrite_array_transform(string receiver, Node node, Node source, Node[] generated, string[] names, int index, Node[] functions, BindingIR[] bindings):
     string item = array_item_type(receiver)
+    string tag = item == 'num' || item == 'bool' ? item : 'record'
     Node callback = node.children[1]
     if (callback.kind == 'Identifier'):
         Node selector = unique_array_callback(functions, callback.value, receiver + ' ' + node.value + ' callback')
         string expected = node.value == 'filter' ? 'bool' : normalize_llvm_type_name(ir_parse_binding_decl(selector.value).type_name)
-        string param = submit_capture_name(names, '__tb_' + item + '_item_', index)
+        string param = submit_capture_name(names, '__tb_' + tag + '_item_', index)
         callback = named_array_scan_callback(selector, node.value, item, param, expected, ' callback')
     BindingIR parameter = ir_parse_binding_decl(callback.value)
     if (normalize_llvm_type_name(parameter.type_name) != item):
@@ -3108,9 +3109,9 @@ private SubmitScopedRewrite rewrite_scalar_transform(string receiver, Node node,
     Node expression = callback.children[0]
     bool block = expression.kind == 'Block'
 
-    string helper = 'array.' + item + '.' + node.value + '.' + index.to_string()
-    string input = submit_capture_name(names, '__tb_' + item + '_source_', index)
-    string output = submit_capture_name(names, '__tb_' + item + '_result_', index)
+    string helper = 'array.' + tag + '.' + node.value + '.' + index.to_string()
+    string input = submit_capture_name(names, '__tb_' + tag + '_source_', index)
+    string output = submit_capture_name(names, '__tb_' + tag + '_result_', index)
     Node[] body = [Node('Param', 'const ' + receiver + ' ' + input, [])]
     Node[] args = [source]
     string[] locals = submit_lambda_local_names(expression, [parameter.name])
@@ -3510,9 +3511,10 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
     if (node.kind == 'MethodCall' && (node.value == 'map' || node.value == 'filter') && node.children.length() == 2):
         Node transform = node.children[1]
         string receiver = callback_expression_type(node.children[0], bindings, functions)
-        if (receiver == 'num[]' || (receiver == 'bool[]' && node.value == 'filter')):
+        bool record_filter = node.value == 'filter' && receiver.ends_with('[]') && const_record_name_exists(functions, array_item_type(receiver))
+        if (receiver == 'num[]' || (receiver == 'bool[]' && node.value == 'filter') || record_filter):
             if (transform.kind == 'Lambda' || (transform.kind == 'Identifier' && const_lookup_binding(bindings, transform.value).name == '' && submit_lambda_helper(functions, transform.value).kind != '')):
-                return rewrite_scalar_transform(receiver, node, rewritten_children[0], generated, current_names, current_index, functions, bindings)
+                return rewrite_array_transform(receiver, node, rewritten_children[0], generated, current_names, current_index, functions, bindings)
     if (node.kind == 'MethodCall' && collection_key_method(node.value) && submit_lambda_helper(functions, node.value).kind == ''):
         string source = callback_expression_type(node.children[0], bindings, functions)
         string key = collection_key_type(node, source, functions)
