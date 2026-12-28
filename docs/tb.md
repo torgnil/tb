@@ -1944,6 +1944,11 @@ Array helpers
   callback restrictions apply to both forms.
 - map(arr: T[], item -> expr) -> U[]
   - Transform each element with a single-parameter lambda and return a new array containing the lambda results.
+  - For `int[]` and `string[]`, a named function, expression lambda or brace
+    block returning `num` produces a new `num[]`. For example,
+    `lines.map(s -> s.to_num())` preserves the decimal scale of each input.
+    Decimal callbacks can capture scalar values. All returning paths in a
+    block must return `num`.
   - Arrays of `int`, `string`, `num` and `bool` can map to declared records
     with an expression lambda, named function or brace block. A record-returning
     block can capture scalar values. Each path must return the same declared
