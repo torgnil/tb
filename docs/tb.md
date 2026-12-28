@@ -1860,7 +1860,9 @@ Array helpers
   the input unchanged. Empty inputs produce empty results. Keys use ordinary
   map equality (integer value or exact, case-sensitive string content).
   - `items.frequencies()` returns a map from each item to its occurrence count.
-  - `items.group_by(f)` also accepts one-dimensional arrays of declared records.
+  - `items.group_by(f)` also accepts `bool[]` and one-dimensional arrays of
+    declared records. For boolean input, `flags.group_by(x -> x ? 1 : 0)`
+    returns a `map<int, bool[]>` with independent buckets for the values present.
     For example, `items.group_by(x -> x.id)` returns a `map<int, Item[]>` for
     an `Item[]` with integer IDs. Each bucket holds independent copies of its
     records, so clearing the source leaves the groups intact.
