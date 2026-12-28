@@ -1642,8 +1642,8 @@ SubmitLambdaRewrite rewrite_array_map_expression(Node node, string[] used_names,
                     string item_type = const_type_of_expression(field, [parameter], records)
                     if (item_type == ''):
                         throw 'map field does not exist: ' + record_type + '.' + field.value
-                    if (!(item_type == 'int' || item_type == 'string' || item_type == 'bool')):
-                        throw 'record array map field must be int, string, or bool; got ' + item_type
+                    if (!(item_type == 'int' || item_type == 'string' || item_type == 'bool' || item_type == 'num')):
+                        throw 'record array map field must be int, string, bool or num; got ' + item_type
                     string helper = 'record.project.' + current_index.to_string()
                     current_names = add_unique_name(current_names, helper)
                     Node result = Node('Identifier', 'result', [])
@@ -2944,7 +2944,8 @@ private string callback_expression_type(Node node, BindingIR[] bindings, Node[] 
             return receiver
         if ((node.value == 'map' || node.value == 'flat_map') && receiver.ends_with('[]') && node.children.length() == 2):
             Node cb = node.children[1]
-            if ((receiver == 'num[]' || receiver == 'bool[]') && node.value == 'map' && cb.kind == 'Identifier'):
+            bool record_source = const_record_name_exists(declarations, array_item_type(receiver))
+            if ((receiver == 'num[]' || receiver == 'bool[]' || record_source) && node.value == 'map' && cb.kind == 'Identifier'):
                 Node selector = submit_lambda_helper(declarations, cb.value)
                 if (selector.kind != ''):
                     return normalize_llvm_type_name(ir_parse_binding_decl(selector.value).type_name) + '[]'
@@ -2952,7 +2953,7 @@ private string callback_expression_type(Node node, BindingIR[] bindings, Node[] 
                 BindingIR param = ir_parse_binding_decl(cb.value)
                 BindingIR[] inner = const_copy_bindings(bindings)
                 inner.push(BindingIR(receiver.substring(0, receiver.length() - 2), param.name))
-                if (receiver == 'num[]' && node.value == 'map' && cb.children[0].kind == 'Block'):
+                if ((receiver == 'num[]' || record_source) && node.value == 'map' && cb.children[0].kind == 'Block'):
                     return transform_block_result(receiver, cb.children[0].children, inner, declarations, '', false) + '[]'
                 string result = callback_expression_type(cb.children[0], inner, declarations)
                 if (result != '' && result != 'unknown' && node.value == 'map'):
@@ -3511,9 +3512,12 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
     if (node.kind == 'MethodCall' && (node.value == 'map' || node.value == 'filter') && node.children.length() == 2):
         Node transform = node.children[1]
         string receiver = callback_expression_type(node.children[0], bindings, functions)
-        bool record_filter = node.value == 'filter' && receiver.ends_with('[]') && const_record_name_exists(functions, array_item_type(receiver))
+        bool record_transform = receiver.ends_with('[]') && const_record_name_exists(functions, array_item_type(receiver))
+        # Keep direct field projections on their specialized path for field diagnostics.
+        if (record_transform && node.value == 'map' && transform.kind == 'Lambda' && transform.children[0].kind == 'Field'):
+            record_transform = !identifier_node_is(transform.children[0].children[0], ir_parse_binding_decl(transform.value).name)
         bool bool_transform = receiver == 'bool[]' && (node.value == 'filter' || transform.kind == 'Identifier')
-        if (receiver == 'num[]' || bool_transform || record_filter):
+        if (receiver == 'num[]' || bool_transform || record_transform):
             if (transform.kind == 'Lambda' || (transform.kind == 'Identifier' && const_lookup_binding(bindings, transform.value).name == '' && submit_lambda_helper(functions, transform.value).kind != '')):
                 return rewrite_array_transform(receiver, node, rewritten_children[0], generated, current_names, current_index, functions, bindings)
     if (node.kind == 'MethodCall' && collection_key_method(node.value) && submit_lambda_helper(functions, node.value).kind == ''):
