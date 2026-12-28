@@ -1978,20 +1978,13 @@ Array helpers
   arrays are released before the exception is rethrown. Top-level global
   initializers retain their existing `int`/`bool` capture limit.
 
-  - For `bool[]`, a named callback such as `flags.map(label)` or
-    `map(flags, label)` takes one `bool` or `const bool` parameter and returns
-    `bool`, `int`, `num` or `string`. The result is a new array of that type.
-    The callback runs once per input element in order.
-  - For native `bool[]`, a scalar-expression `map` callback may use an inferred or
-  explicitly typed `bool` parameter, scalar operators and ternaries, and matching declared
-  scalar helper calls. The result is a new `bool[]` or `int[]` according to the
-  callback result type. For example, `flags.map(x -> !x)` inverts each flag
-  without changing the source. Items are
-  visited in source order; empty input skips the callback, and a throwing
-  callback releases the partial result before rethrowing. This form does not
-  support captures or brace blocks. For example,
-  `flags.map(bool flag -> flag ? 1 : 0)` converts a boolean mask to integer
-  weights.
+  - For `bool[]`, use a named function, expression lambda or brace block
+    returning `bool`, `int`, `num` or `string`. The parameter can be inferred
+    or declared as `bool` or `const bool`. Lambdas can capture scalar values.
+    For example, `flags.map(x -> !x)` inverts each flag and
+    `flags.map(x -> x ? 1.50 : 0.25)` produces a new `num[]`.
+    The callback runs once per input element in order. Empty input skips
+    the callback. If it throws, the partial result is released.
 
 - filter(arr: T[], item -> bool) -> T[]
   - One-dimensional arrays of declared records accept a named predicate,
