@@ -1943,7 +1943,10 @@ Array helpers
   is equivalent to `values.filter(x -> x > 0).map(x -> x * 2)`. The same
   callback restrictions apply to both forms.
 - map(arr: T[], item -> expr) -> U[]
-  - Transform each element with a single-parameter lambda and return a new array containing the lambda results.
+  - Apply a unary callback to each element in order and return a new array.
+  - On `int[]` and `string[]`, a named function accepting the element type
+    can return either `int` or `string`. For example, given `int size(string s)`,
+    both `words.map(size)` and `map(words, size)` return an `int[]`.
   - For `int[]` and `string[]`, a named function, expression lambda or brace
     block returning `bool` produces a new `bool[]`, and one returning `num`
     produces a new `num[]`. For example, `values.map(x -> x > limit)`
