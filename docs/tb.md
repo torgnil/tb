@@ -1971,6 +1971,10 @@ Array helpers
   arrays are released before the exception is rethrown. Top-level global
   initializers retain their existing `int`/`bool` capture limit.
 
+  - For `bool[]`, a named callback such as `flags.map(label)` or
+    `map(flags, label)` takes one `bool` or `const bool` parameter and returns
+    `bool`, `int`, `num` or `string`. The result is a new array of that type.
+    The callback runs once per input element in order.
   - For native `bool[]`, a scalar-expression `map` callback may use an inferred or
   explicitly typed `bool` parameter, scalar operators and ternaries, and matching declared
   scalar helper calls. The result is a new `bool[]` or `int[]` according to the
