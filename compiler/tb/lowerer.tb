@@ -2840,6 +2840,23 @@ private SubmitScopedRewrite rewrite_comprehension(Node node, string[] names, int
     return SubmitScopedRewrite(Node('Call', helper, args), generated, loops.used_names, loops.next_index, bindings)
 
 # Resolve the receiver in the lexical environment used for callback captures.
+# Detect record results before choosing a block validator. Scalar blocks
+# keep their own capture rules and diagnostics.
+private string record_return_hint(Node[] statements, BindingIR[] bindings, Node[] declarations):
+    BindingIR[] scope = const_copy_bindings(bindings)
+    for (Node statement : statements):
+        if (statement.kind == 'VarDecl'):
+            scope.push(ir_parse_binding_decl(statement.value))
+        else if (statement.kind == 'Return' && statement.children.length() == 1):
+            string result = callback_expression_type(statement.children[0], scope, declarations)
+            if (const_record_name_exists(declarations, result)):
+                return result
+        else if (statement.kind == 'If' || statement.kind == 'Else' || statement.kind == 'While' || statement.kind == 'For' || statement.kind == 'ForEach'):
+            string nested = record_return_hint(statement.children, scope, declarations)
+            if (nested != ''):
+                return nested
+    return ''
+
 private string callback_expression_type(Node node, BindingIR[] bindings, Node[] declarations):
     if (node.kind == 'Comprehension'):
         return comprehension_type(node, bindings, declarations)
@@ -2953,8 +2970,13 @@ private string callback_expression_type(Node node, BindingIR[] bindings, Node[] 
                 BindingIR param = ir_parse_binding_decl(cb.value)
                 BindingIR[] inner = const_copy_bindings(bindings)
                 inner.push(BindingIR(receiver.substring(0, receiver.length() - 2), param.name))
-                if ((receiver == 'num[]' || receiver == 'bool[]' || record_source) && node.value == 'map' && cb.children[0].kind == 'Block'):
-                    return transform_block_result(receiver, cb.children[0].children, inner, declarations, '', false) + '[]'
+                if (node.value == 'map' && cb.children[0].kind == 'Block'):
+                    if (receiver == 'num[]' || receiver == 'bool[]' || record_source):
+                        return transform_block_result(receiver, cb.children[0].children, inner, declarations, '', false) + '[]'
+                    if (receiver == 'int[]' || receiver == 'string[]'):
+                        string hint = record_return_hint(cb.children[0].children, inner, declarations)
+                        if (hint != ''):
+                            return hint + '[]'
                 string result = callback_expression_type(cb.children[0], inner, declarations)
                 if (result != '' && result != 'unknown' && node.value == 'map'):
                     return result + '[]'

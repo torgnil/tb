@@ -1945,7 +1945,9 @@ Array helpers
 - map(arr: T[], item -> expr) -> U[]
   - Transform each element with a single-parameter lambda and return a new array containing the lambda results.
   - Arrays of `int`, `string`, `num` and `bool` can map to declared records
-    with an expression lambda or named function. For example,
+    with an expression lambda, named function or brace block. A record-returning
+    block can capture scalar values. Each path must return the same declared
+    record type or throw. For example,
     `words.map(w -> Item(w, w.length()))` builds an `Item[]` in input order.
     If `parse_point` accepts a string and returns a `Point`, both
     `lines.map(parse_point)` and `map(lines, parse_point)` produce a `Point[]`.
