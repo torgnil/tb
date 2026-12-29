@@ -2064,16 +2064,18 @@ Array helpers
 
 - flat_map(arr: T[], item -> U[]) -> U[]
   - Transform each element into an array and flatten the results by one level.
-  - On `int[]` and `string[]`, a named function can take one element and
-    return an `int[]`, `string[]` or `bool[]`. Given `string[] words(string line)`,
+  - On `int[]`, `string[]`, `bool[]` and `num[]`, use a named function,
+    expression lambda or brace block returning any of those four array types.
+    For example, `prices.flat_map(p -> [p, p])` repeats each decimal twice.
+    Given `string[] words(string line)`,
     both `lines.flat_map(words)` and `flat_map(lines, words)` concatenate the
     chunks in input order.
-  - For `int[]`, `bool[]`, `string[]` and the specialized `edges_for_point` helper's
+  - For integer and string inputs with `int[]`, `bool[]`, `string[]` or specialized `edges_for_point`
     `Edge[]` results, the runtime checks the combined length before appending
     each chunk. If the result would exceed 2,147,483,647 elements, it aborts.
   - Example: `range(n).flat_map(int i -> edges_for_point(points, i))`
-  - On `int[]` and `string[]`, return array literals or declared helper results. Every nonthrowing block path must return the same chunk type. An empty `[]` adopts the type of the other chunks. If every return is an empty literal, the result defaults to the receiver type.
-  - Callbacks may capture `int`, `bool` and `string` values as read-only snapshots taken after evaluating the receiver. Managed collection captures and callbacks in global initializers are unsupported.
+  - Return array literals or declared helper results. Every nonthrowing block path must return the same chunk type. An empty `[]` adopts the type of the other chunks. If every return is an empty literal, the result defaults to the receiver type.
+  - Callbacks may capture `int`, `bool` and `string` values as read-only snapshots taken after evaluating the receiver. For boolean or decimal inputs and decimal chunks, callbacks may also capture `num`. Managed collection captures and callbacks in global initializers are unsupported.
   - The result is independent of the chunks. Empty input skips the callback. If a callback throws, the runtime releases the partial result and any owned temporary receiver before rethrowing.
 
 - sum(arr: int[] | bool[]) -> int

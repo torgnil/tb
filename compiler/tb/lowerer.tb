@@ -1293,8 +1293,12 @@ bool array_flat_map_expression(Node node, string[] allowed_names, Node[] functio
         return true
     return false
 
+# The specialized LLVM loops handle these three chunk types.
 private bool flat_map_chunk_type(string type_name):
     return type_name == 'int[]' || type_name == 'string[]' || type_name == 'bool[]'
+
+private bool scalar_flat_map_array(string type_name):
+    return type_name == 'num[]' || flat_map_chunk_type(type_name)
 
 private string flat_map_expression_array_type(Node node, SubmitLambdaScope scope, Node[] functions, string receiver_type, string empty_type):
     if (node.kind == 'Array'):
@@ -2842,17 +2846,19 @@ private SubmitScopedRewrite rewrite_comprehension(Node node, string[] names, int
 # Resolve the receiver in the lexical environment used for callback captures.
 # Boolean, decimal and record results use the shared builder. Other blocks keep
 # their existing capture rules and diagnostics.
-private string shared_map_return_hint(Node[] statements, BindingIR[] bindings, Node[] declarations):
+private string shared_map_return_hint(Node[] statements, BindingIR[] bindings, Node[] declarations, bool flatten):
     BindingIR[] scope = const_copy_bindings(bindings)
     for (Node statement : statements):
         if (statement.kind == 'VarDecl'):
             scope.push(ir_parse_binding_decl(statement.value))
         else if (statement.kind == 'Return' && statement.children.length() == 1):
             string result = callback_expression_type(statement.children[0], scope, declarations)
-            if (result == 'bool' || result == 'num' || const_record_name_exists(declarations, result)):
+            if (flatten && result == 'num[]'):
+                return result
+            if (!flatten && (result == 'bool' || result == 'num' || const_record_name_exists(declarations, result))):
                 return result
         else if (statement.kind == 'If' || statement.kind == 'Else' || statement.kind == 'While' || statement.kind == 'For' || statement.kind == 'ForEach'):
-            string nested = shared_map_return_hint(statement.children, scope, declarations)
+            string nested = shared_map_return_hint(statement.children, scope, declarations, flatten)
             if (nested != ''):
                 return nested
     return ''
@@ -2971,13 +2977,19 @@ private string callback_expression_type(Node node, BindingIR[] bindings, Node[] 
                 BindingIR param = ir_parse_binding_decl(cb.value)
                 BindingIR[] inner = const_copy_bindings(bindings)
                 inner.push(BindingIR(receiver.substring(0, receiver.length() - 2), param.name))
+                if (node.value == 'flat_map' && cb.children[0].kind == 'Block'):
+                    if (receiver == 'num[]' || receiver == 'bool[]'):
+                        return flat_map_block_result(receiver, cb.children[0], inner, declarations)
+                    return shared_map_return_hint(cb.children[0].children, inner, declarations, true)
                 if (node.value == 'map' && cb.children[0].kind == 'Block'):
                     if (receiver == 'num[]' || receiver == 'bool[]' || record_source):
-                        return transform_block_result(receiver, cb.children[0].children, inner, declarations, '', false) + '[]'
+                        return transform_block_result(receiver, cb.children[0].children, inner, declarations, '', false, false) + '[]'
                     if (receiver == 'int[]' || receiver == 'string[]'):
-                        string hint = shared_map_return_hint(cb.children[0].children, inner, declarations)
+                        string hint = shared_map_return_hint(cb.children[0].children, inner, declarations, false)
                         if (hint != ''):
                             return hint + '[]'
+                if (node.value == 'flat_map' && cb.children[0].kind == 'Array' && cb.children[0].children.is_empty()):
+                    return receiver
                 string result = callback_expression_type(cb.children[0], inner, declarations)
                 if (result != '' && result != 'unknown' && node.value == 'map'):
                     return result + '[]'
@@ -3079,16 +3091,20 @@ private Node named_array_scan_callback(Node helper, string operation, string ite
     Node call = Node('Call', signature.name, [Node('Identifier', parameter, [])])
     return Node('Lambda', item_type + ' ' + parameter, [call])
 
+private string flat_map_block_result(string receiver, Node block, BindingIR[] scope, Node[] functions):
+    string chunk = transform_block_result(receiver, block.children, scope, functions, '__tb_flat_map_empty_array__', false, true)
+    return chunk == '__tb_flat_map_empty_array__' ? receiver : chunk
+
 # Infer the generated callback signature before lowering the enclosing array.
-private string transform_block_result(string receiver, Node[] statements, BindingIR[] bindings, Node[] functions, string previous, bool in_loop):
+private string transform_block_result(string receiver, Node[] statements, BindingIR[] bindings, Node[] functions, string previous, bool in_loop, bool flatten):
     BindingIR[] scope = const_copy_bindings(bindings)
     string result = previous
     for (Node statement : statements):
         if (statement.kind == 'VarDecl'):
             scope.push(ir_parse_binding_decl(statement.value))
         else if (statement.kind == 'If'):
-            result = transform_block_result(receiver, if_then_nodes(statement), scope, functions, result, in_loop)
-            result = transform_block_result(receiver, if_else_nodes(statement), scope, functions, result, in_loop)
+            result = transform_block_result(receiver, if_then_nodes(statement), scope, functions, result, in_loop, flatten)
+            result = transform_block_result(receiver, if_else_nodes(statement), scope, functions, result, in_loop, flatten)
         else if (statement.kind == 'While' || statement.kind == 'For' || statement.kind == 'ForEach'):
             BindingIR[] loop_scope = const_copy_bindings(scope)
             int body_start = 1
@@ -3101,14 +3117,18 @@ private string transform_block_result(string receiver, Node[] statements, Bindin
                 if (source.kind == 'Call' && source.value == 'range' && (source.children.is_empty() || source.children.length() > 3)):
                     throw receiver + ' callback range requires one to three arguments'
                 loop_scope.push(ir_parse_binding_decl(statement.value))
-            result = transform_block_result(receiver, tail_nodes(statement.children, body_start), loop_scope, functions, result, true)
+            result = transform_block_result(receiver, tail_nodes(statement.children, body_start), loop_scope, functions, result, true, flatten)
         else if (statement.kind == 'Break' || statement.kind == 'Continue'):
             if (!in_loop):
                 throw receiver + ' callback loop control requires an enclosing loop'
         else if (statement.kind == 'Return'):
             if (statement.children.length() != 1):
                 throw receiver + ' callback requires a value return'
+            if (flatten && statement.children[0].kind == 'Array' && statement.children[0].children.is_empty()):
+                continue
             string actual = normalize_llvm_type_name(callback_expression_type(statement.children[0], scope, functions))
+            if (result == '__tb_flat_map_empty_array__'):
+                result = actual
             if (actual == '' || actual == 'unknown' || actual == '?'):
                 throw 'cannot infer ' + receiver + ' callback return type'
             if (result != '' && result != actual):
@@ -3131,6 +3151,10 @@ private SubmitScopedRewrite rewrite_array_transform(string receiver, Node node, 
     if (normalize_llvm_type_name(parameter.type_name) != item):
         throw node.value + ' on ' + receiver + ' requires a ' + item + ' parameter'
     Node expression = callback.children[0]
+    bool flatten = node.value == 'flat_map'
+    if (flatten && expression.kind == 'Array'):
+        # A typed return gives empty literals the same context as block chunks.
+        expression = Node('Block', '', [Node('Return', '', [expression])])
     bool block = expression.kind == 'Block'
 
     string helper = 'array.' + tag + '.' + node.value + '.' + index.to_string()
@@ -3151,7 +3175,10 @@ private SubmitScopedRewrite rewrite_array_transform(string receiver, Node node, 
     scope.push(parameter)
     string result = normalize_llvm_type_name(callback_expression_type(expression, scope, functions))
     if (block):
-        result = transform_block_result(receiver, expression.children, scope, functions, '', false)
+        if (flatten):
+            result = flat_map_block_result(receiver, expression, scope, functions)
+        else:
+            result = transform_block_result(receiver, expression.children, scope, functions, '', false, false)
         if (result == '' || !predicate_returns(expression.children)):
             throw receiver + ' ' + node.value + ' block must return a value on every path'
         # A return exits one callback invocation, not the array traversal.
@@ -3167,7 +3194,12 @@ private SubmitScopedRewrite rewrite_array_transform(string receiver, Node node, 
         generated.push(Node('Function', result + ' ' + worker, append_nodes(params, normalized.nodes)))
         expression = Node('Call', worker, inputs)
     Node value = expression
-    if (node.value == 'filter'):
+    if (flatten):
+        if (!scalar_flat_map_array(result)):
+            throw receiver + ' flat_map callback must return a scalar array; got ' + result
+        result = array_item_type(result)
+        value = Node('Identifier', submit_capture_name(names, '__tb_chunk_item_', index), [])
+    else if (node.value == 'filter'):
         if (result != 'bool'):
             throw receiver + ' filter predicate must return bool; got ' + result
         result = item
@@ -3178,7 +3210,9 @@ private SubmitScopedRewrite rewrite_array_transform(string receiver, Node node, 
 
     Node target = Node('Identifier', output, [])
     Node append = Node('ExprStmt', '', [Node('MethodCall', 'push', [target, value])])
-    if (node.value == 'filter'):
+    if (flatten):
+        append = Node('ForEach', result + ' ' + value.value, [expression, append])
+    else if (node.value == 'filter'):
         append = Node('If', '', [expression, append])
     body.push(Node('VarDecl', result + '[] ' + output, [Node('Array', '', [])]))
     body.push(Node('ForEach', callback.value, [Node('Identifier', input, []), append]))
@@ -3449,12 +3483,12 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
         Node callback = node.children[1]
         if (node.value == 'flat_map' && callback.kind == 'Identifier' && const_lookup_binding(bindings, callback.value).name == ''):
             string receiver = callback_expression_type(node.children[0], bindings, functions)
-            if (receiver == 'int[]' || receiver == 'string[]'):
+            if (scalar_flat_map_array(receiver)):
                 Node helper = unique_array_callback(functions, callback.value, 'flat_map callback')
                 if (helper.kind != ''):
                     string chunk = normalize_llvm_type_name(ir_parse_binding_decl(helper.value).type_name)
-                    if (!flat_map_chunk_type(chunk)):
-                        throw 'flat_map callback ' + callback.value + ' must return int[], string[] or bool[]; got ' + chunk
+                    if (!scalar_flat_map_array(chunk)):
+                        throw 'flat_map callback ' + callback.value + ' must return int[], string[], bool[] or num[]; got ' + chunk
                     string param = submit_capture_name(used_names, '__tb_flat_map_item_', next_index)
                     Node wrapper = named_array_scan_callback(helper, 'flat_map', array_item_type(receiver), param, chunk, ' callback')
                     node = Node('MethodCall', 'flat_map', [node.children[0], wrapper])
@@ -3555,6 +3589,12 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
         current_index = rewritten_child.next_index
 
     Node rewritten = Node(node.kind, node.value, rewritten_children)
+    if (node.kind == 'MethodCall' && node.value == 'flat_map' && node.children.length() == 2 && node.children[1].kind == 'Lambda'):
+        string receiver = callback_expression_type(node.children[0], bindings, functions)
+        if (receiver == 'bool[]' || receiver == 'num[]' || ((receiver == 'int[]' || receiver == 'string[]') && callback_expression_type(node, bindings, functions) == 'num[]')):
+            if (top_level_global_initializer):
+                throw receiver + ' flat_map callbacks are not supported in global initializers'
+            return rewrite_array_transform(receiver, node, rewritten_children[0], generated, current_names, current_index, functions, bindings)
     if (node.kind == 'MethodCall' && (node.value == 'map' || node.value == 'filter') && node.children.length() == 2):
         Node transform = node.children[1]
         string receiver = callback_expression_type(node.children[0], bindings, functions)
