@@ -2003,6 +2003,10 @@ Array helpers
     the callback. If it throws, the partial result is released.
 
 - filter(arr: T[], item -> bool) -> T[]
+  - For `string[]`, a named predicate takes one string and returns a bool.
+    Given `bool keep(string line)`, both `lines.filter(keep)` and
+    `filter(lines, keep)` return a new array of matching strings in input
+    order, including duplicates. Empty input skips the predicate.
   - One-dimensional arrays of declared records accept a named predicate,
     expression lambda or brace block returning `bool`. For example,
     `items.filter(x -> x.score >= minimum)` copies matching records into a
