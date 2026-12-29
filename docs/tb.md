@@ -153,6 +153,18 @@ import cycle is a compiler error.
 4. Types
 
 - int — 64-bit signed integer.
+- byte — unsigned integer from 0 through 255. Use `n.to_byte()` to narrow an
+  integer and `b.to_int()` before arithmetic. Out-of-range conversion raises
+  `byte: value outside 0..255` without wrapping.
+  - `byte[]` stores one byte per element. Convert an `int[]` with
+    `.to_bytes()` (checks every element) and convert back with `.to_ints()`.
+    Both conversions produce independent arrays.
+  - Use `byte[] data = [0, 128, 255].to_bytes()` or `byte[] data = []`.
+    Indexed writes and `push` take a byte, for example `data[0] = 13.to_byte()`.
+    Indexing and iteration yield bytes. Slices and `copy()` are independent.
+  - Byte arrays support equality, `length`, `is_empty`, `extend`, `+=`, `clear`,
+    `reverse`, `last`, `pop`, `contains`, `in`, `index_of`, and integer `sum`.
+    Use `.to_ints()` for other integer array operations.
 - void — no return value; valid for function return types such as `void log(string s) { ... }`.
 - num — fixed-point numeric type (decimal stored as integer value + scale).
 - Numeric comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) compare the represented decimal values exactly across scales. `min` and `max` use the same comparison and preserve the selected operand's scale; equal values select the right operand.
@@ -1534,10 +1546,12 @@ Core IO and string helpers
     or closing the file fails, the reader discards the partial array and
     raises `read_lines: unable to read <path>`.
 
-- read_bytes(path: string) -> int[]
-  - Read a binary file into a new array of integers from 0 through 255.
+- read_bytes(path: string) -> byte[]
+  - Read a binary file into a new compact byte array. Code that needs the
+    former `int[]` result can use `path.read_bytes().to_ints()`.
     Empty files produce an empty array. NUL, LF and CRLF bytes are preserved.
     A failed open, read or close raises `read_bytes: unable to read <path>`.
+- write_bytes(path: string, data: byte[]) -> void
 - write_bytes(path: string, data: int[]) -> void
   - Replace the file with the exact bytes in `data`. An empty array creates
     or truncates the file. Values outside 0 through 255 raise

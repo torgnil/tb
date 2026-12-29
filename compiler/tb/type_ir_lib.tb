@@ -146,7 +146,7 @@ bool is_thread_pool_submit_return_type(string type_name):
     return type_name == 'int' || type_name == 'bool' || type_name == 'string' || type_name == 'int[]' || type_name == 'int[][]' || type_name == 'string[]'
 
 string record_name_from_type(string type_name):
-    if (type_name == '' || type_name == 'int' || type_name == 'bool' || type_name == 'num' || type_name == 'string' || type_name == 'file' || is_thread_pool_type(type_name) || is_future_type(type_name)):
+    if (type_name == '' || type_name == 'byte' || type_name == 'int' || type_name == 'bool' || type_name == 'num' || type_name == 'string' || type_name == 'file' || is_thread_pool_type(type_name) || is_future_type(type_name)):
         return ''
     if (type_name.ends_with('[]')):
         return ''
@@ -322,7 +322,7 @@ bool is_primitive_grid(string t):
 
 bool is_supported_call_array_type(string type_name):
     string normalized_type = normalize_llvm_type_name(type_name)
-    return normalized_type == 'num[]' || normalized_type == 'int[]' || normalized_type == 'bool[]' || normalized_type == 'string[]' || is_primitive_grid(normalized_type)
+    return normalized_type == 'byte[]' || normalized_type == 'num[]' || normalized_type == 'int[]' || normalized_type == 'bool[]' || normalized_type == 'string[]' || is_primitive_grid(normalized_type)
 
 bool is_supported_call_array_context_type(string type_name):
     string normalized_type = normalize_llvm_type_name(type_name)
@@ -570,7 +570,7 @@ bool is_checked_record_field_assignment_type(string[] record_names, string type_
     type_name = normalize_llvm_type_name(type_name)
     if (type_name == 'int' || type_name == 'bool' || type_name == 'num' || type_name == 'string'):
         return true
-    if (type_name == 'num[]' || type_name == 'int[]' || type_name == 'bool[]' || type_name == 'string[]' || type_name == 'int[][]' || type_name == 'bool[][]' || type_name == 'string[][]'):
+    if (type_name == 'byte[]' || type_name == 'num[]' || type_name == 'int[]' || type_name == 'bool[]' || type_name == 'string[]' || type_name == 'int[][]' || type_name == 'bool[][]' || type_name == 'string[][]'):
         return true
     if (type_name.starts_with('map<') && type_name.ends_with('>')):
         return true
@@ -1918,12 +1918,12 @@ bool ownership_is_owned_mode(string ownership_mode):
 
 private bool is_array_copy_type(string type_name, string[] record_names):
     type_name = normalize_llvm_type_name(type_name)
-    if (type_name == 'num[]' || type_name == 'int[]' || type_name == 'bool[]' || type_name == 'string[]' || type_name == 'int[][]' || is_packed_grid(type_name) || type_name == 'string[][]'):
+    if (type_name == 'byte[]' || type_name == 'num[]' || type_name == 'int[]' || type_name == 'bool[]' || type_name == 'string[]' || type_name == 'int[][]' || is_packed_grid(type_name) || type_name == 'string[][]'):
         return true
     return type_name.ends_with('[]') && record_type_exists(record_names, record_array_leaf(type_name))
 
 string refine_ownership_mode(LinearInstruction op, string result_type):
-    if (result_type == 'int' || result_type == 'bool' || result_type == 'num'):
+    if (result_type == 'byte' || result_type == 'int' || result_type == 'bool' || result_type == 'num'):
         return 'plain'
     if (op.detail == 'identifier' || op.detail == 'field' || op.detail == 'index' || op.detail == 'target-index' || op.detail == 'assign-index-key'):
         if (is_managed_ir_type(result_type)):
@@ -2217,22 +2217,29 @@ private void validate_record_comparator_parameters(LinearInstruction op, string 
             string location = value_diagnostic_location(current, prior, op.args[1])
             throw diagnostic_at(location, method_name + ' comparator parameter ' + (i + 1).to_string() + ' requires ' + comparator_type_display(record_type) + '; got ' + comparator_type_display(actual))
 
-private string num_array_result(LinearInstruction op, string[] temps):
+private string scalar_array_result(string item, LinearInstruction op, string[] temps):
     string name = op.args[0]
     string result = ''
     int arity = 2
-    if (name == 'sum' || name == 'product' || name == 'last' || name == 'pop'):
-        result = 'num'
+    if (item == 'byte' && name == 'extend'):
+        result = 'void'
+        arity = 3
+    else if (item == 'byte' && (name == 'sort' || name == 'product' || name == 'insert' || name == 'remove_at' || name == 'fill')):
+        return ''
+    else if (item == 'byte' && name == 'sum'):
+        result = 'int'
+    else if (name == 'sum' || name == 'product' || name == 'last' || name == 'pop'):
+        result = item
     else if (name == 'length'):
         result = 'int'
     else if (name == 'is_empty'):
         result = 'bool'
     else if (name == 'copy'):
-        result = 'num[]'
+        result = item + '[]'
     else if (name == 'clear' || name == 'reverse'):
         result = 'void'
     else if (name == 'sort'):
-        result = 'num[]'
+        result = item + '[]'
         if (op.args.length() == 3):
             arity = 3
     else if (name == 'insert'):
@@ -2246,17 +2253,19 @@ private string num_array_result(LinearInstruction op, string[] temps):
         if (name == 'contains'):
             result = 'bool'
         if (name == 'remove_at'):
-            result = 'num'
+            result = item
     else:
         return ''
     if (op.args.length() != arity):
-        throw 'invalid argument count for num[] ' + name
+        throw 'invalid argument count for ' + item + '[] ' + name
     if (name != 'sort'):
         for (int i = 2; i < arity; i++):
             string actual = normalize_llvm_type_name(lookup_temp_type_slot(temps, op.args[i]))
-            string expected = (i == 2 && (name == 'insert' || name == 'remove_at')) ? 'int' : 'num'
+            string expected = (i == 2 && (name == 'insert' || name == 'remove_at')) ? 'int' : item
+            if (name == 'extend'):
+                expected = 'byte[]'
             if (actual != expected):
-                throw 'num[] ' + name + ' requires ' + expected + '; got ' + actual
+                throw item + '[] ' + name + ' requires ' + expected + '; got ' + actual
     return result
 
 private LinearInstruction refine_value_instruction(LinearInstruction op, BindingIR[] bindings, FunctionSigIR[] functions, RecordFieldIR[] record_fields, map<string, string> field_types, string[] record_names, EnumTypeIR[] enum_types, string[] temp_types, LinearInstruction[] current, LinearInstruction[] prior):
@@ -2271,15 +2280,33 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             if (normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1])) != 'string'):
                 throw operation + ' requires a string path'
             if (reading):
-                return LinearInstruction('value', op.lhs, 'int[]', 'owned', 'call', ['bytes.read', op.args[1]])
-            if (normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2])) != 'int[]'):
-                throw 'write_bytes requires int[] data'
+                return LinearInstruction('value', op.lhs, 'byte[]', 'owned', 'call', ['bytes.read', op.args[1]])
+            string data_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
+            if (data_type != 'int[]' && data_type != 'byte[]'):
+                throw 'write_bytes requires int[] or byte[] data'
             return LinearInstruction('value', op.lhs, 'void', 'plain', 'call', ['bytes.write', op.args[1], op.args[2]])
     if (op.args.length() >= 2 && (op.detail == 'call' || op.detail == 'method-call' || op.detail == 'method-call-lambda')):
-        if (op.detail != 'method-call-lambda' && normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1])) == 'num[]' && !has_matching_ufcs_signature(op, op.args[0], functions, enum_types, temp_types) && !record_type_exists(record_names, op.args[0])):
-            string result = num_array_result(op, temp_types)
+        string scalar_source = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
+        string conversion = op.args[0]
+        if ((conversion == 'to_byte' || conversion == 'to_bytes' || conversion == 'to_ints' || (conversion == 'to_int' && scalar_source == 'byte')) && lookup_function_return_type(functions, conversion) == 'unknown' && !record_type_exists(record_names, conversion)):
+            string source = 'int'
+            string target = 'byte'
+            if (conversion == 'to_bytes'):
+                source = 'int[]'
+                target = 'byte[]'
+            else if (conversion == 'to_ints'):
+                source = 'byte[]'
+                target = 'int[]'
+            else if (conversion == 'to_int'):
+                source = 'byte'
+                target = 'int'
+            if (op.args.length() != 2 || scalar_source != source):
+                throw conversion + ' requires ' + source
+            return LinearInstruction('value', op.lhs, target, target.ends_with('[]') ? 'owned' : 'plain', 'call', ['bytes.' + conversion, op.args[1]])
+        if (op.detail != 'method-call-lambda' && (scalar_source == 'num[]' || scalar_source == 'byte[]') && !has_matching_ufcs_signature(op, op.args[0], functions, enum_types, temp_types) && !record_type_exists(record_names, op.args[0])):
+            string result = scalar_array_result(array_item_type(scalar_source), op, temp_types)
             if (result != ''):
-                string mode = result == 'num[]' ? 'owned' : 'plain'
+                string mode = result.ends_with('[]') ? 'owned' : 'plain'
                 if (op.args[0] == 'sort'):
                     LinearInstruction receiver = lookup_instruction_pair(current, prior, op.args[1])
                     if (!ownership_is_owned_mode(receiver.ownership_mode)):
@@ -3576,7 +3603,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
         if (base_type.ends_with('[]')):
             slice_record_name = record_name_from_type(array_item_type(base_type))
         bool is_record_array = slice_record_name != '' && record_type_exists(record_names, slice_record_name)
-        if (base_type == 'num[]' || base_type == 'string' || base_type == 'string[]' || base_type == 'int[]' || base_type == 'bool[]' || base_type == 'int[][]' || is_packed_grid(base_type) || base_type == 'string[][]' || is_record_array):
+        if (base_type == 'byte[]' || base_type == 'num[]' || base_type == 'string' || base_type == 'string[]' || base_type == 'int[]' || base_type == 'bool[]' || base_type == 'int[][]' || is_packed_grid(base_type) || base_type == 'string[][]' || is_record_array):
             int bound_index = 1
             while (bound_index < op.args.length()):
                 string bound_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[bound_index]))
@@ -3589,7 +3616,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             return refined_value_op(op, 'string[]', 'owned')
         if (base_type == 'int[]'):
             return refined_value_op(op, 'int[]', 'owned')
-        if (base_type == 'num[]' || base_type == 'bool[]' || base_type == 'num[][]'):
+        if (base_type == 'byte[]' || base_type == 'num[]' || base_type == 'bool[]' || base_type == 'num[][]'):
             return refined_value_op(op, base_type, 'owned')
         if (base_type == 'int[][]'):
             return refined_value_op(op, 'int[][]', 'owned')
@@ -3671,6 +3698,8 @@ private void validate_native_array_binding_type(string binding_name, string expe
     string actual = normalize_enum_type_name(normalize_llvm_type_name(actual_type), enum_types)
     if (expected == '' || expected == 'unknown' || actual == '' || actual == 'unknown' || is_untyped_array_shape(actual)):
         return
+    if (expected != actual && (expected == 'byte' || actual == 'byte' || (actual == 'byte[]' && !expected.ends_with('[]')))):
+        throw diagnostic_at(location, 'binding ' + ir_source_binding_name(binding_name) + ' requires ' + expected + '; got ' + actual)
     # Scalar destinations retain their existing scalar-binding diagnostics.
     if (expected == 'int' || expected == 'bool' || expected == 'num' || expected == 'string'):
         return
@@ -3924,6 +3953,10 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                     RefineInstructionsResult resolved = contextualize_call_array_literal(block_refined, temp_types, op.args[2], item)
                     block_refined = resolved.instructions
                     temp_types = resolved.temp_types
+            if (name == 'to_bytes' && op.args.length() == 2 && lookup_temp_type_slot(temp_types, op.args[1]) == '[]' && lookup_function_return_type(functions, name) == 'unknown' && !record_type_exists(record_names, name)):
+                RefineInstructionsResult empty_bytes = contextualize_call_array_literal(block_refined, temp_types, op.args[1], 'int[]')
+                block_refined = empty_bytes.instructions
+                temp_types = empty_bytes.temp_types
             if (name == 'create_prio_q' && op.args.length() == 3 && is_untyped_array_shape(lookup_temp_type_slot(temp_types, op.args[1])) && lookup_function_return_type(functions, name) == 'unknown'):
                 LinearInstruction comparator = lookup_instruction(block_refined, op.args[2])
                 if (comparator.detail == 'identifier'):
@@ -4020,7 +4053,7 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                                 array_type = right_type
                                 if (is_untyped_array_shape(right_type)):
                                     array_type = left_type.length() >= right_type.length() ? 'int' + left_type : 'int' + right_type
-                            if (array_type == 'num[]' || array_type == 'int[]' || array_type == 'int[][]'):
+                            if (array_type == 'byte[]' || array_type == 'num[]' || array_type == 'int[]' || array_type == 'int[][]'):
                                 RefineInstructionsResult left = contextualize_call_array_literal(block_refined, temp_types, op.args[1], array_type)
                                 RefineInstructionsResult right = contextualize_call_array_literal(left.instructions, left.temp_types, op.args[2], array_type)
                                 block_refined = right.instructions
@@ -4028,7 +4061,7 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                                 left_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
                                 right_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
                         if (left_type != 'unknown' && right_type != 'unknown'):
-                            if (!equality || left_type != right_type || (left_type != 'num[]' && left_type != 'int[]' && left_type != 'int[][]')):
+                            if (!equality || left_type != right_type || (left_type != 'byte[]' && left_type != 'num[]' && left_type != 'int[]' && left_type != 'int[][]')):
                                 string location = value_diagnostic_location(block_refined, prior_instructions, op.args[1])
                                 if (location == ''):
                                     location = value_diagnostic_location(block_refined, prior_instructions, op.args[2])
@@ -4038,7 +4071,7 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                     block_refined = contextual_key.instructions
                     temp_types = contextual_key.temp_types
                     string set_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[2]))
-                    if (set_type == 'num[]' || is_primitive_grid(set_type) || is_native_record_array_query_type(set_type)):
+                    if (set_type == 'byte[]' || set_type == 'num[]' || is_primitive_grid(set_type) || is_native_record_array_query_type(set_type)):
                         if (set_type.ends_with('[][]') && lookup_temp_type_slot(temp_types, op.args[1]) == '[]'):
                             RefineInstructionsResult needle = contextualize_call_array_literal(block_refined, temp_types, op.args[1], array_item_type(set_type))
                             block_refined = needle.instructions
@@ -4296,6 +4329,8 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                             throw diagnostic_at(value_diagnostic_location(block_refined, prior_instructions, current.args[0]), 'record field assignment requires ' + field_type + '; got ' + actual_type)
         if ((current.kind == 'assign_index' || current.kind == 'assign_index_add') && current.args.length() >= 3):
             string base_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, current.args[0]))
+            if (base_type == 'byte[]' && (current.kind == 'assign_index_add' || normalize_llvm_type_name(lookup_temp_type_slot(temp_types, current.args[2])) != 'byte')):
+                throw diagnostic_at(current.detail, 'byte[] assignment requires byte')
             if (base_type == 'num[]' && normalize_llvm_type_name(lookup_temp_type_slot(temp_types, current.args[2])) != 'num'):
                 throw diagnostic_at(current.detail, 'num[] assignment requires num')
             if (base_type == 'string'):
@@ -4349,6 +4384,8 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
                 string compound_value_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, current.args[2]))
                 if (compound_value_type != 'string' && compound_value_type != 'int'):
                     throw 'map string += requires string or int value; got ' + compound_value_type
+        if (current.kind == 'assign_local_add' && normalize_llvm_type_name(lookup_binding_type(bindings, current.detail)) == 'byte'):
+            throw 'byte arithmetic requires conversion to int'
         if (current.kind == 'assign_local'):
             string binding_type = lookup_binding_type(bindings, current.detail)
             if (!current.args.is_empty()):
@@ -4488,6 +4525,14 @@ ParsedFunction refine_function(ParsedFunction function_ir, BindingIR[] globals, 
         RefineInstructionsResult refined_result = refine_instructions(block.instructions, bindings, functions, record_fields, field_types, record_names, enum_types, prior_instructions, temp_types, regex_imported)
         BlockIR refined_block = BlockIR(block.label.substring(0), refined_result.instructions, clone_terminator_ir(block.terminator))
         temp_types = refined_result.temp_types
+        if (refined_block.terminator.kind == 'return' || refined_block.terminator.kind == 'return_owned'):
+            string returned_type = 'void'
+            if (!refined_block.terminator.args.is_empty()):
+                returned_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, refined_block.terminator.args[0]))
+            if (normalized_return_type == 'byte[]' && returned_type == '[]'):
+                returned_type = normalized_return_type
+            if (returned_type != normalized_return_type && (normalized_return_type == 'byte' || normalized_return_type == 'byte[]' || returned_type == 'byte' || returned_type == 'byte[]')):
+                throw function_ir.source_name + ' must return ' + normalized_return_type + '; got ' + returned_type
         if (!TUPLE_SHAPES.is_empty() && (refined_block.terminator.kind == 'return' || refined_block.terminator.kind == 'return_owned')):
             string returned = 'void'
             if (!refined_block.terminator.args.is_empty()):
