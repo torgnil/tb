@@ -10,7 +10,8 @@ empty.map:
   ret ptr %map
 allocate.tables:
   %len64 = sext i32 %len to i64
-  %key.bytes = mul i64 %len64, 8
+  %key.end = getelementptr __KEY_LLVM_TYPE__, ptr null, i64 %len64
+  %key.bytes = ptrtoint ptr %key.end to i64
   %keys = call ptr @tb_checked_alloc(i64 %key.bytes)
   %values.end = getelementptr __VALUE_LLVM_TYPE__, ptr null, i32 %len
   %value.bytes = ptrtoint ptr %values.end to i64
@@ -149,7 +150,8 @@ length.overflow:
 grow:
   %next.len = add i32 %len, 1
   %next.len64 = sext i32 %next.len to i64
-  %key.bytes = mul i64 %next.len64, 8
+  %key.end = getelementptr __KEY_LLVM_TYPE__, ptr null, i64 %next.len64
+  %key.bytes = ptrtoint ptr %key.end to i64
   %keys.new = call ptr @tb_checked_alloc(i64 %key.bytes)
   %values.end = getelementptr __VALUE_LLVM_TYPE__, ptr null, i32 %next.len
   %value.bytes = ptrtoint ptr %values.end to i64
@@ -159,7 +161,8 @@ grow:
   br i1 %has.items, label %copy.old, label %store.new
 copy.old:
   %len64 = sext i32 %len to i64
-  %old.key.bytes = mul i64 %len64, 8
+  %old.key.end = getelementptr __KEY_LLVM_TYPE__, ptr null, i64 %len64
+  %old.key.bytes = ptrtoint ptr %old.key.end to i64
   %old.values.end = getelementptr __VALUE_LLVM_TYPE__, ptr null, i32 %len
   %old.value.bytes = ptrtoint ptr %old.values.end to i64
   call void @llvm.memcpy.p0.p0.i64(ptr %keys.new, ptr %keys, i64 %old.key.bytes, i1 false)
@@ -226,7 +229,7 @@ done:
 define private ptr __MAP_KEYS_NAME__(ptr %map) {
 entry:
   %len = call i32 __MAP_LENGTH_NAME__(ptr %map)
-  %result = call ptr @tb_bootstrap_string_array_new(i32 %len)
+  %result = call ptr @tb_bootstrap___KEY_ARRAY___array_new(i32 %len)
   %keys.ptr = getelementptr inbounds __MAP_STRUCT__, ptr %map, i32 0, i32 1
   %keys = load ptr, ptr %keys.ptr
   br label %loop.cond
@@ -250,7 +253,7 @@ define private ptr __MAP_INT_KEYS_NAME__(ptr %map) {
 entry:
   %len = call i32 __MAP_LENGTH_NAME__(ptr %map)
   %result = call ptr @tb_bootstrap_int_array_new(i32 %len)
-  %keys.ptr = getelementptr inbounds __MAP_STRUCT__, ptr %map, i32 0, i32 1
+  %keys.ptr = getelementptr inbounds __MAP_STRUCT__, ptr %map, i32 0, i32 __INT_COLUMN__
   %keys = load ptr, ptr %keys.ptr
   br label %loop.cond
 loop.cond:
@@ -258,8 +261,8 @@ loop.cond:
   %keep.loop = icmp slt i32 %index, %len
   br i1 %keep.loop, label %loop.body, label %done
 loop.body:
-  %key.slot = getelementptr inbounds __KEY_LLVM_TYPE__, ptr %keys, i32 %index
-  %key.value = load __KEY_LLVM_TYPE__, ptr %key.slot
+  %key.slot = getelementptr inbounds i64, ptr %keys, i32 %index
+  %key.value = load i64, ptr %key.slot
   call void @tb_bootstrap_int_array_set(ptr %result, i32 %index, i64 %key.value)
   br label %loop.step
 loop.step:

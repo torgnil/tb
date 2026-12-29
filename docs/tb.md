@@ -167,6 +167,10 @@ import cycle is a compiler error.
     To change the stored set directly, use `graph.get_or_insert(id, {}).add(neighbor)`.
     For example, adding the same neighbor twice leaves one edge. Replacing
     `graph[id]` leaves any previously read sets unchanged.
+  - `map<bool, int>` and `map<num, int>` support counts keyed by boolean or
+    decimal values. Their `keys()` and `values()` arrays use insertion order.
+    Numerically equal keys such as `1.50` and `1.5` share a count, retaining
+    the first key's scale. Lookup and insertion scan the keys linearly.
   - Maps with declared record keys support `int`, `bool` and `string` values.
     Key fields can be integers,
     booleans, strings, or nested records of the same kinds. Equality and hashing use
@@ -176,7 +180,7 @@ import cycle is a compiler error.
     `Entry<Pos, string>[]` in insertion order. Replacing a value keeps its
     position and leaves earlier snapshots unchanged.
   - `counts.entries()` returns a snapshot of type `Entry<K, V>[]`. Both `Entry<K, V>` and `.entries()` are built in. Each record keeps its typed `key` and `value` together during sorting or reversal. For example, a `map<string, int[]>` produces `Entry<string, int[]>[]`. String and array keys follow insertion order. Integer keys follow `int_keys()` order.
-  - The native backend supports `int`, `string`, and `int[]` keys, plus direct `int[][]` keys with `bool`, `int`, `string`, `bool[]`, `int[]`, or `string[]` values. `map<int[], bool>`, `map<int[], int>`, `map<int[], string>`, `map<int[], bool[]>`, `map<int[], int[]>`, and `map<int[], string[]>` compare keys by length and ordered signed integer elements. `map<int[][], bool>`, `map<int[][], int>`, `map<int[][], string>`, `map<int[][], bool[]>`, `map<int[][], int[]>`, and `map<int[][], string[]>` compare keys by ordered deep integer contents. The map stores an independent snapshot of each inserted key; later changes to the source array or rows do not change the stored key. Duplicate keys replace the value and keep the first key's insertion position. Direct `int[]` key maps support indexing, membership, copying, and `keys()` snapshots; direct `int[][]` key maps support indexing, membership, and copying. `map<int[], bool>` stores primitive boolean values and `values()` returns an independent `bool[]` snapshot. `map<int[][], int>` returns an independent ordered `int[]` snapshot from `values()`, `map<int[][], int[]>` returns an ordered independent `int[][]` snapshot, `map<int[][], string[]>` returns an ordered independent `string[][]` snapshot, and `map<int[][], bool[]>` returns an ordered independent `bool[][]` snapshot. `map<int[], string>` and `map<int[][], string>` retain managed borrowed strings, copy unmanaged borrowed text, and transfer owned string temporaries; replacement prepares the new value before releasing the previous one. `map<int[], bool[]>`, `map<int[], int[]>`, `map<int[], string[]>`, `map<int[][], int[]>`, and `map<int[][], string[]>` copy borrowed rows when stored, transfer owned rows, and return an owned independent row snapshot on indexed reads. A missing array-valued read returns a new empty owned row; changing that array does not insert a key, so use `contains` to distinguish a missing key. A missing direct string read returns the existing null string value; use `contains` to distinguish a missing key from a stored empty string. Indexed `+=` on direct array-key string-valued maps accepts a string or integer right-hand side and treats a missing value as empty text. Its old value is retained before the right-hand side runs, so that side may safely replace the same entry. A bare empty `[]` used directly as a key in indexing, membership, `contains`, or a typed map literal receives the appropriate `int[]` or `int[][]` key type in the matching direct map context. `keys()` returns an owned `int[][]` snapshot for `int[]` keys; it is not supported for `int[][]` keys because the language cannot represent the required `int[][][]` result. `values()` returns ordered snapshots for `map<int[], int[]>` and `map<int[][], int[]>` (`int[][]`), `map<int[], bool[]>` and `map<int[][], bool[]>` (`bool[][]`), `map<int[], string[]>` and `map<int[][], string[]>` (`string[][]`); every row is an independent copy. The `bool[][]` result supports local and global bindings or function return, length and `is_empty` queries, row indexing and boolean indexing/assignment. Function parameters borrow the grid: mutations affect the caller, callees do not free the parameter, and returning a parameter creates an independent deep snapshot. Owned temporary arguments are released after a normal helper call. Record fields are supported. These array-key map forms are supported as direct bindings, globals, function types, or record fields. Some nested combinations are accepted by existing generic map handling, but arbitrary nesting is not guaranteed; thread-pool transfer remains unsupported. Global maps follow process-lifetime retention, including replacement.
+  - The native backend also supports `int`, `string`, and `int[]` keys, plus direct `int[][]` keys with `bool`, `int`, `string`, `bool[]`, `int[]`, or `string[]` values. `map<int[], bool>`, `map<int[], int>`, `map<int[], string>`, `map<int[], bool[]>`, `map<int[], int[]>`, and `map<int[], string[]>` compare keys by length and ordered signed integer elements. `map<int[][], bool>`, `map<int[][], int>`, `map<int[][], string>`, `map<int[][], bool[]>`, `map<int[][], int[]>`, and `map<int[][], string[]>` compare keys by ordered deep integer contents. The map stores an independent snapshot of each inserted key; later changes to the source array or rows do not change the stored key. Duplicate keys replace the value and keep the first key's insertion position. Direct `int[]` key maps support indexing, membership, copying, and `keys()` snapshots; direct `int[][]` key maps support indexing, membership, and copying. `map<int[], bool>` stores primitive boolean values and `values()` returns an independent `bool[]` snapshot. `map<int[][], int>` returns an independent ordered `int[]` snapshot from `values()`, `map<int[][], int[]>` returns an ordered independent `int[][]` snapshot, `map<int[][], string[]>` returns an ordered independent `string[][]` snapshot, and `map<int[][], bool[]>` returns an ordered independent `bool[][]` snapshot. `map<int[], string>` and `map<int[][], string>` retain managed borrowed strings, copy unmanaged borrowed text, and transfer owned string temporaries; replacement prepares the new value before releasing the previous one. `map<int[], bool[]>`, `map<int[], int[]>`, `map<int[], string[]>`, `map<int[][], int[]>`, and `map<int[][], string[]>` copy borrowed rows when stored, transfer owned rows, and return an owned independent row snapshot on indexed reads. A missing array-valued read returns a new empty owned row; changing that array does not insert a key, so use `contains` to distinguish a missing key. A missing direct string read returns the existing null string value; use `contains` to distinguish a missing key from a stored empty string. Indexed `+=` on direct array-key string-valued maps accepts a string or integer right-hand side and treats a missing value as empty text. Its old value is retained before the right-hand side runs, so that side may safely replace the same entry. A bare empty `[]` used directly as a key in indexing, membership, `contains`, or a typed map literal receives the appropriate `int[]` or `int[][]` key type in the matching direct map context. `keys()` returns an owned `int[][]` snapshot for `int[]` keys; it is not supported for `int[][]` keys because the language cannot represent the required `int[][][]` result. `values()` returns ordered snapshots for `map<int[], int[]>` and `map<int[][], int[]>` (`int[][]`), `map<int[], bool[]>` and `map<int[][], bool[]>` (`bool[][]`), `map<int[], string[]>` and `map<int[][], string[]>` (`string[][]`); every row is an independent copy. The `bool[][]` result supports local and global bindings or function return, length and `is_empty` queries, row indexing and boolean indexing/assignment. Function parameters borrow the grid: mutations affect the caller, callees do not free the parameter, and returning a parameter creates an independent deep snapshot. Owned temporary arguments are released after a normal helper call. Record fields are supported. These array-key map forms are supported as direct bindings, globals, function types, or record fields. Some nested combinations are accepted by existing generic map handling, but arbitrary nesting is not guaranteed; thread-pool transfer remains unsupported. Global maps follow process-lifetime retention, including replacement.
   - A scalar integer-backed enum used as a map key or value has the same `int` representation as an ordinary integer, so enum maps interoperate with maps that use the equivalent `int` type. One- and two-dimensional integer-backed enum arrays are supported as map values using the existing `int[]` and `int[][]` representations. One-dimensional enum arrays can also be keys in the direct `map<Opcode[], bool>`, `map<Opcode[], int>`, `map<Opcode[], string>`, `map<Opcode[], bool[]>`, `map<Opcode[], int[]>`, and `map<Opcode[], string[]>` forms. Two-dimensional enum arrays can be keys in direct `map<Opcode[][], bool>`, `map<Opcode[][], int>`, `map<Opcode[][], string>`, `map<Opcode[][], bool[]>`, `map<Opcode[][], int[]>`, and `map<Opcode[][], string[]>` forms; `map<int[][], bool>`, `map<int[][], int>`, `map<int[][], string>`, `map<int[][], bool[]>`, `map<int[][], int[]>`, `map<int[][], string[]>`, `map<Opcode[][], bool>`, `map<Opcode[][], int>`, `map<Opcode[][], string>`, `map<Opcode[][], bool[]>`, `map<Opcode[][], int[]>`, and `map<Opcode[][], string[]>` keys use deep content equality and snapshot the outer array and each non-null row when stored, so later source mutation does not change a key. Null rows compare equal only to null rows and differ from empty rows. Integer and enum array keys with equal contents address the same entry. Other value types, nested maps, and deeper-rank array keys remain unsupported. These rules apply to local and global bindings, function parameters and results, and direct record fields. Map subscript reads and writes require the key expression to match `K`; assignments require the stored expression to match `V`. A bare empty `[]` assigned to an array-valued map value receives the array type from the target, including integer-backed enum arrays. A bare empty `{}` assigned to a map value receives that map type from the target. Empty rows inside a map literal receive the appropriate array type, including normalized `int[]` rows inside a `Code[][]` value, when the literal initializes or reassigns a typed map, initializes or replaces a matching record map field, or is returned directly from a function declared to return the corresponding map type. This applies to local and global declarations, including const maps. Const string and integer keys and const stored values use their underlying types for matching. Const maps support reads but cannot be mutated.
   - Native array bindings require matching known types when initialized or reassigned, including mutable parameters and globals. Top-level `const` is ignored for matching, integer-backed enum arrays use their integer representation, and supported empty array literals receive their existing context. Unknown types remain deferred. For example, an `int[]` binding cannot take a `bool[]` value.
 - A known map used to initialize or reassign a map binding must have the same complete normalized type, including key, value, nested container, array rank, and declared record identity. A top-level `const` qualifier is ignored. This applies to local and global bindings and mutable parameters; an unknown type remains deferred. Empty maps and supported empty map-literal rows first receive their existing target context, then undergo the same type check. For example, `map<int, int> numbers = source;` rejects a known `map<int, string>` source.
@@ -1071,7 +1075,8 @@ a pool whose workers are all blocked on tasks queued to it.
     than two items produce an empty array.
   - These methods leave the input unchanged. Slices use the ownership
     rules below. Each window or chunk has its own storage, including when
-    windows overlap. Pairs use ordinary tuple value semantics.
+    windows overlap. Decimal windows and chunks have type `num[][]` and
+    preserve each element's scale. Pairs use ordinary tuple value semantics.
 
   ```tb
   int[] values = [1, 2, 3]
@@ -1154,9 +1159,10 @@ a pool whose workers are all blocked on tasks queued to it.
   `any` stops at the first true result. An empty array yields true for `all`
   and false for `any` without calling the predicate.
 - `values.count(predicate)` returns the number of items for which the
-  predicate returns `true`. `values.sum_by(f)` adds the `int` returned by
-  `f` for each item using ordinary integer addition. Both return `0` for
-  empty inputs. They accept the same array and grid receivers, callback
+  predicate returns `true`. `values.sum_by(f)` adds the integer or decimal
+  returned by `f` for each item. A decimal selector may capture decimal
+  values. Its result is a `num`, including `0.0` for an empty input.
+  Integer sums and counts return `0` for an empty input. They accept the same array and grid receivers, callback
   forms and scalar captures as `all` and `any`. Each visits the items once
   in order without building a filtered or mapped array. If the callback
   throws, iteration stops and the exception propagates.
@@ -1168,7 +1174,7 @@ a pool whose workers are all blocked on tasks queued to it.
   ```
 
 - Runtime arrays are heap-backed when mutation or runtime flow requires it. Helpers: `push`, `pop`, `insert`, `remove_at`, `clear`, `sort`, `map`, `filter`, and `flat_map`.
-- `destination.extend(source)` appends the elements of a matching array in order and returns `void`. The statement `destination += source` performs the same mutation. A self-extension appends the original elements once. Appended managed elements follow the same ownership rules as `push()`.
+- `destination.extend(source)` or `extend(destination, source)` appends the elements of a matching array in order and returns `void`. The statement `destination += source` performs the same mutation. A self-extension appends the original elements once. Appended managed elements follow the same ownership rules as `push()`.
   - For `int[]`, `bool[]`, `string[]`, record arrays and the three grid types
     (`int[][]`, `bool[][]`, `string[][]`), both forms check the combined length
     before appending. If the result would exceed 2,147,483,647 elements, the runtime aborts.
@@ -1849,17 +1855,22 @@ Array helpers
 - `print(records)` displays records with their field names in declaration order. Fields use the same formatting recursively, including arrays and other records. For example, an array containing `Entry('x', 2)` prints `[Entry(key='x', value=2)]`.
 - `items.distinct()` returns an independent array of the first occurrence of
   each value, in input order. It accepts `int[]`, `num[]`, `bool[]` and
-  `string[]`, including const arrays. Strings compare case-sensitively.
+  `string[]`, including const arrays. Records with supported map-key fields
+  also work. For records, all fields participate in equality and the first
+  matching record is copied into the result. Strings compare case-sensitively.
   Decimals compare by numeric value and retain the first occurrence's scale.
   For example, `[2.50, 2.5, 0.0].distinct()` returns `[2.50, 0.0]`.
   Empty inputs produce empty arrays.
 - `distinct`, `frequencies`, `group_by`, `sort_by`, `min_by` and `max_by` also
   accept the array as the first argument in a direct call. For example,
   `group_by(ids, n -> n % 2)` is equivalent to `ids.group_by(n -> n % 2)`.
-- For `int[]` and `string[]`, these methods return new collections and leave
+- The following methods return new collections and leave
   the input unchanged. Empty inputs produce empty results. Keys use ordinary
-  map equality (integer value or exact, case-sensitive string content).
+  map equality.
   - `items.frequencies()` returns a map from each item to its occurrence count.
+    The input may contain integers, strings, booleans, decimals or records
+    suitable for map keys. For example, `[true, false, true].frequencies()`
+    returns a `map<bool, int>` with counts 2 and 1.
   - `items.group_by(f)` also accepts `bool[]`, `num[]` and one-dimensional arrays
     of declared records. For example, `prices.group_by(x -> x.floor())`
     returns a `map<int, num[]>` and preserves each decimal's scale.
@@ -1932,12 +1943,20 @@ Array helpers
   - Use `num` elements for literals, indexed writes, `push`, `insert` and `fill`. Arrays support iteration, slices, `copy`, `length`, `is_empty`, `last`, `pop`, `remove_at`, `index_of`, `in`, `extend`, `+=`, `clear` and `reverse`.
   - `prices.sort()` orders values numerically in place and returns the sorted array. For example, `prices.copy().sort().last()` gets the largest price from a nonempty array without changing the original. A named comparator can take two `num` arguments and return an `int`.
   - `prices.sum()` and `prices.product()` use fixed-point arithmetic and return `num`. Empty arrays return `0` and `1` respectively.
-- `values.product()` multiplies the elements of an `int[]` and returns an `int`. An empty array returns `1`. Multiplication follows the ordinary `int` overflow behavior.
+- `values.product()` or `product(values)` multiplies the elements of an `int[]` and returns an `int`. An empty array returns `1`. Multiplication follows the ordinary `int` overflow behavior.
 - Direct calls to `reduce` and `sort` also accept inline two-parameter callbacks.
   For example, `reduce(values, a, b -> a + b)` folds the array and
   `sort(values, (a, b) -> b - a)` sorts integers in place in descending order.
-- `values.reduce(acc, item -> expression)` folds an `int[]`, `num[]`, `bool[]` or `string[]` from left to right. Both parameters and the expression result must have the element type. For example, on a `num[]` use `prices.reduce(a, b -> a + b)` or declare both parameters as `num`. The first element initializes the accumulator. A singleton returns its element without calling the lambda, and an empty array raises `reduce: empty array`. For example, `values.reduce(int a, int b -> a * b)` multiplies integers and `words.reduce(a, b -> a + '/' + b)` joins nonempty lists of strings.
+- `values.reduce(acc, item -> expression)` folds a one-dimensional array
+  of scalars or records from left to right. A named function works in
+  either form, such as `items.reduce(larger)` or `reduce(items, larger)`
+  for a function `Item larger(Item a, Item b)`. Both parameters and the expression result must have the element type. For example, on a `num[]` use `prices.reduce(a, b -> a + b)` or declare both parameters as `num`. The first element initializes the accumulator. A singleton returns its element without calling the lambda, and an empty array raises `reduce: empty array`. For example, `values.reduce(int a, int b -> a * b)` multiplies integers and `words.reduce(a, b -> a + '/' + b)` joins nonempty lists of strings.
 
+- On a two-dimensional array, `map`, `filter` and `flat_map` pass one row
+  at a time to the callback. For example, `grid.map(row -> row.length())`
+  returns the row lengths, `grid.filter(row -> !row.is_empty())` copies
+  the nonempty rows, and `grid.flat_map(row -> row)` flattens the grid
+  in row order. Use either a named function or a lambda.
 - `map`, `filter` and `flat_map` accept the array as the first argument in
   direct calls. For example, `map(filter(values, x -> x > 0), x -> x * 2)`
   is equivalent to `values.filter(x -> x > 0).map(x -> x * 2)`. The same

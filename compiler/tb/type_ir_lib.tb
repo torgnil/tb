@@ -190,6 +190,9 @@ string map_key_type(string type_name):
 bool is_native_int_key_map_type(string type_name):
     return normalize_llvm_type_name(type_name).starts_with('map<int, ')
 
+bool is_scalar_count_map(string type_name):
+    return type_name == 'map<bool, int>' || type_name == 'map<num, int>'
+
 bool is_record_key_map_type(string type_name):
     string normalized = normalize_llvm_type_name(type_name)
     if (!normalized.starts_with('map<')):
@@ -210,7 +213,7 @@ string map_foreach_snapshot_type(string type_name):
         return 'string[]'
     if (normalized.starts_with('map<int[], ')):
         return 'int[][]'
-    if (is_record_key_map_type(normalized)):
+    if (is_record_key_map_type(normalized) || is_scalar_count_map(normalized)):
         return map_key_type(normalized) + '[]'
     return ''
 
@@ -311,8 +314,11 @@ bool is_untyped_array_shape(string type_name):
         current += 2
     return current == type_name.length()
 
+bool is_packed_grid(string t):
+    return t == 'bool[][]' || t == 'num[][]'
+
 bool is_primitive_grid(string t):
-    return t == 'int[][]' || t == 'bool[][]' || t == 'string[][]'
+    return t == 'int[][]' || is_packed_grid(t) || t == 'string[][]'
 
 bool is_supported_call_array_type(string type_name):
     string normalized_type = normalize_llvm_type_name(type_name)
@@ -1723,13 +1729,13 @@ bool is_native_prio_q_query_type(string base_type):
 bool is_native_query_receiver_type(string method_name, string base_type):
     string normalized_type = normalize_llvm_type_name(base_type)
     if (method_name == 'length'):
-        if (normalized_type == 'string' || normalized_type == 'int[]' || normalized_type == 'bool[]' || normalized_type == 'string[]' || normalized_type == 'int[][]' || normalized_type == 'string[][]' || normalized_type == 'bool[][]'):
+        if (normalized_type == 'string' || normalized_type == 'int[]' || normalized_type == 'bool[]' || normalized_type == 'string[]' || normalized_type == 'int[][]' || normalized_type == 'string[][]' || is_packed_grid(normalized_type)):
             return true
         if (normalized_type.starts_with('map<') || is_native_set_query_type(normalized_type) || is_native_record_array_query_type(normalized_type) || is_native_prio_q_query_type(normalized_type) || normalized_type.starts_with('queue<')):
             return true
         return false
     if (method_name == 'is_empty'):
-        if (normalized_type == 'string' || normalized_type == 'int[]' || normalized_type == 'bool[]' || normalized_type == 'string[]' || normalized_type == 'int[][]' || normalized_type == 'string[][]' || normalized_type == 'bool[][]'):
+        if (normalized_type == 'string' || normalized_type == 'int[]' || normalized_type == 'bool[]' || normalized_type == 'string[]' || normalized_type == 'int[][]' || normalized_type == 'string[][]' || is_packed_grid(normalized_type)):
             return true
         if (normalized_type.starts_with('map<') || is_native_set_query_type(normalized_type) || is_native_record_array_query_type(normalized_type) || is_native_prio_q_query_type(normalized_type) || normalized_type.starts_with('queue<')):
             return true
@@ -1742,7 +1748,7 @@ bool is_native_query_receiver_type(string method_name, string base_type):
 
 private bool is_native_last_receiver_type(string receiver_type):
     string normalized_type = normalize_llvm_type_name(receiver_type)
-    return is_native_record_array_query_type(normalized_type) || normalized_type == 'string' || normalized_type == 'int[]' || normalized_type == 'bool[]' || normalized_type == 'string[]' || normalized_type == 'int[][]' || normalized_type == 'bool[][]' || normalized_type == 'string[][]'
+    return is_native_record_array_query_type(normalized_type) || normalized_type == 'string' || normalized_type == 'int[]' || normalized_type == 'bool[]' || normalized_type == 'string[]' || normalized_type == 'int[][]' || is_packed_grid(normalized_type) || normalized_type == 'string[][]'
 
 void validate_native_zero_argument_query_arity(LinearInstruction op, string method_name, string receiver_type):
     if (method_name == 'length' || method_name == 'is_empty' || method_name == 'hash'):
@@ -1803,12 +1809,12 @@ string infer_method_call_type(string method_name, string base_type, FunctionSigI
             throw 'keys() is not yet supported for maps with int[][] keys'
         if (key_type == 'int[]'):
             return 'int[][]'
-        if (is_record_key_map_type(base_type)):
+        if (is_record_key_map_type(base_type) || is_scalar_count_map(base_type)):
             return key_type + '[]'
         return 'string[]'
     if (method_name == 'values' && base_type.starts_with('map<')):
         string value_type = map_value_type(base_type)
-        if ((normalize_llvm_type_name(map_key_type(base_type)) == 'int[]' || normalize_llvm_type_name(map_key_type(base_type)) == 'int[][]') && normalize_llvm_type_name(value_type) == 'int') || is_record_key_int_map_type(base_type):
+        if ((normalize_llvm_type_name(map_key_type(base_type)) == 'int[]' || normalize_llvm_type_name(map_key_type(base_type)) == 'int[][]') && normalize_llvm_type_name(value_type) == 'int') || is_record_key_int_map_type(base_type) || is_scalar_count_map(base_type):
             return 'int[]'
         if (normalize_llvm_type_name(map_key_type(base_type)) == 'int[]' && normalize_llvm_type_name(value_type) == 'string'):
             return 'string[]'
@@ -1912,7 +1918,7 @@ bool ownership_is_owned_mode(string ownership_mode):
 
 private bool is_array_copy_type(string type_name, string[] record_names):
     type_name = normalize_llvm_type_name(type_name)
-    if (type_name == 'num[]' || type_name == 'int[]' || type_name == 'bool[]' || type_name == 'string[]' || type_name == 'int[][]' || type_name == 'bool[][]' || type_name == 'string[][]'):
+    if (type_name == 'num[]' || type_name == 'int[]' || type_name == 'bool[]' || type_name == 'string[]' || type_name == 'int[][]' || is_packed_grid(type_name) || type_name == 'string[][]'):
         return true
     return type_name.ends_with('[]') && record_type_exists(record_names, record_array_leaf(type_name))
 
@@ -2711,14 +2717,14 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
         if (op.args.length() != 1):
             throw 'callback snapshot copy expects one value'
         string snapshot = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[0]))
-        if (snapshot == 'bool[][]' || is_native_record_array_query_type(snapshot) || (snapshot.starts_with('set<') && record_type_exists(record_names, set_item_type(snapshot)))):
+        if (is_packed_grid(snapshot) || is_native_record_array_query_type(snapshot) || (snapshot.starts_with('set<') && record_type_exists(record_names, set_item_type(snapshot)))):
             return refined_value_op(op, snapshot, 'owned')
         throw 'invalid internal callback snapshot copy: ' + snapshot
     if (op.detail == 'indexed-row-snapshot-copy'):
         if (op.args.length() != 1):
             throw 'indexed row snapshot copy expects one value'
         string row_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[0]))
-        if (row_type != 'int[]' && row_type != 'bool[]' && row_type != 'string[]'):
+        if (row_type != 'int[]' && row_type != 'bool[]' && row_type != 'string[]' && row_type != 'num[]'):
             throw 'invalid internal indexed row snapshot copy: ' + row_type
         return refined_value_op(op, row_type, 'owned')
     if (op.detail == 'call'):
@@ -2847,7 +2853,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             if (pop_type == 'string[]'):
                 result_type = 'string'
                 return refined_value_op(op, result_type, refine_ownership_mode(op, result_type))
-            if (is_native_record_array_query_type(pop_type) || pop_type == 'int[][]' || pop_type == 'bool[][]' || pop_type == 'string[][]'):
+            if (is_native_record_array_query_type(pop_type) || pop_type == 'int[][]' || is_packed_grid(pop_type) || pop_type == 'string[][]'):
                 result_type = array_item_type(pop_type)
                 return refined_value_op(op, result_type, 'owned')
             throw 'pop requires int[], bool[], string[], int[][], bool[][], string[][], Record[], Record[][], or prio_q<T>; got ' + pop_type
@@ -2855,7 +2861,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             if (op.args.length() != 3):
                 throw 'push requires an array and one value'
             string push_array_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[1]))
-            bool supported_push_array = push_array_type == 'int[]' || push_array_type == 'bool[]' || push_array_type == 'string[]' || push_array_type == 'int[][]' || push_array_type == 'bool[][]' || push_array_type == 'string[][]'
+            bool supported_push_array = push_array_type == 'int[]' || push_array_type == 'bool[]' || push_array_type == 'string[]' || push_array_type == 'int[][]' || is_packed_grid(push_array_type) || push_array_type == 'string[][]'
             if (!supported_push_array && push_array_type.ends_with('[]')):
                 string record_item_type = record_array_leaf(push_array_type)
                 if (record_type_exists(record_names, record_item_type)):
@@ -3180,7 +3186,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             return refined_value_op(op, 'bool', 'plain')
         if (method_name == 'pop'):
             string pop_type = normalize_llvm_type_name(base_type)
-            if ((is_native_record_array_query_type(pop_type) || pop_type == 'int[][]' || pop_type == 'bool[][]' || pop_type == 'string[][]') && lookup_function_return_type(functions, 'pop') == 'unknown'):
+            if ((is_native_record_array_query_type(pop_type) || pop_type == 'int[][]' || is_packed_grid(pop_type) || pop_type == 'string[][]') && lookup_function_return_type(functions, 'pop') == 'unknown'):
                 if (op.args.length() != 2):
                     throw 'pop requires exactly one array receiver'
                 return refined_value_op(op, array_item_type(pop_type), 'owned')
@@ -3570,7 +3576,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
         if (base_type.ends_with('[]')):
             slice_record_name = record_name_from_type(array_item_type(base_type))
         bool is_record_array = slice_record_name != '' && record_type_exists(record_names, slice_record_name)
-        if (base_type == 'num[]' || base_type == 'string' || base_type == 'string[]' || base_type == 'int[]' || base_type == 'bool[]' || base_type == 'int[][]' || base_type == 'bool[][]' || base_type == 'string[][]' || is_record_array):
+        if (base_type == 'num[]' || base_type == 'string' || base_type == 'string[]' || base_type == 'int[]' || base_type == 'bool[]' || base_type == 'int[][]' || is_packed_grid(base_type) || base_type == 'string[][]' || is_record_array):
             int bound_index = 1
             while (bound_index < op.args.length()):
                 string bound_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, op.args[bound_index]))
@@ -3583,7 +3589,7 @@ private LinearInstruction refine_value_instruction(LinearInstruction op, Binding
             return refined_value_op(op, 'string[]', 'owned')
         if (base_type == 'int[]'):
             return refined_value_op(op, 'int[]', 'owned')
-        if (base_type == 'num[]' || base_type == 'bool[]'):
+        if (base_type == 'num[]' || base_type == 'bool[]' || base_type == 'num[][]'):
             return refined_value_op(op, base_type, 'owned')
         if (base_type == 'int[][]'):
             return refined_value_op(op, 'int[][]', 'owned')
@@ -4303,7 +4309,7 @@ RefineInstructionsResult refine_instructions(LinearInstruction[] instructions, B
         if (current.kind == 'assign_index'):
             if (current.args.length() >= 3):
                 string base_type = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, current.args[0]))
-                if (base_type == 'int[][]' || base_type == 'string[][]' || (base_type.ends_with('[][]') && record_array_leaf(base_type) != '')):
+                if (is_primitive_grid(base_type) || (base_type.ends_with('[][]') && record_array_leaf(base_type) != '')):
                     string item_type = array_item_type(base_type)
                     string value_name = current.args[2]
                     if (lookup_temp_type_slot(temp_types, value_name) == '[]'):
@@ -4504,8 +4510,8 @@ ParsedFunction refine_function(ParsedFunction function_ir, BindingIR[] globals, 
             if (refined_block.terminator.args.length() == 1):
                 result = normalize_llvm_type_name(lookup_temp_type_slot(temp_types, refined_block.terminator.args[0]))
             if (function_ir.name.starts_with('__tb.predicate.sum_by.')):
-                if (result != 'int'):
-                    throw 'sum_by selector must return int; got ' + result
+                if (result != normalized_return_type):
+                    throw 'sum_by selector must return ' + normalized_return_type + '; got ' + result
             else if (result != 'bool'):
                 string operation = function_ir.name.starts_with('__tb.predicate.all.') ? 'all' : 'any'
                 if (function_ir.name.starts_with('__tb.predicate.count.')):

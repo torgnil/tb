@@ -276,6 +276,8 @@ string[] collect_submit_unavailable_names(Node node, string[] names):
     return names
 
 bool program_needs_callback_rewrite(Node node, bool include_submit, bool include_extend):
+    if ((node.kind == 'Call' || node.kind == 'MethodCall') && (node.value == 'reduce' || (node.kind == 'Call' && (node.value == 'extend' || node.value == 'product')))):
+        return true
     if (node.kind == 'Comprehension'):
         return true
     if (node.kind == 'Lambda' || node.kind == 'Lambda0' || node.kind == 'Lambda2'):
@@ -1300,6 +1302,9 @@ private bool flat_map_chunk_type(string type_name):
 private bool shared_flat_map_chunk(string type_name, Node[] declarations):
     return type_name == 'num[]' || (type_name.ends_with('[]') && const_record_name_exists(declarations, array_item_type(type_name)))
 
+private bool row_transform_source(string type_name, Node[] declarations):
+    return type_name.ends_with('[][]') && flat_map_array(array_item_type(type_name), declarations)
+
 private bool flat_map_array(string type_name, Node[] declarations):
     return flat_map_chunk_type(type_name) || shared_flat_map_chunk(type_name, declarations)
 
@@ -1582,12 +1587,12 @@ bool flat_map_scalar_captures(BindingIR[] captured):
             return false
     return true
 
-private SubmitLambdaRewrite rewrite_scalar_array_reduce(Node receiver, Node callback, Node[] generated, string[] names, int index):
+private SubmitLambdaRewrite rewrite_array_reduce(Node receiver, Node callback, Node[] generated, string[] names, int index, Node[] records):
     BindingIR left = ir_parse_binding_decl(lambda2_left_binding(callback.value))
     BindingIR right = ir_parse_binding_decl(lambda2_right_binding(callback.value))
     string item = left.type_name
-    if (!(item == 'int' || item == 'num' || item == 'bool' || item == 'string')):
-        throw 'reduce requires an int[], num[], bool[] or string[] receiver'
+    if (!flat_map_array(item + '[]', records)):
+        throw 'reduce requires a scalar or record array'
     if (right.type_name != item || left.name == right.name):
         throw item + '[] reduce requires two distinct ' + item + ' parameters'
     if (callback.children.length() != 1 || callback.children[0].kind == 'Block'):
@@ -1625,7 +1630,7 @@ SubmitLambdaRewrite rewrite_array_map_expression(Node node, string[] used_names,
         current_names = rewritten_child.used_names
         current_index = rewritten_child.next_index
     if (node.kind == 'MethodCall' && node.value == 'reduce' && children.length() == 2 && children[1].kind == 'Lambda2'):
-        return rewrite_scalar_array_reduce(children[0], children[1], generated, current_names, current_index)
+        return rewrite_array_reduce(children[0], children[1], generated, current_names, current_index, records)
     Node rewritten = Node(node.kind, node.value, children)
     if (node.kind == 'MethodCall' && (node.value == 'map' || node.value == 'filter') && children.length() == 2 && children[1].kind == 'Identifier'):
         Node named_helper = named_int_array_callback_helper(functions, children[1].value, node.value)
@@ -1970,9 +1975,9 @@ private bool int_array_callback_managed_snapshot_type(string type_name):
     return int_array_callback_array_snapshot_type(type_name) || type_name == 'set<int>'
 
 private ArrayScalarCaptureResult int_array_scalar_captures(Node lambda_node, BindingIR[] bindings):
-    return collect_int_callback_captures(lambda_node, bindings, [], false)
+    return collect_int_callback_captures(lambda_node, bindings, [], false, false)
 
-private ArrayScalarCaptureResult collect_int_callback_captures(Node lambda_node, BindingIR[] bindings, Node[] declarations, bool transform):
+private ArrayScalarCaptureResult collect_int_callback_captures(Node lambda_node, BindingIR[] bindings, Node[] declarations, bool transform, bool decimals):
     if (lambda_node.kind != 'Lambda' || lambda_node.children.length() != 1):
         return ArrayScalarCaptureResult([], false)
     string[] locals = submit_lambda_local_names(lambda_node.children[0], [])
@@ -1987,7 +1992,7 @@ private ArrayScalarCaptureResult collect_int_callback_captures(Node lambda_node,
         string capture_type = binding.type_name
         if (capture_type.starts_with('const ')):
             capture_type = capture_type.substring(6)
-        if (!(capture_type == 'int' || capture_type == 'bool' || capture_type == 'string' || int_array_callback_managed_snapshot_type(capture_type) || (transform && int_transform_managed_type(capture_type, declarations)))):
+        if (!(capture_type == 'int' || capture_type == 'bool' || capture_type == 'string' || int_array_callback_managed_snapshot_type(capture_type) || (decimals && capture_type == 'num') || (transform && int_transform_managed_type(capture_type, declarations)))):
             return ArrayScalarCaptureResult([], false)
         captured.push(binding)
     return ArrayScalarCaptureResult(captured, true)
@@ -2050,7 +2055,7 @@ ArrayScalarCallbackRewrite int_array_scalar_callback_rewrite(Node node, BindingI
     bool legacy_map_form = node.value == 'map' && legacy_int_map_lambda(lambda_node)
     if (legacy_map_form && (is_parse_binding_call_lambda(lambda_node) || is_string_length_map_lambda(lambda_node) || is_edge_distance_map_lambda(lambda_node))):
         return ArrayScalarCallbackRewrite([], '', false)
-    ArrayScalarCaptureResult capture_result = collect_int_callback_captures(lambda_node, bindings, functions, true)
+    ArrayScalarCaptureResult capture_result = collect_int_callback_captures(lambda_node, bindings, functions, true, false)
     bool block_callback = lambda_node.children[0].kind == 'Block'
     if (!capture_result.complete):
         return ArrayScalarCallbackRewrite([], '', false)
@@ -2378,11 +2383,11 @@ private string collection_key_type(Node node, string source, Node[] functions):
         if (!source.ends_with('[]') || source == '[]'):
             throw node.value + ' requires a typed array'
     else if (node.value == 'distinct'):
-        if (source != 'int[]' && source != 'string[]' && source != 'num[]' && source != 'bool[]'):
-            throw 'distinct requires int[], num[], bool[] or string[]'
+        if (!flat_map_array(source, functions)):
+            throw 'distinct requires a scalar or record array'
     else if (source != 'int[]' && source != 'string[]'):
-        if (node.value != 'group_by'):
-            throw node.value + ' requires int[] or string[]'
+        if (node.value == 'frequencies' && !flat_map_array(source, functions)):
+            throw 'frequencies requires a scalar or record array'
         if (source != 'bool[]' && source != 'num[]' && (!source.ends_with('[]') || !const_record_name_exists(functions, array_item_type(source)))):
             throw 'group_by requires int[], bool[], num[], string[] or a record array'
     string item = array_item_type(source)
@@ -2933,7 +2938,13 @@ private string callback_expression_type(Node node, BindingIR[] bindings, Node[] 
             return 'int'
         if (node.value == 'parse'):
             return parse_text_pattern(node).result_type
+        if ((node.value == 'sum' || node.value == 'product') && receiver == 'num[]'):
+            return 'num'
+        if (node.value == 'sum' && (receiver == 'int[]' || receiver == 'bool[]')):
+            return 'int'
         if (array_aggregate_method(node.value)):
+            if (node.value == 'sum_by' && node.children.length() == 2 && receiver.ends_with('[]')):
+                return sum_selector_type(node.children[1], receiver, bindings, declarations)
             return 'int'
         if (collection_key_method(node.value)):
             if (receiver == '' || receiver == '?' || receiver == 'unknown'):
@@ -2961,6 +2972,8 @@ private string callback_expression_type(Node node, BindingIR[] bindings, Node[] 
                     return ''
             return pair_result_type(node, bindings, declarations) + '[]'
         if (node.value == 'entries'):
+            if (is_record_key_int_map_type(receiver)):
+                return specialized_record_name('Entry', [map_key_type(receiver), 'int']) + '[]'
             for (Node decl : declarations):
                 if (decl.kind == 'Function' && decl.value.contains(' __tb_entries_')):
                     BindingIR source = ir_parse_binding_decl(decl.children[0].value)
@@ -2981,18 +2994,18 @@ private string callback_expression_type(Node node, BindingIR[] bindings, Node[] 
                 BindingIR[] inner = const_copy_bindings(bindings)
                 inner.push(BindingIR(receiver.substring(0, receiver.length() - 2), param.name))
                 if (node.value == 'flat_map' && cb.children[0].kind == 'Block'):
-                    if (receiver == 'num[]' || receiver == 'bool[]' || record_source):
+                    if (receiver == 'num[]' || receiver == 'bool[]' || record_source || row_transform_source(receiver, declarations)):
                         return flat_map_block_result(receiver, cb.children[0], inner, declarations)
                     return shared_map_return_hint(cb.children[0].children, inner, declarations, true)
                 if (node.value == 'map' && cb.children[0].kind == 'Block'):
-                    if (receiver == 'num[]' || receiver == 'bool[]' || record_source):
+                    if (receiver == 'num[]' || receiver == 'bool[]' || record_source || row_transform_source(receiver, declarations)):
                         return transform_block_result(receiver, cb.children[0].children, inner, declarations, '', false, false) + '[]'
                     if (receiver == 'int[]' || receiver == 'string[]'):
                         string hint = shared_map_return_hint(cb.children[0].children, inner, declarations, false)
                         if (hint != ''):
                             return hint + '[]'
                 if (node.value == 'flat_map' && cb.children[0].kind == 'Array' && cb.children[0].children.is_empty()):
-                    return receiver
+                    return receiver.ends_with('[][]') ? array_item_type(receiver) : receiver
                 string result = callback_expression_type(cb.children[0], inner, declarations)
                 if (result != '' && result != 'unknown' && node.value == 'map'):
                     return result + '[]'
@@ -3096,7 +3109,9 @@ private Node named_array_scan_callback(Node helper, string operation, string ite
 
 private string flat_map_block_result(string receiver, Node block, BindingIR[] scope, Node[] functions):
     string chunk = transform_block_result(receiver, block.children, scope, functions, '__tb_flat_map_empty_array__', false, true)
-    return chunk == '__tb_flat_map_empty_array__' ? receiver : chunk
+    if (chunk == '__tb_flat_map_empty_array__'):
+        return receiver.ends_with('[][]') ? array_item_type(receiver) : receiver
+    return chunk
 
 # Infer the generated callback signature before lowering the enclosing array.
 private string transform_block_result(string receiver, Node[] statements, BindingIR[] bindings, Node[] functions, string previous, bool in_loop, bool flatten):
@@ -3143,7 +3158,7 @@ private string transform_block_result(string receiver, Node[] statements, Bindin
 
 private SubmitScopedRewrite rewrite_array_transform(string receiver, Node node, Node source, Node[] generated, string[] names, int index, Node[] functions, BindingIR[] bindings):
     string item = array_item_type(receiver)
-    string tag = const_record_name_exists(functions, item) ? 'record' : item
+    string tag = item.ends_with('[]') ? 'row' : (const_record_name_exists(functions, item) ? 'record' : item)
     Node callback = node.children[1]
     if (callback.kind == 'Identifier'):
         Node selector = unique_array_callback(functions, callback.value, receiver + ' ' + node.value + ' callback')
@@ -3155,7 +3170,7 @@ private SubmitScopedRewrite rewrite_array_transform(string receiver, Node node, 
         throw node.value + ' on ' + receiver + ' requires a ' + item + ' parameter'
     Node expression = callback.children[0]
     bool flatten = node.value == 'flat_map'
-    if (flatten && expression.kind == 'Array'):
+    if ((flatten || receiver.ends_with('[][]')) && expression.kind == 'Array'):
         # A typed return gives empty literals the same context as block chunks.
         expression = Node('Block', '', [Node('Return', '', [expression])])
     bool block = expression.kind == 'Block'
@@ -3208,7 +3223,7 @@ private SubmitScopedRewrite rewrite_array_transform(string receiver, Node node, 
         result = item
         value = Node('Identifier', parameter.name, [])
     else if (!(result == 'num' || result == 'int' || result == 'bool' || result == 'string')):
-        if (!const_record_name_exists(functions, result)):
+        if (!const_record_name_exists(functions, result) && !(receiver.ends_with('[][]') && flat_map_array(result, functions))):
             throw receiver + ' map requires a scalar or record result; got ' + result
 
     Node target = Node('Identifier', output, [])
@@ -3223,13 +3238,29 @@ private SubmitScopedRewrite rewrite_array_transform(string receiver, Node node, 
     generated.push(Node('Function', result + '[] ' + helper, body))
     return SubmitScopedRewrite(Node('Call', helper, args), generated, names, index + 1, bindings)
 
+private string sum_selector_type(Node callback, string source, BindingIR[] bindings, Node[] functions):
+    if (callback.kind == 'Identifier'):
+        Node helper = submit_lambda_helper(functions, callback.value)
+        if (helper.kind != '' && normalize_llvm_type_name(ir_parse_binding_decl(helper.value).type_name) == 'num'):
+            return 'num'
+    if (callback.kind == 'Lambda' && callback.children.length() == 1):
+        BindingIR[] scope = const_copy_bindings(bindings)
+        scope.push(BindingIR(array_item_type(source), ir_parse_binding_decl(callback.value).name))
+        Node expression = callback.children[0]
+        if (expression.kind == 'Block'):
+            if (shared_map_return_hint(expression.children, scope, functions, false) == 'num'):
+                return 'num'
+        else if (callback_expression_type(expression, scope, functions) == 'num'):
+            return 'num'
+    return 'int'
+
 private SubmitScopedRewrite rewrite_array_scan(Node node, Node[] generated, string[] names, int index, Node[] functions, BindingIR[] bindings):
     Node callback = node.children[1]
     string receiver_type = callback_expression_type(node.children[0], bindings, functions)
     if (!is_supported_call_array_context_type(receiver_type)):
         throw node.value + ' requires an array or grid receiver; got ' + receiver_type
     string item_type = array_item_type(receiver_type)
-    string result_type = node.value == 'sum_by' ? 'int' : 'bool'
+    string result_type = node.value == 'sum_by' ? sum_selector_type(callback, receiver_type, bindings, functions) : 'bool'
     string role = node.value == 'sum_by' ? ' selector' : ' predicate'
     bool named = callback.kind == 'Identifier'
     if (named):
@@ -3243,7 +3274,7 @@ private SubmitScopedRewrite rewrite_array_scan(Node node, Node[] generated, stri
     BindingIR parameter = ir_parse_binding_decl(callback.value)
     if (parameter.type_name != item_type && parameter.type_name != 'const ' + item_type):
         throw node.value + role + ' requires ' + item_type + ' parameter; got ' + parameter.type_name
-    ArrayScalarCaptureResult captures = int_array_scalar_captures(callback, bindings)
+    ArrayScalarCaptureResult captures = collect_int_callback_captures(callback, bindings, functions, false, node.value == 'sum_by')
     if (!captures.complete):
         throw node.value + role + ' requires visible scalar captures'
     string receiver_name = submit_capture_name(names, '__tb_predicate_source_', index)
@@ -3257,7 +3288,7 @@ private SubmitScopedRewrite rewrite_array_scan(Node node, Node[] generated, stri
         string capture_type = capture.type_name
         if (capture_type.starts_with('const ')):
             capture_type = capture_type.substring(6)
-        if (!(capture_type == 'int' || capture_type == 'bool' || capture_type == 'string')):
+        if (!(capture_type == 'int' || capture_type == 'bool' || capture_type == 'string' || (node.value == 'sum_by' && capture_type == 'num'))):
             throw node.value + role + ' requires scalar captures; got ' + capture_type
         body.push(Node('Param', 'const ' + capture_type + ' ' + capture.name, []))
         arguments.push(Node('Identifier', capture.name, []))
@@ -3295,10 +3326,12 @@ private SubmitScopedRewrite rewrite_array_scan(Node node, Node[] generated, stri
         if (node.value == 'count'):
             term = Node('Ternary', '', [condition, Node('Int', '1', []), Node('Int', '0', [])])
         Node add = Node('Assign', '+', [total, Node('Binary', '+', [total, term])])
-        body.push(Node('VarDecl', 'int ' + total_name, [Node('Int', '0', [])]))
+        string total_type = node.value == 'count' ? 'int' : result_type
+        Node zero = total_type == 'num' ? Node('Num', '0.0', []) : Node('Int', '0', [])
+        body.push(Node('VarDecl', total_type + ' ' + total_name, [zero]))
         body.push(Node('ForEach', callback.value, [Node('Identifier', receiver_name, []), add]))
         body.push(Node('Return', '', [total]))
-        generated.push(Node('Function', 'int ' + helper_name, body))
+        generated.push(Node('Function', total_type + ' ' + helper_name, body))
         return SubmitScopedRewrite(Node('Call', helper_name, arguments), generated, names, index + 1, bindings)
     bool require_all = node.value == 'all'
     if (require_all):
@@ -3472,21 +3505,44 @@ private SubmitScopedRewrite fuse_int_sum(Node mapped, string[] names, int index,
     return SubmitScopedRewrite(Node('Call', helper, [filtered.children[0]]), [fn], names, index + 1, bindings)
 
 SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, int next_index, Node[] functions, BindingIR[] bindings, bool include_submit, bool top_level_global_initializer):
-    if (node.kind == 'Call' && array_binary_method(node.value) && node.children.length() == 2 && node.children[1].kind == 'Lambda2' && submit_lambda_helper(functions, node.value).kind == ''):
+    if (node.kind == 'Call' && (node.value == 'extend' || node.value == 'product' || node.value == 'reduce') && !node.children.is_empty() && submit_lambda_helper(functions, node.value).kind == '' && !const_record_name_exists(functions, node.value)):
+        node = Node('MethodCall', node.value, node.children)
+    if (node.kind == 'Call' && node.value == 'sort' && node.children.length() == 2 && node.children[1].kind == 'Lambda2' && submit_lambda_helper(functions, node.value).kind == ''):
         node = Node('MethodCall', node.value, node.children)
     if (node.kind == 'Call' && (collection_key_method(node.value) || array_scan_method(node.value) || array_transform_method(node.value) || sequence_operation(node.value)) && submit_lambda_helper(functions, node.value).kind == ''):
         if (node.children.is_empty()):
             throw node.value + ' requires an array argument'
         node = Node('MethodCall', node.value, node.children)
+    # Preserve the fused grid lookup, which captures the surrounding grid.
+    if (node.kind == 'MethodCall' && node.value == 'sum' && node.children.length() == 1):
+        Node mapped = node.children[0]
+        if (mapped.kind == 'MethodCall' && mapped.value == 'map' && mapped.children.length() == 2 && mapped.children[1].kind == 'Lambda' && is_grid_eq_lambda(mapped.children[1])):
+            return SubmitScopedRewrite(node, [], used_names, next_index, bindings)
     if (node.kind == 'MethodCall' && node.value == 'sum' && node.children.length() == 1 && can_fuse_int_sum(node.children[0], bindings, functions)):
         return fuse_int_sum(node.children[0], used_names, next_index, bindings)
     if (node.kind == 'Comprehension'):
         return rewrite_comprehension(node, used_names, next_index, functions, bindings, include_submit)
     if (node.kind == 'MethodCall' && node.children.length() == 2):
         Node callback = node.children[1]
+        if (node.value == 'reduce' && callback.kind == 'Identifier' && const_lookup_binding(bindings, callback.value).name == ''):
+            Node reducer = unique_array_callback(functions, callback.value, 'reduce callback')
+            string source = callback_expression_type(node.children[0], bindings, functions)
+            if (reducer.kind != '' && flat_map_array(source, functions)):
+                string item = array_item_type(source)
+                int arity = 0
+                bool valid = normalize_llvm_type_name(ir_parse_binding_decl(reducer.value).type_name) == item
+                for (Node child : reducer.children):
+                    if (child.kind != 'Param'):
+                        break
+                    arity += 1
+                    valid = valid && normalize_llvm_type_name(ir_parse_binding_decl(child.value).type_name) == item
+                if (!valid || arity != 2):
+                    throw 'reduce callback ' + callback.value + ' must have signature ' + item + '(' + item + ', ' + item + ')'
+                Node call = Node('Call', callback.value, [Node('Identifier', 'left', []), Node('Identifier', 'right', [])])
+                node = Node('MethodCall', 'reduce', [node.children[0], Node('Lambda2', item + ' left | ' + item + ' right', [call])])
         if (node.value == 'flat_map' && callback.kind == 'Identifier' && const_lookup_binding(bindings, callback.value).name == ''):
             string receiver = callback_expression_type(node.children[0], bindings, functions)
-            if (flat_map_array(receiver, functions)):
+            if (flat_map_array(receiver, functions) || row_transform_source(receiver, functions)):
                 Node helper = unique_array_callback(functions, callback.value, 'flat_map callback')
                 if (helper.kind != ''):
                     string chunk = normalize_llvm_type_name(ir_parse_binding_decl(helper.value).type_name)
@@ -3594,7 +3650,7 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
     Node rewritten = Node(node.kind, node.value, rewritten_children)
     if (node.kind == 'MethodCall' && node.value == 'flat_map' && node.children.length() == 2 && node.children[1].kind == 'Lambda'):
         string receiver = callback_expression_type(node.children[0], bindings, functions)
-        bool shared = receiver == 'bool[]' || shared_flat_map_chunk(receiver, functions)
+        bool shared = receiver == 'bool[]' || shared_flat_map_chunk(receiver, functions) || row_transform_source(receiver, functions)
         if ((receiver == 'int[]' || receiver == 'string[]') && !is_edges_for_point_flat_map_lambda(node.children[1])):
             shared = shared_flat_map_chunk(callback_expression_type(node, bindings, functions), functions)
         if (shared):
@@ -3616,7 +3672,7 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
                 string output = callback_expression_type(node, bindings, functions)
                 bool_transform = output != 'int[]' && output != 'bool[]'
         bool named_string_filter = receiver == 'string[]' && node.value == 'filter' && transform.kind == 'Identifier'
-        if (receiver == 'num[]' || bool_transform || record_transform || use_shared_map || named_string_filter):
+        if (receiver == 'num[]' || bool_transform || record_transform || use_shared_map || named_string_filter || row_transform_source(receiver, functions)):
             if (transform.kind == 'Lambda' || (transform.kind == 'Identifier' && const_lookup_binding(bindings, transform.value).name == '' && submit_lambda_helper(functions, transform.value).kind != '')):
                 return rewrite_array_transform(receiver, node, rewritten_children[0], generated, current_names, current_index, functions, bindings)
     if (node.kind == 'MethodCall' && collection_key_method(node.value) && submit_lambda_helper(functions, node.value).kind == ''):
@@ -3641,6 +3697,13 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
             generated.push(extremum_helper(node.value, helper, source, key, callback))
         else:
             generated.push(grouping_helper(node, helper, source, key, callback))
+            # A record key may first become known here for an inferred frequencies map.
+            if (node.value == 'frequencies' && const_record_name_exists(functions, key) && submit_lambda_helper(functions, '__tb_entries_' + specialized_record_name('Entry', ['int', 'int'])).kind != ''):
+                string entry = specialized_record_name('Entry', [key, 'int'])
+                string entry_helper = '__tb_entries_' + entry
+                if (!current_names.contains(entry_helper) && submit_lambda_helper(functions, entry_helper).kind == ''):
+                    generated = append_nodes(generated, inferred_frequency_entries(key, entry, const_record_name_exists(functions, entry)))
+                    current_names = add_unique_name(current_names, entry_helper)
         return SubmitScopedRewrite(Node('Call', helper, [rewritten_children[0]]), generated, current_names, current_index + 1, bindings)
     if (node.kind == 'MethodCall' && node.value == 'parse' && submit_lambda_helper(functions, node.value).kind == ''):
         TextPattern pattern = parse_text_pattern(node)
@@ -8229,7 +8292,7 @@ ProgramIR lower_specialized_tokens_ir(Token[] tokens):
         if (token.kind == 'IDENTIFIER' && (follows_for || collection_key_method(token.value))):
             has_collection_method = true
         follows_for = token_is(token, 'KEYWORD', 'for')
-        if (token_is(token, 'SYMBOL', '+=') || (follows_dot && token_is(token, 'IDENTIFIER', 'extend'))):
+        if (token_is(token, 'SYMBOL', '+=') || token_is(token, 'IDENTIFIER', 'extend') || token_is(token, 'IDENTIFIER', 'reduce') || (!follows_dot && token_is(token, 'IDENTIFIER', 'product'))):
             has_extension = true
         if (token_is(token, 'IDENTIFIER', 'reduce') || token_is(token, 'IDENTIFIER', 'sort') || token_is(token, 'IDENTIFIER', 'create_prio_q')):
             has_binary_callback_identifier = true
