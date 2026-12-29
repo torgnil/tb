@@ -2962,10 +2962,11 @@ private string callback_expression_type(Node node, BindingIR[] bindings, Node[] 
         if ((node.value == 'map' || node.value == 'flat_map') && receiver.ends_with('[]') && node.children.length() == 2):
             Node cb = node.children[1]
             bool record_source = const_record_name_exists(declarations, array_item_type(receiver))
-            if (node.value == 'map' && cb.kind == 'Identifier'):
+            if (cb.kind == 'Identifier'):
                 Node selector = submit_lambda_helper(declarations, cb.value)
                 if (selector.kind != ''):
-                    return normalize_llvm_type_name(ir_parse_binding_decl(selector.value).type_name) + '[]'
+                    string chunk = normalize_llvm_type_name(ir_parse_binding_decl(selector.value).type_name)
+                    return node.value == 'map' ? chunk + '[]' : chunk
             if (cb.kind == 'Lambda'):
                 BindingIR param = ir_parse_binding_decl(cb.value)
                 BindingIR[] inner = const_copy_bindings(bindings)
@@ -3446,6 +3447,17 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
         return rewrite_comprehension(node, used_names, next_index, functions, bindings, include_submit)
     if (node.kind == 'MethodCall' && node.children.length() == 2):
         Node callback = node.children[1]
+        if (node.value == 'flat_map' && callback.kind == 'Identifier' && const_lookup_binding(bindings, callback.value).name == ''):
+            string receiver = callback_expression_type(node.children[0], bindings, functions)
+            if (receiver == 'int[]' || receiver == 'string[]'):
+                Node helper = unique_array_callback(functions, callback.value, 'flat_map callback')
+                if (helper.kind != ''):
+                    string chunk = normalize_llvm_type_name(ir_parse_binding_decl(helper.value).type_name)
+                    if (!flat_map_chunk_type(chunk)):
+                        throw 'flat_map callback ' + callback.value + ' must return int[], string[] or bool[]; got ' + chunk
+                    string param = submit_capture_name(used_names, '__tb_flat_map_item_', next_index)
+                    Node wrapper = named_array_scan_callback(helper, 'flat_map', array_item_type(receiver), param, chunk, ' callback')
+                    node = Node('MethodCall', 'flat_map', [node.children[0], wrapper])
         if ((callback.kind == 'Lambda' || callback.kind == 'Lambda2') && callback.value.starts_with('? ')):
             node = infer_receiver_callback(node, bindings, functions)
     if ((node.kind == 'MethodCall' && node.value == 'extend') || (node.kind == 'Assign' && node.value == '+')):
@@ -8093,7 +8105,7 @@ ProgramIR lower_program_ir(Node program):
     return ProgramIR(imports, globals, records, enums, functions)
 
 bool node_has_visible_named_array_callback(Node node, Node[] functions):
-    if (node.kind == 'MethodCall' && (node.value == 'map' || node.value == 'filter') && node.children.length() == 2 && node.children[1].kind == 'Identifier'):
+    if (node.kind == 'MethodCall' && array_transform_method(node.value) && node.children.length() == 2 && node.children[1].kind == 'Identifier'):
         # Signature validation needs the receiver type from the scoped rewrite.
         if (submit_lambda_helper(functions, node.children[1].value).kind != ''):
             return true
@@ -8117,7 +8129,7 @@ bool tokens_may_have_bare_array_callback(Token[] tokens):
     int index = 0
     while (index + 3 < tokens.length()):
         Token method_name = token_at(tokens, index)
-        if ((token_is(method_name, 'IDENTIFIER', 'map') || token_is(method_name, 'IDENTIFIER', 'filter')) &&
+        if (method_name.kind == 'IDENTIFIER' && array_transform_method(method_name.value) &&
             token_is(token_at(tokens, index + 1), 'SYMBOL', '(') &&
             token_at(tokens, index + 2).kind == 'IDENTIFIER' &&
             token_is(token_at(tokens, index + 3), 'SYMBOL', ')')):
@@ -8199,7 +8211,7 @@ ProgramIR lower_specialized_tokens_ir(Token[] tokens):
     for (Token token : tokens):
         if (token_is(token, 'KEYWORD', 'const')):
             has_const = true
-    if (!has_arrow_symbol && (has_map_method || has_filter_identifier) && tokens_may_have_bare_array_callback(tokens)):
+    if (!has_arrow_symbol && (has_map_method || has_filter_identifier || has_flat_map_identifier) && tokens_may_have_bare_array_callback(tokens)):
         has_named_array_callback = program_has_visible_named_array_callback(parse_specialized_program(tokens))
     bool needs_program = has_collection_method || has_extension || has_array_predicate || has_named_array_callback || ((has_binary_callback_identifier || has_submit_identifier || has_map_method || has_filter_identifier || has_flat_map_identifier) && has_arrow_symbol)
     bool has_range_foreach = tokens_have_direct_range_foreach(tokens)

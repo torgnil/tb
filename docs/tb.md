@@ -2064,6 +2064,10 @@ Array helpers
 
 - flat_map(arr: T[], item -> U[]) -> U[]
   - Transform each element into an array and flatten the results by one level.
+  - On `int[]` and `string[]`, a named function can take one element and
+    return an `int[]`, `string[]` or `bool[]`. Given `string[] words(string line)`,
+    both `lines.flat_map(words)` and `flat_map(lines, words)` concatenate the
+    chunks in input order.
   - For `int[]`, `bool[]`, `string[]` and the specialized `edges_for_point` helper's
     `Edge[]` results, the runtime checks the combined length before appending
     each chunk. If the result would exceed 2,147,483,647 elements, it aborts.
