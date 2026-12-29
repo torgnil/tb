@@ -1297,8 +1297,11 @@ bool array_flat_map_expression(Node node, string[] allowed_names, Node[] functio
 private bool flat_map_chunk_type(string type_name):
     return type_name == 'int[]' || type_name == 'string[]' || type_name == 'bool[]'
 
-private bool scalar_flat_map_array(string type_name):
-    return type_name == 'num[]' || flat_map_chunk_type(type_name)
+private bool shared_flat_map_chunk(string type_name, Node[] declarations):
+    return type_name == 'num[]' || (type_name.ends_with('[]') && const_record_name_exists(declarations, array_item_type(type_name)))
+
+private bool flat_map_array(string type_name, Node[] declarations):
+    return flat_map_chunk_type(type_name) || shared_flat_map_chunk(type_name, declarations)
 
 private string flat_map_expression_array_type(Node node, SubmitLambdaScope scope, Node[] functions, string receiver_type, string empty_type):
     if (node.kind == 'Array'):
@@ -2853,7 +2856,7 @@ private string shared_map_return_hint(Node[] statements, BindingIR[] bindings, N
             scope.push(ir_parse_binding_decl(statement.value))
         else if (statement.kind == 'Return' && statement.children.length() == 1):
             string result = callback_expression_type(statement.children[0], scope, declarations)
-            if (flatten && result == 'num[]'):
+            if (flatten && shared_flat_map_chunk(result, declarations)):
                 return result
             if (!flatten && (result == 'bool' || result == 'num' || const_record_name_exists(declarations, result))):
                 return result
@@ -2978,7 +2981,7 @@ private string callback_expression_type(Node node, BindingIR[] bindings, Node[] 
                 BindingIR[] inner = const_copy_bindings(bindings)
                 inner.push(BindingIR(receiver.substring(0, receiver.length() - 2), param.name))
                 if (node.value == 'flat_map' && cb.children[0].kind == 'Block'):
-                    if (receiver == 'num[]' || receiver == 'bool[]'):
+                    if (receiver == 'num[]' || receiver == 'bool[]' || record_source):
                         return flat_map_block_result(receiver, cb.children[0], inner, declarations)
                     return shared_map_return_hint(cb.children[0].children, inner, declarations, true)
                 if (node.value == 'map' && cb.children[0].kind == 'Block'):
@@ -3195,8 +3198,8 @@ private SubmitScopedRewrite rewrite_array_transform(string receiver, Node node, 
         expression = Node('Call', worker, inputs)
     Node value = expression
     if (flatten):
-        if (!scalar_flat_map_array(result)):
-            throw receiver + ' flat_map callback must return a scalar array; got ' + result
+        if (!flat_map_array(result, functions)):
+            throw receiver + ' flat_map callback must return a scalar or record array; got ' + result
         result = array_item_type(result)
         value = Node('Identifier', submit_capture_name(names, '__tb_chunk_item_', index), [])
     else if (node.value == 'filter'):
@@ -3483,12 +3486,12 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
         Node callback = node.children[1]
         if (node.value == 'flat_map' && callback.kind == 'Identifier' && const_lookup_binding(bindings, callback.value).name == ''):
             string receiver = callback_expression_type(node.children[0], bindings, functions)
-            if (scalar_flat_map_array(receiver)):
+            if (flat_map_array(receiver, functions)):
                 Node helper = unique_array_callback(functions, callback.value, 'flat_map callback')
                 if (helper.kind != ''):
                     string chunk = normalize_llvm_type_name(ir_parse_binding_decl(helper.value).type_name)
-                    if (!scalar_flat_map_array(chunk)):
-                        throw 'flat_map callback ' + callback.value + ' must return int[], string[], bool[] or num[]; got ' + chunk
+                    if (!flat_map_array(chunk, functions)):
+                        throw 'flat_map callback ' + callback.value + ' must return a scalar or record array; got ' + chunk
                     string param = submit_capture_name(used_names, '__tb_flat_map_item_', next_index)
                     Node wrapper = named_array_scan_callback(helper, 'flat_map', array_item_type(receiver), param, chunk, ' callback')
                     node = Node('MethodCall', 'flat_map', [node.children[0], wrapper])
@@ -3591,7 +3594,10 @@ SubmitScopedRewrite rewrite_submit_expression(Node node, string[] used_names, in
     Node rewritten = Node(node.kind, node.value, rewritten_children)
     if (node.kind == 'MethodCall' && node.value == 'flat_map' && node.children.length() == 2 && node.children[1].kind == 'Lambda'):
         string receiver = callback_expression_type(node.children[0], bindings, functions)
-        if (receiver == 'bool[]' || receiver == 'num[]' || ((receiver == 'int[]' || receiver == 'string[]') && callback_expression_type(node, bindings, functions) == 'num[]')):
+        bool shared = receiver == 'bool[]' || shared_flat_map_chunk(receiver, functions)
+        if ((receiver == 'int[]' || receiver == 'string[]') && !is_edges_for_point_flat_map_lambda(node.children[1])):
+            shared = shared_flat_map_chunk(callback_expression_type(node, bindings, functions), functions)
+        if (shared):
             if (top_level_global_initializer):
                 throw receiver + ' flat_map callbacks are not supported in global initializers'
             return rewrite_array_transform(receiver, node, rewritten_children[0], generated, current_names, current_index, functions, bindings)
