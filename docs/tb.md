@@ -13,7 +13,7 @@ Checklist
 - Compile-time vs runtime folding rules
 - Standard library function reference
 
-Note: examples use single-quoted strings (tb requires single quotes). All `int` values are 64-bit. Programs must declare an explicit entry point such as `int main(string[] args) { ... }` or `int main(string[] args): ...`.
+Note: examples use single-quoted strings (tb requires single quotes). All `int` values are 64-bit. Except for test suites, programs must declare an explicit entry point such as `int main(string[] args) { ... }` or `int main(string[] args): ...`.
 
 ---
 
@@ -34,6 +34,32 @@ int main(string[] args):
 
 Build and invocation details are documented in the repository or release `README.md`. This document focuses on language and standard library behavior.
 
+### Writing tests
+
+Put top-level test blocks in a separate file such as `math_tests.tb`.
+Build it like any other program and run the resulting executable.
+From the repository root, use `./tb.sh math_tests.tb` followed by `./math_tests`.
+
+```tb
+test 'sum of integers':
+    int[] numbers = [2, 3]
+    assert(numbers.sum() == 5)
+
+test 'empty sum' {
+    int[] numbers = [];
+    assert(numbers.sum() == 0);
+}
+```
+
+The compiler supplies `main` when it sees a test block. Do not define your own
+`main` in the suite or its imports. Tests run in declaration order after
+import expansion. Each has separate locals and shares program globals.
+Inside a test, `assert(condition)` evaluates its boolean condition once.
+A false condition throws an assertion failure with the source file, line
+and column. An uncaught exception fails that test and the runner continues
+with the next one. The runner prints each result and a summary, then exits
+with status 0 on success or 1 if any test failed.
+
 2. Lexical rules
 
 - Strings: single quotes only. Example: `'hello'`.
@@ -53,7 +79,7 @@ Build and invocation details are documented in the repository or release `README
 
 3. Program structure and entry point
 
-- Every runnable program must declare `int main(string[] args) { ... }` or `int main(string[] args): ...` as the entry point.
+- Declare `int main()` or `int main(string[] args)` using braces or indentation. Test suites generate their own entry point.
 - `args[0]` is the executable path from the generated `main(argc, argv)` wrapper. User-supplied CLI arguments start at `args[1]`.
 - The entry wrapper copies process arguments into the `string[]` binding; the native backend releases that owned array and its copied strings when `main` returns normally.
 - There is currently no built-in “user args only” helper; use manual indexing/slicing patterns or helpers such as `has_flag(args, '--flag')` and `option_value(args, '--opt')` on the full `args` array.

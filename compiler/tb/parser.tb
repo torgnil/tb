@@ -15,6 +15,7 @@
 import lexer;
 
 bool TRACE_RUNTIME = false
+bool PARSING_TEST = false
 
 record Node(string kind, string value, Node[] children);
 record ParseResult(Node node, int next_index);
@@ -1369,6 +1370,14 @@ ParseResult parse_function_declaration(Token[] tokens, int index, bool is_cached
 ParseResult parse_statement(Token[] tokens, int index):
     Token token = token_at(tokens, index)
 
+    if (PARSING_TEST && token_is(token, 'IDENTIFIER', 'assert') && token_is(token_at(tokens, index + 1), 'SYMBOL', '(')):
+        ParseResult condition = parse_expression(tokens, index + 2)
+        int end = expect_symbol(tokens, condition.next_index, ')')
+        string location = token_diagnostic_location(token)
+        Node message = Node('String', diagnostic_at(location, 'assertion failed'), [])
+        Node failed = Node('Unary', '!', [condition.node])
+        return ParseResult(Node('If', location, [failed, Node('Throw', '', [message])]), end)
+
     if (token.kind == 'IDENTIFIER' && token_is(token_at(tokens, index + 1), 'SYMBOL', ':')):
         int loop_index = index + 2
         while (token_at(tokens, loop_index).kind == 'NEWLINE'):
@@ -1751,14 +1760,53 @@ Node parse_program(Token[] tokens):
         return parse_specialized_program(specialize_record_tokens(tokens))
     return parse_specialized_program(tokens)
 
+private Node test_print(Node value):
+    return Node('ExprStmt', '', [Node('Call', 'print', [value])])
+
+# Use ordinary calls and catches so each test has its own locals and cleanup.
+private Node test_runner(string[] labels):
+    Node failures = Node('Identifier', 'tests.failed', [])
+    Node one = Node('Int', '1', [])
+    Node[] body = [Node('VarDecl', 'int tests.failed', [Node('Int', '0', [])])]
+    int index = 0
+    for (string label : labels):
+        string suffix = index.to_string()
+        string error_name = 'tests.error.' + suffix
+        Node call = Node('Call', 'tests.case.' + suffix, [])
+        Node increment = Node('Assign', '', [failures, Node('Binary', '+', [failures, one])])
+        Node report = test_print(Node('Binary', '+', [Node('String', 'FAIL ' + label + ': ', []), Node('Identifier', error_name, [])]))
+        Node handler = Node('Catch', 'string ' + error_name, [increment, report])
+        body.push(Node('Try', '', [Node('ExprStmt', '', [call]), test_print(Node('String', 'PASS ' + label, [])), handler]))
+        index += 1
+    Node summary = Node('Binary', '+', [Node('String', labels.length().to_string() + ' tests, failed: ', []), failures])
+    body.push(test_print(summary))
+    body.push(Node('If', '', [Node('Binary', '>', [failures, Node('Int', '0', [])]), Node('Return', '', [one])]))
+    body.push(Node('Return', '', [Node('Int', '0', [])]))
+    return Node('Function', 'int main', body)
+
 Node parse_specialized_program(Token[] tokens):
     Node[] statements = []
+    string[] tests = []
     int current = skip_statement_separators(tokens, 0)
 
     while (!token_is(token_at(tokens, current), 'EOF', '')):
         if (token_at(tokens, current).kind == 'MODULE'):
             statements.push(Node('ModuleMarker', token_at(tokens, current).value, []))
             current += 1
+            continue
+        if (token_is(tokens[current], 'IDENTIFIER', 'test') && token_at(tokens, current + 1).kind == 'STRING'):
+            string label = tokens[current + 1].value
+            current += 2
+            if (token_is(tokens[current], 'SYMBOL', ':')):
+                current = expect_kind(tokens, current + 1, 'NEWLINE')
+            else if (!token_is(tokens[current], 'SYMBOL', '{')):
+                throw parser_error(tokens[current], 'expected test body')
+            PARSING_TEST = true
+            ParseNodesResult body = parse_block(tokens, current)
+            PARSING_TEST = false
+            statements.push(Node('Function', 'void tests.case.' + tests.length().to_string(), body.nodes))
+            tests.push(label)
+            current = skip_statement_separators(tokens, body.next_index)
             continue
         if (token_is(token_at(tokens, current), 'KEYWORD', 'private')):
             int function_start = current + 1
@@ -1813,6 +1861,11 @@ Node parse_specialized_program(Token[] tokens):
         statements.push(statement.node)
         current = skip_statement_separators(tokens, statement.next_index)
 
+    if (!tests.is_empty()):
+        for (Node decl : statements):
+            if (decl.kind.ends_with('Function') && decl.value.ends_with(' main')):
+                throw 'test blocks generate their own main function'
+        statements.push(test_runner(tests))
     return Node('Program', '', statements)
 
 Node parse_source(string source):
