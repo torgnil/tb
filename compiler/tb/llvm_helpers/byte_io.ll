@@ -181,6 +181,21 @@ entry:
   ret void
 }
 
+define private void @tb_byte_fill(ptr %array, i64 %value) {
+entry:
+  %len = call i32 @tb_bootstrap_bool_array_length(ptr %array)
+  %empty = icmp eq i32 %len, 0
+  br i1 %empty, label %done, label %fill
+fill:
+  %data = call ptr @tb_byte_data(ptr %array)
+  %raw = trunc i64 %value to i8
+  %count = zext i32 %len to i64
+  call void @llvm.memset.p0.i64(ptr %data, i8 %raw, i64 %count, i1 false)
+  br label %done
+done:
+  ret void
+}
+
 define private i32 @tb_byte_push(ptr %array, i64 %value) {
 entry:
   %len = load i32, ptr %array
