@@ -1349,6 +1349,37 @@ a pool whose workers are all blocked on tasks queued to it.
 
 12. Error reporting
 
+### Runtime stack traces
+
+Compile with `./tb.sh --trace program.tb -O2` or pass `--trace` to the LLVM
+compiler before the source path. Run the resulting executable normally.
+The compiler includes function names and source positions in the executable
+and tracks calls per thread. Ordinary builds omit this instrumentation.
+
+For example, if `main` calls `parse_count` and an integer conversion fails,
+the program prints the error followed by the most recent call first:
+
+```text
+to_int: invalid integer
+Stack trace:
+  at parse_count (counts.tb:2:5)
+  at main (program.tb:4:5)
+```
+
+- Locations identify the enclosing statement or initializer, including in
+  imported files. Generated code may have only a function name. Multiple
+  calls in one statement can share a position.
+- An uncaught exception or a fatal check in generated LLVM prints the trace
+  to standard output. The original termination behavior is preserved.
+  Caught exceptions keep their original message and print no automatic trace.
+- A trace describes the current thread. An exception propagated through a
+  future is reported at the awaiting call. Traces do not cover native crashes,
+  stack exhaustion or foreign library failures outside the generated checks.
+- Beyond 256 frames, the trace shows the current function and the outermost
+  256 frames with an omission marker.
+
+### Other diagnostics
+
 - Lexer and parser errors include exact line and column. Runtime errors print a diagnostic and exit non-zero when uncaught; the message format depends on the failing operation.
 - The self-hosted compiler writes generated LLVM before resolving all foreign-module build metadata. A later metadata failure can leave LLVM in the requested output path, so output preservation is not guaranteed for every compiler failure.
 - The `raylib` foreign module searches Homebrew roots under `/opt/homebrew/opt/raylib` and `/usr/local/opt/raylib`. Set `TB_RAYLIB_ROOT` to override discovery; the bundle does not include raylib or its external dependencies.

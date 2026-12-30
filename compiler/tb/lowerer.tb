@@ -821,6 +821,8 @@ private SubmitLambdaValidation validate_submit_lambda_block_statements(Node[] st
     string return_type = ''
     bool previous_paths_return = false
     for (Node statement : statements):
+        if (statement.kind == 'Trace'):
+            continue
         SubmitLambdaBlockCheck current = SubmitLambdaBlockCheck('', false)
         if (statement.kind == 'VarDecl'):
             scope = validate_submit_lambda_local_declaration(statement, scope, functions, callback_context, callback_name, true)
@@ -3152,7 +3154,7 @@ private string transform_block_result(string receiver, Node[] statements, Bindin
             if (result != '' && result != actual):
                 throw receiver + ' callback returns must have the same type; got ' + result + ' and ' + actual
             result = actual
-        else if (statement.kind != 'Assign' && statement.kind != 'Throw'):
+        else if (statement.kind != 'Trace' && statement.kind != 'Assign' && statement.kind != 'Throw'):
             throw 'unsupported ' + receiver + ' callback statement: ' + statement.kind
     return result
 
@@ -5622,7 +5624,7 @@ Node[] switch_default_body(Node node):
 bool is_linear_statement(Node node):
     if (node.kind == 'LabeledLoop'):
         return is_linear_statement(node.children[0])
-    if (is_straight_line_statement(node)):
+    if (node.kind == 'Trace' || is_straight_line_statement(node)):
         return true
     if (node.kind == 'Break' || node.kind == 'Continue'):
         return true
@@ -6109,6 +6111,10 @@ LinearIRListResult lower_linear_statement_list_ir_from(Node[] nodes, int start, 
 
     Node node = nodes[start]
     string loop_name = ''
+    if (node.kind == 'Trace'):
+        LinearIRListResult rest = lower_linear_statement_list_ir_from(nodes, start + 1, next_temp, next_label, break_label, continue_label, targets)
+        LinearInstruction marker = LinearInstruction('trace', '', '', '', node.value, [])
+        return LinearIRListResult(append_instructions([marker], rest.instructions), rest.next_temp, rest.next_label)
     if (node.kind == 'LabeledLoop'):
         loop_name = node.value
         node = nodes[start].children[0]
@@ -6130,6 +6136,15 @@ LinearIRListResult lower_linear_statement_list_ir_from(Node[] nodes, int start, 
     if (is_straight_line_statement(node)):
         LinearIRBlockResult statement = lower_linear_statement_ir(node, next_temp)
         LinearIRListResult rest = lower_linear_statement_list_ir_from(nodes, start + 1, statement.next_temp, next_label, break_label, continue_label, targets)
+        if (TRACE_RUNTIME):
+            string location = node.value
+            if (node.kind == 'VarDecl'):
+                location = declaration_diagnostic_location(node)
+            else if (node.kind == 'Assign'):
+                location = node_diagnostic_location(node.children[0])
+            LinearInstruction[] traced = [LinearInstruction('trace', '', '', '', location, [])]
+            traced = append_instructions(traced, statement.instructions)
+            return LinearIRListResult(append_instructions(traced, rest.instructions), rest.next_temp, rest.next_label)
         return LinearIRListResult(append_instructions(statement.instructions, rest.instructions), rest.next_temp, rest.next_label)
 
     if (node.kind == 'If'):
@@ -6142,6 +6157,8 @@ LinearIRListResult lower_linear_statement_list_ir_from(Node[] nodes, int start, 
         LinearIRListResult rest = lower_linear_statement_list_ir_from(nodes, start + 1, else_part.next_temp, else_part.next_label, break_label, continue_label, targets)
 
         LinearInstruction[] instructions = []
+        if (TRACE_RUNTIME):
+            instructions.push(LinearInstruction('trace', '', '', '', node.value, []))
         instructions = append_instructions(instructions, condition.instructions)
         instructions.push(LinearInstruction('branch_if', '', '', '', '', with_diagnostic_location([condition.name, then_label, else_label], node.value)))
         instructions.push(LinearInstruction('label', '', '', '', then_label, []))
@@ -6163,6 +6180,8 @@ LinearIRListResult lower_linear_statement_list_ir_from(Node[] nodes, int start, 
         LinearIRListResult rest = lower_linear_statement_list_ir_from(nodes, start + 1, body.next_temp, body.next_label, break_label, continue_label, targets)
 
         LinearInstruction[] instructions = [LinearInstruction('jump', '', '', '', cond_label, []), LinearInstruction('label', '', '', '', cond_label, [])]
+        if (TRACE_RUNTIME):
+            instructions.push(LinearInstruction('trace', '', '', '', node.value, []))
         instructions = append_instructions(instructions, condition.instructions)
         instructions.push(LinearInstruction('branch_if', '', '', '', '', with_diagnostic_location([condition.name, body_label, end_label], node.value)))
         instructions.push(LinearInstruction('label', '', '', '', body_label, []))
@@ -6184,15 +6203,21 @@ LinearIRListResult lower_linear_statement_list_ir_from(Node[] nodes, int start, 
         LinearIRListResult rest = lower_linear_statement_list_ir_from(nodes, start + 1, update_statement.next_temp, body.next_label, break_label, continue_label, targets)
 
         LinearInstruction[] instructions = []
+        if (TRACE_RUNTIME):
+            instructions.push(LinearInstruction('trace', '', '', '', node.value, []))
         instructions = append_instructions(instructions, init_statement.instructions)
         instructions.push(LinearInstruction('jump', '', '', '', cond_label, []))
         instructions.push(LinearInstruction('label', '', '', '', cond_label, []))
+        if (TRACE_RUNTIME):
+            instructions.push(LinearInstruction('trace', '', '', '', node.value, []))
         instructions = append_instructions(instructions, condition.instructions)
         instructions.push(LinearInstruction('branch_if', '', '', '', '', with_diagnostic_location([condition.name, body_label, end_label], node.value)))
         instructions.push(LinearInstruction('label', '', '', '', body_label, []))
         instructions = append_instructions(instructions, body.instructions)
         instructions.push(LinearInstruction('jump', '', '', '', update_label, []))
         instructions.push(LinearInstruction('label', '', '', '', update_label, []))
+        if (TRACE_RUNTIME):
+            instructions.push(LinearInstruction('trace', '', '', '', node.value, []))
         instructions = append_instructions(instructions, update_statement.instructions)
         instructions.push(LinearInstruction('jump', '', '', '', cond_label, []))
         instructions.push(LinearInstruction('label', '', '', '', end_label, []))
@@ -6432,6 +6457,8 @@ LinearIRListResult lower_linear_statement_list_ir_from(Node[] nodes, int start, 
             default_label = label_name(next_label + 1 + cases.length() * 2)
 
         LinearInstruction[] instructions = []
+        if (TRACE_RUNTIME):
+            instructions.push(LinearInstruction('trace', '', '', '', node.value, []))
         instructions = append_instructions(instructions, subject.instructions)
         int current_temp = subject.next_temp
         int current_next_label = next_label + reserved_labels

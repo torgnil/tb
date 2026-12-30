@@ -3945,9 +3945,49 @@ private string[] emit_function_exception_restore_lines(string temp_suffix):
         '  store ptr %tb.fn.exc.previous.restore.' + temp_suffix + ', ptr ' + exception_handler_symbol()
     ]
 
+string[] LLVM_TRACE_LABELS = []
+
+private string trace_label(ParsedFunction fn, string location):
+    string text = '  at ' + source_function_display_name(fn)
+    if (location != ''):
+        string[] coords = location.split(':')
+        int line = coords[0].to_int()
+        if (has_diagnostic_source(line)):
+            text += ' (' + DIAGNOSTIC_FILES[line - 1] + ':' + DIAGNOSTIC_LINES[line - 1] + ':' + coords[1] + ')'
+    string symbol = 'tb.trace.label.' + LLVM_TRACE_LABELS.length().to_string()
+    LLVM_TRACE_LABELS.push(emit_string_constant(encode_tb_string_literal(symbol, '\'' + text + '\'')))
+    return '@' + symbol
+
+private void trace_enter(string[] lines, ParsedFunction fn):
+    # Keep the first 256 frames and the current leaf for deep recursion.
+    lines.push('  %tb.trace.base = load i32, ptr @__tb_trace_depth')
+    lines.push('  %tb.trace.deep = icmp uge i32 %tb.trace.base, 256')
+    lines.push('  %tb.trace.index = select i1 %tb.trace.deep, i32 256, i32 %tb.trace.base')
+    lines.push('  %tb.trace.slot = getelementptr inbounds [257 x ptr], ptr @tb.trace.frames, i32 0, i32 %tb.trace.index')
+    lines.push('  %tb.trace.saved = load ptr, ptr %tb.trace.slot')
+    lines.push('  store ptr ' + trace_label(fn, '') + ', ptr %tb.trace.slot')
+    lines.push('  %tb.trace.active = add i32 %tb.trace.base, 1')
+    lines.push('  store i32 %tb.trace.active, ptr @__tb_trace_depth')
+
+private void trace_leave(string[] lines):
+    lines.push('  store ptr %tb.trace.saved, ptr %tb.trace.slot')
+    lines.push('  store i32 %tb.trace.base, ptr @__tb_trace_depth')
+
+private void emit_trace_runtime(string[] lines):
+    # Both embedded helpers and generated exception handlers terminate with
+    # these instructions. Leave normal returns and caught exceptions alone.
+    for (int i = 0; i < lines.length(); i++):
+        if (lines[i] == '  call void @exit(i32 1)' || lines[i] == '  call void @abort()'):
+            lines[i] = '  call void @tb.trace.dump()\n' + lines[i]
+    for (string label : LLVM_TRACE_LABELS):
+        lines.push(label)
+    lines.push(llvm_embedded_helper_text('stack_trace.ll'))
+
 private void append_function_terminator_lines(string[] lines, ParsedFunction function_ir, BlockIR block, bool has_exception_frame):
     string[] terminator_lines = emit_terminator(function_ir, block, block.terminator, block.label)
     for (string line in terminator_lines):
+        if (TRACE_RUNTIME && line.starts_with('  ret ')):
+            trace_leave(lines)
         if (has_exception_frame && line.starts_with('  ret ')):
             for (string restore_line in emit_function_exception_restore_lines(block.label)):
                 lines.push(restore_line)
@@ -11406,6 +11446,8 @@ private void append_block_instructions(string[] lines, ProgramIR program, Parsed
         index += 1
 
 string emit_instruction(ProgramIR program, ParsedFunction function_ir, string block_label, LinearInstruction op, string temp_suffix, string[] guarded):
+    if (op.kind == 'trace'):
+        return '  store ptr ' + trace_label(function_ir, op.detail) + ', ptr %tb.trace.slot'
     if (op.kind == 'value'):
         if (LLVM_BACKEND_PROFILE_ACTIVE != 0):
             int start_ms = time_ms()
@@ -11655,6 +11697,8 @@ string emit_instruction(ProgramIR program, ParsedFunction function_ir, string bl
     if (op.kind == 'catch'):
         string try_suffix = catch_try_suffix(function_ir, block_label)
         string[] lines = emit_try_restore_lines(try_suffix, temp_suffix)
+        if (TRACE_RUNTIME):
+            lines.push('  store i32 %tb.trace.active, ptr @__tb_trace_depth')
         # Every publisher transfers one managed string reference to the catch.
         string message_ref = '%tb.exc.message.' + temp_suffix
         lines.push('  ' + message_ref + ' = load ptr, ptr ' + exception_message_symbol())
@@ -12234,6 +12278,8 @@ void append_plain_function_lines(string[] lines, ProgramIR program, ParsedFuncti
     bool has_exception_frame = function_may_own_managed_binding(function_ir, bootstrap_main_args) && function_exception_runtime_enabled()
     if (has_exception_frame):
         lines.push('tb.fn.exc.entry:')
+        if (TRACE_RUNTIME):
+            trace_enter(lines, function_ir)
         string[] frame_allocas = emit_function_exception_frame_allocas(function_ir, bootstrap_main_args)
         for (string line in frame_allocas):
             lines.push(line)
@@ -12249,6 +12295,8 @@ void append_plain_function_lines(string[] lines, ProgramIR program, ParsedFuncti
         lines.push(block.label + ':')
         if (first):
             if (!has_exception_frame):
+                if (TRACE_RUNTIME):
+                    trace_enter(lines, function_ir)
                 string[] allocas = emit_allocas(function_ir, bootstrap_main_args)
                 for (string line in allocas):
                     lines.push(line)
@@ -12261,11 +12309,15 @@ void append_plain_function_lines(string[] lines, ProgramIR program, ParsedFuncti
                 if (has_exception_frame):
                     for (string line in emit_function_exception_restore_lines('implicit.' + block.label)):
                         lines.push(line)
+                if (TRACE_RUNTIME):
+                    trace_leave(lines)
                 lines.push('  ret void')
             else if (block_index == function_ir.blocks.length() - 1 && is_bootstrap_c_main(function_ir) && normalize_llvm_type_name(result_type) == 'int'):
                 if (has_exception_frame):
                     for (string line in emit_function_exception_restore_lines('implicit.' + block.label)):
                         lines.push(line)
+                if (TRACE_RUNTIME):
+                    trace_leave(lines)
                 lines.push('  ret i32 0')
             else if (block_index + 1 < function_ir.blocks.length()):
                 lines.push('  br label %' + function_ir.blocks[block_index + 1].label)
@@ -14607,6 +14659,7 @@ string[] llvm_codegen_ir(ProgramIR program):
 string[] llvm_codegen_ir_borrowed(ProgramIR program):
     if (!program.imports.is_empty()):
         throw 'llvm bootstrap backend only supports modules without imports'
+    LLVM_TRACE_LABELS = []
     LLVM_PROGRAM_FUNCTION_INDEX = {}
     int function_index = 0
     while (function_index < program.functions.length()):
@@ -14759,7 +14812,7 @@ string[] llvm_codegen_ir_borrowed(ProgramIR program):
         lines.push('declare i32 @printf(ptr, ...)')
     if (needs_int_set):
         lines.push('declare i32 @putchar(i32)')
-    if (needs_print_string || needs_print_bool || needs_throw || needs_try_catch || needs_function_exception_frames || needs_integer_division):
+    if (TRACE_RUNTIME || needs_print_string || needs_print_bool || needs_throw || needs_try_catch || needs_function_exception_frames || needs_integer_division):
         lines.push('declare i32 @puts(ptr)')
     if (needs_throw || needs_try_catch || needs_function_exception_frames || needs_read_lines || needs_read_file || needs_path_write):
         lines.push('declare void @exit(i32)')
@@ -14836,10 +14889,14 @@ string[] llvm_codegen_ir_borrowed(ProgramIR program):
     if (needs_to_num):
         for (string helper in llvm_embedded_helper_text('string_to_num.ll').split_lines()):
             lines.push(helper)
-    if (needs_integer_division):
+    if (TRACE_RUNTIME || needs_integer_division):
         lines.push('declare i32 @fflush(ptr)')
+    if (needs_integer_division):
         for (string helper in llvm_embedded_helper_text('integer_division.ll').split_lines()):
             lines.push(helper)
+            if (TRACE_RUNTIME && helper == 'invalid.operands:'):
+                lines.push('  %trace.reason = select i1 %divisor.zero, ptr @tb.trace.zero, ptr @tb.trace.overflow')
+                lines.push('  call i32 @puts(ptr %trace.reason)')
     if (needs_integer_shifts):
         for (string helper in emit_integer_shift_helpers()):
             lines.push(helper)
@@ -14864,6 +14921,8 @@ string[] llvm_codegen_ir_borrowed(ProgramIR program):
     if (needs_checked_array_index):
         for (string helper in llvm_embedded_helper_text('array_index.ll').split_lines()):
             lines.push(helper)
+            if (TRACE_RUNTIME && helper == 'invalid:'):
+                lines.push('  call i32 @puts(ptr @tb.trace.index)')
     if (needs_string_helpers):
         for (string helper in emit_string_helpers(needs_num_hash || needs_num_to_string, needs_to_int)):
             lines.push(helper)
@@ -15060,6 +15119,8 @@ string[] llvm_codegen_ir_borrowed(ProgramIR program):
         for (string helper in emit_inline_record_field_comparator_helper(record_name, field_name, field_index, direction)):
             lines.push(helper)
         lines.push('')
+    if (TRACE_RUNTIME):
+        emit_trace_runtime(lines)
     return lines
 
 void print_llvm_lines(string[] lines):

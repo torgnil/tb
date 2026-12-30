@@ -96,6 +96,10 @@ Compile a tb program with the self-hosted compiler:
 ./tb.sh path/to/program.tb
 ```
 
+For source-level runtime stack traces, compile with
+`./tb.sh --trace path/to/program.tb` or `bin/tb --trace program.tb program.ll`.
+This works with optimized builds too. See [runtime diagnostics](docs/tb.md#runtime-stack-traces).
+
 `build_tb.sh` embeds the LLVM helper templates, C runtime sources, and bundled
 tb library modules into `bin/tb`.
 The editable sources remain under `compiler/tb/llvm_helpers` and

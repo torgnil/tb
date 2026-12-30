@@ -1121,6 +1121,11 @@ static void* tb_thread_pool_worker(void* raw_pool) {
                 tb_future_string_release_internal(task->future.string_future);
             }
         }
+#ifdef TB_RUNTIME_TRACE
+        /* A failed task can jump over the generated function epilogue. */
+        extern _Thread_local int32_t __tb_trace_depth;
+        __tb_trace_depth = 0;
+#endif
         __tb_exception_handler = previous_handler;
         __tb_exception_message = previous_message;
         free(task);

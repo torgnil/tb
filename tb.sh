@@ -16,8 +16,14 @@
 
 set -eu
 
+trace_flag=
+if [ "${1:-}" = "--trace" ]; then
+    trace_flag=--trace
+    shift
+fi
+
 if [ "$#" -lt 1 ]; then
-    echo "Usage: ./tb.sh <file.tb> [clang args...]" >&2
+    echo "Usage: ./tb.sh [--trace] <file.tb> [clang args...]" >&2
     exit 1
 fi
 
@@ -77,7 +83,7 @@ case "$input_path" in
     *) source_path="$repo_root/$input_path" ;;
 esac
 
-"$compiler_bin" "$source_path" "$llvm_output"
+"$compiler_bin" ${trace_flag:+"$trace_flag"} "$source_path" "$llvm_output"
 
 compile_c_source() {
     c_input=$1
