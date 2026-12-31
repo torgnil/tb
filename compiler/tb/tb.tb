@@ -22,7 +22,7 @@ import foreign_modules;
 
 record LoadedSourceBundle(string text, string[] module_ids, int[] line_numbers, string[] foreign_modules, bool regex_imported);
 record ExpandedSourceLines(string[] lines, string[] module_ids, int[] line_numbers);
-record CompileOptions(string source_path, string output_path, bool profile_phases);
+record CompileOptions(string source_path, string output_path, bool profile_phases, bool check, string snapshot);
 
 string path_dirname(string path):
     int index = path.length() - 1
@@ -207,16 +207,29 @@ void print_ms(string label, int start_ms, int end_ms):
     print(label + '_ms=' + (end_ms - start_ms))
 
 string compiler_usage():
-    return 'usage: tb [--trace] [--profile-phases] <file> [output.ll]\n       tb --version'
+    return 'usage: tb [--trace] [--profile-phases] <file> [output.ll]\n       tb --check [--editor] [--snapshot path] <file>\n       tb --version'
 
 CompileOptions parse_compile_options(string[] args):
     string source_path = ''
     string output_path = ''
     bool profile_phases = false
+    bool check = false
+    string snapshot = ''
     int index = 1
     while (index < args.length()):
         string arg = args[index]
-        if (arg == '--profile-phases'):
+        if (arg == '--check'):
+            check = true
+        else if (arg == '--editor'):
+            EDITOR_DIAGNOSTICS = true
+        else if (arg == '--snapshot'):
+            index += 1
+            if (index >= args.length() || snapshot != ''):
+                throw compiler_usage()
+            snapshot = args[index]
+            if (snapshot == ''):
+                throw compiler_usage()
+        else if (arg == '--profile-phases'):
             profile_phases = true
         else if (arg == '--trace'):
             TRACE_RUNTIME = true
@@ -229,15 +242,20 @@ CompileOptions parse_compile_options(string[] args):
         index += 1
     if (source_path == ''):
         throw compiler_usage()
+    if (check && (output_path != '' || profile_phases)):
+        throw '--check does not accept an output path or --profile-phases'
+    if (!check && (EDITOR_DIAGNOSTICS || snapshot != '')):
+        throw '--editor and --snapshot require --check'
     if (profile_phases && output_path == ''):
         throw '--profile-phases requires an output.ll path'
-    return CompileOptions(source_path, output_path, profile_phases)
+    return CompileOptions(source_path, output_path, profile_phases, check, snapshot)
 
 int run_compiler(CompileOptions options):
     int t0 = 0
     if (options.profile_phases):
         t0 = time_ms()
-    string source = read_file(options.source_path)
+    # Keep the original module path for imports and source locations.
+    string source = read_file(options.snapshot == '' ? options.source_path : options.snapshot)
     string[] active_foreign_modules = []
     bool regex_imported = false
     string[] seen = []
@@ -279,6 +297,8 @@ int run_compiler(CompileOptions options):
         source = rewrite_foreign_module_uses(source, active_foreign_modules)
     if (!options.profile_phases):
         string[] lines = llvm_codegen_source_with_modules(source, module_ids, regex_imported)
+        if (options.check):
+            return 0
         if (options.output_path != ''):
             write_lines_file(options.output_path, lines)
             write_build_metadata(options.output_path, active_foreign_modules)
@@ -354,7 +374,9 @@ int main(string[] args):
     try:
         CompileOptions options = parse_compile_options(args)
         exit_code = run_compiler(options)
-    catch (exception err):
+    catch (string err):
+        if (EDITOR_DIAGNOSTICS && !err.starts_with('tb-error ')):
+            print('tb-error 0 0')
         print(err)
         exit_code = 1
     return exit_code

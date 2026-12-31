@@ -34,6 +34,23 @@ int main(string[] args):
 
 Build and invocation details are documented in the repository or release `README.md`. This document focuses on language and standard library behavior.
 
+### Checking a source file
+
+Run `tb --check example.tb` to check a program without writing LLVM or
+build metadata. Success is silent with exit status 0. On failure the
+compiler prints its first diagnostic to stdout and exits with status 1.
+This includes the compiler's LLVM generation checks. It does not invoke
+clang, link or run the program.
+
+Editors can use `tb --check --editor --snapshot buffer.txt example.tb`.
+The snapshot supplies the main file's text. Imports resolve from the
+original file's directory and use saved files. Both options are optional
+in check mode. With `--editor`, the first line of an error is
+`tb-error LINE COLUMN FILE` followed by the message on subsequent lines.
+The filename occupies the rest of the header and can contain spaces.
+Lines and UTF-8 byte columns start at 1. Errors without a location
+use `tb-error 0 0`. Check mode rejects output paths and `--profile-phases`.
+
 ### Writing tests
 
 Put top-level test blocks in a separate file such as `math_tests.tb`.
