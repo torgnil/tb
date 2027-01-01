@@ -36,16 +36,18 @@ Build and invocation details are documented in the repository or release `README
 
 ### Checking a source file
 
-Run `tb --check example.tb` to check a program without writing LLVM or
-build metadata. Success is silent with exit status 0. On failure the
-compiler prints its first diagnostic to stdout and exits with status 1.
+Use the compiler directly to check a program without writing LLVM or
+build metadata. In a source checkout, run `bin/tb --check example.tb`.
+For a release bundle, run `./tb-ir --check example.tb` on macOS or Linux
+or `.\tb.exe --check .\example.tb` on Windows. Success is silent with
+exit status 0. On failure the compiler prints its first diagnostic to
+stdout and exits with status 1.
 This includes the compiler's LLVM generation checks. It does not invoke
 clang, link or run the program.
 
-Editors can use `tb --check --editor --snapshot buffer.txt example.tb`.
+Editors can pass `--check --editor --snapshot buffer.txt example.tb` to the compiler.
 The snapshot supplies the main file's text. Imports resolve from the
-original file's directory and use saved files. Both options are optional
-in check mode. With `--editor`, the first line of an error is
+original file's directory and use saved files. With `--editor`, the first line of an error is
 `tb-error LINE COLUMN FILE` followed by the message on subsequent lines.
 The filename occupies the rest of the header and can contain spaces.
 Lines and UTF-8 byte columns start at 1. Errors without a location
@@ -56,6 +58,8 @@ use `tb-error 0 0`. Check mode rejects output paths and `--profile-phases`.
 Put top-level test blocks in a separate file such as `math_tests.tb`.
 Build it like any other program and run the resulting executable.
 From the repository root, use `./tb.sh math_tests.tb` followed by `./math_tests`.
+In the macOS and Linux bundles use `./tb math_tests.tb` for the build.
+On Windows use `.\tb.ps1 .\math_tests.tb` and run `.\math_tests.exe`.
 
 ```tb
 test 'sum of integers':
@@ -1621,8 +1625,8 @@ Core IO and string helpers
     raises `read_lines: unable to read <path>`.
 
 - read_bytes(path: string) -> byte[]
-  - Read a binary file into a new compact byte array. Code that needs the
-    former `int[]` result can use `path.read_bytes().to_ints()`.
+  - Read a binary file into a new compact byte array. For an `int[]`
+    result, use `path.read_bytes().to_ints()`.
     Empty files produce an empty array. NUL, LF and CRLF bytes are preserved.
     A failed open, read or close raises `read_bytes: unable to read <path>`.
 - write_bytes(path: string, data: byte[]) -> void

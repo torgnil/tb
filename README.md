@@ -12,7 +12,9 @@ Current highlights:
 - working self-hosted compiler build path
 - core language support for strings, arrays, records, enums, maps, sets, slices, and exceptions
 - public function overloads, labeled loops, and array callbacks with inferred parameter types
-- generic records, record map keys, FIFO queues, and heap-backed priority queues
+- inferred local types, tuple unpacking, array comprehensions and generic functions
+- generic records, record map keys, FIFO queues and heap-backed priority queues
+- packed byte arrays, binary file I/O and [built-in tests](docs/tb.md#writing-tests)
 - explicit thread pools and futures for the task types described in the
   [language reference](docs/tb.md)
 - built-in foreign module support for `raylib`
@@ -46,6 +48,10 @@ Use `-o` to choose an output path, for example
 `tb path/to/program.tb -o ./program -O2`. Native builds require `clang` and
 platform headers from Apple's command line developer tools. Required tb
 runtime sources are compiled and linked automatically.
+
+To check a file without creating build outputs, run `tb-ir --check program.tb`
+on macOS or Linux, or `.\tb.exe --check program.tb` on Windows. In a source
+checkout, use `bin/tb --check program.tb` after building the compiler.
 
 To generate LLVM IR without linking:
 
