@@ -87,6 +87,24 @@ initialize:
   store i8 0, ptr %terminator
   ret ptr %payload
 }
+
+; Byte lookup table for UTF-8 encoding in the embedded JSON module.
+define private ptr @tb_nonzero_bytes() {
+entry:
+  %data = call ptr @tb_string_new(i64 255)
+  br label %fill
+fill:
+  %i = phi i64 [0, %entry], [%next, %fill]
+  %next = add i64 %i, 1
+  %byte = trunc i64 %next to i8
+  %slot = getelementptr inbounds i8, ptr %data, i64 %i
+  store i8 %byte, ptr %slot
+  %done = icmp eq i64 %next, 255
+  br i1 %done, label %end, label %fill
+end:
+  ret ptr %data
+}
+
 define private i64 @tb_managed_string_length(ptr %src) {
 entry:
   %is.null = icmp eq ptr %src, null

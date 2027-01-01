@@ -1,0 +1,353 @@
+import strings;
+
+# A validated JSON value, preserving number spelling and object order.
+record Json(string raw);
+
+private string JSON_BYTES = __tb_nonzero_bytes()
+
+private int json_hex(string text):
+    int value = 0
+    for (string ch : text):
+        int digit = '0123456789abcdefABCDEF'.index_of(ch)
+        if (digit < 0):
+            throw 'json: invalid Unicode escape'
+        value = value * 16 + (digit >= 16 ? digit - 6 : digit)
+    return value
+
+private string json_utf8(int n):
+    if (n == 0):
+        throw 'json: NUL cannot be represented in a tb string'
+    if (n < 128):
+        return JSON_BYTES[n - 1]
+    string tail = JSON_BYTES[127 + n % 64]
+    if (n < 2048):
+        return JSON_BYTES[191 + n / 64] + tail
+    tail = JSON_BYTES[127 + n / 64 % 64] + tail
+    if (n < 65536):
+        return JSON_BYTES[223 + n / 4096] + tail
+    return JSON_BYTES[239 + n / 262144] + JSON_BYTES[127 + n / 4096 % 64] + tail
+
+private int json_code(string s, int i):
+    if (i + 4 > s.length()):
+        throw 'json: short Unicode escape'
+    int code = json_hex(s[i:i + 4])
+    if (code >= 55296 && code <= 56319):
+        if (i + 10 > s.length() || s[i + 4:i + 6] != '\\u'):
+            throw 'json: missing low surrogate'
+        int low = json_hex(s[i + 6:i + 10])
+        if (low < 56320 || low > 57343):
+            throw 'json: invalid low surrogate'
+        return 65536 + (code - 55296) * 1024 + low - 56320
+    if (code >= 56320 && code <= 57343):
+        throw 'json: unexpected low surrogate'
+    return code
+
+private string json_escape(string ch):
+    if (ch == 'n'):
+        return '\n'
+    if (ch == 'r'):
+        return '\r'
+    if (ch == 't'):
+        return '\t'
+    if (ch == 'b' || ch == 'f'):
+        return json_utf8(ch == 'b' ? 8 : 12)
+    if (ch == '"' || ch == '\\' || ch == '/'):
+        return ch
+    throw 'json: invalid escape'
+
+# Check the lead byte and the restricted second-byte ranges for UTF-8.
+private int json_utf8_width(string block, int i):
+    int lead = JSON_BYTES.byte_index_of(block[i]) + 1
+    if (lead < 194 || lead > 244):
+        throw 'json: invalid UTF-8'
+    int width = lead < 224 ? 2 : 3
+    if (lead >= 240):
+        width = 4
+    for (int j = 1; j < width; j++):
+        int b = JSON_BYTES.byte_index_of(block[i + j]) + 1
+        if (b < 128 || b > 191):
+            throw 'json: invalid UTF-8 continuation'
+        if (j == 1):
+            if ((lead == 224 && b < 160) || (lead == 237 && b >= 160) || (lead == 240 && b < 144) || (lead == 244 && b >= 144)):
+                throw 'json: invalid UTF-8 code point'
+    return width
+
+# Keep byte indexing local to small blocks even for large source documents.
+# The extra 12 bytes let a surrogate pair cross a block boundary.
+private int json_string_end(string s, int start, bool decode, string[] parts):
+    int i = start + 1
+    int size = s.length()
+    while (i < size):
+        int base = i
+        string block = s[base:min(base + 1036, size)]
+        int limit = min(1024, size - base)
+        int mark = 0
+        int j = 0
+        while (j < limit):
+            string ch = block[j]
+            if (ch == '"'):
+                if (decode):
+                    parts.push(block[mark:j])
+                return base + j + 1
+            if (ch < ' '):
+                throw 'json: control character at byte ' + (base + j)
+            if (ch != '\\'):
+                if (ch >= JSON_BYTES[127]):
+                    j += json_utf8_width(block, j)
+                else:
+                    j += 1
+                continue
+            if (decode):
+                parts.push(block[mark:j])
+            string esc = block[j + 1]
+            j += 2
+            if (esc == 'u'):
+                int code = json_code(block, j)
+                j += code > 65535 ? 10 : 4
+                if (decode):
+                    parts.push(json_utf8(code))
+            else:
+                string decoded = json_escape(esc)
+                if (decode):
+                    parts.push(decoded)
+            mark = j
+        if (decode && mark < j):
+            parts.push(block[mark:j])
+        i += j
+    throw 'json: unterminated string at byte ' + start
+
+private int json_space(string s, int i):
+    while (i < s.length()):
+        string ch = s[i]
+        if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n'):
+            break
+        i += 1
+    return i
+
+private int json_digits(string s, int i):
+    if (!s[i].is_digit()):
+        throw 'json: expected digit at byte ' + i
+    while (s[i].is_digit()):
+        i += 1
+    return i
+
+private int json_number_end(string s, int i):
+    if (s[i] == '-'):
+        i += 1
+    if (s[i] == '0'):
+        i += 1
+    else:
+        i = json_digits(s, i)
+    if (s[i] == '.'):
+        i = json_digits(s, i + 1)
+    if (s[i] == 'e' || s[i] == 'E'):
+        i += 1
+        if (s[i] == '+' || s[i] == '-'):
+            i += 1
+        i = json_digits(s, i)
+    return i
+
+private int json_end(string s, int i, int depth):
+    string ch = s[i]
+    string[] unused = []
+    if (ch == '"'):
+        return json_string_end(s, i, false, unused)
+    if (ch == '-' || ch.is_digit()):
+        return json_number_end(s, i)
+    if (s[i:i + 4] == 'null' || s[i:i + 4] == 'true'):
+        return i + 4
+    if (s[i:i + 5] == 'false'):
+        return i + 5
+    if (ch != '[' && ch != '{'):
+        throw 'json: expected value at byte ' + i
+    if (depth >= 128):
+        throw 'json: nesting exceeds 128 levels'
+    string close = ch == '[' ? ']' : '}'
+    i = json_space(s, i + 1)
+    if (s[i] == close):
+        return i + 1
+    while (true):
+        if (ch == '{'):
+            if (s[i] != '"'):
+                throw 'json: expected object key at byte ' + i
+            i = json_space(s, json_string_end(s, i, false, unused))
+            if (s[i] != ':'):
+                throw 'json: expected colon at byte ' + i
+            i = json_space(s, i + 1)
+        i = json_space(s, json_end(s, i, depth + 1))
+        if (s[i] == close):
+            return i + 1
+        if (s[i] != ','):
+            throw 'json: expected comma or ' + close + ' at byte ' + i
+        i = json_space(s, i + 1)
+    return i
+
+Json json_parse(string text):
+    int start = json_space(text, 0)
+    int end = json_end(text, start, 0)
+    int next = json_space(text, end)
+    if (next != text.length()):
+        throw 'json: trailing content at byte ' + next
+    return Json(text[start:end])
+
+string json_stringify(Json value):
+    return value.raw
+
+string json_kind(Json value):
+    string ch = value.raw[0]
+    if (ch == '{'):
+        return 'object'
+    if (ch == '['):
+        return 'array'
+    if (ch == '"'):
+        return 'string'
+    if (ch == 'n'):
+        return 'null'
+    if (ch == 't' || ch == 'f'):
+        return 'boolean'
+    return 'number'
+
+bool is_null(Json value):
+    return value.raw == 'null'
+
+string as_string(Json value):
+    if (value.json_kind() != 'string'):
+        throw 'json: expected string'
+    string[] parts = []
+    json_string_end(value.raw, 0, true, parts)
+    return parts.join('')
+
+bool as_bool(Json value):
+    if (value.json_kind() != 'boolean'):
+        throw 'json: expected boolean'
+    return value.raw == 'true'
+
+int as_int(Json value):
+    if (value.json_kind() != 'number'):
+        throw 'json: expected integer'
+    return value.raw.to_int()
+
+Json[] as_array(Json value):
+    if (value.json_kind() != 'array'):
+        throw 'json: expected array'
+    Json[] items = []
+    string s = value.raw
+    int i = json_space(s, 1)
+    while (i < s.length() && s[i] != ']'):
+        int end = json_end(s, i, 0)
+        items.push(Json(s[i:end]))
+        i = json_space(s, end)
+        if (s[i] == ','):
+            i = json_space(s, i + 1)
+    return items
+
+private string json_members(Json value, string key, bool collect, string[] names):
+    if (value.json_kind() != 'object'):
+        throw 'json: expected object'
+    string s = value.raw
+    int i = json_space(s, 1)
+    while (i < s.length() && s[i] != '}'):
+        string[] parts = []
+        int end = json_string_end(s, i, true, parts)
+        i = json_space(s, json_space(s, end) + 1)
+        end = json_end(s, i, 0)
+        if (collect):
+            names.push(parts.join(''))
+        else if (parts.join('') == key):
+            return s[i:end]
+        i = json_space(s, end)
+        if (s[i] == ','):
+            i = json_space(s, i + 1)
+    return ''
+
+string[] keys(Json value):
+    string[] names = []
+    json_members(value, '', true, names)
+    return names
+
+private string json_find(Json value, string key):
+    string[] unused = []
+    return json_members(value, key, false, unused)
+
+bool has(Json value, string key):
+    return json_find(value, key) != ''
+
+Json get(Json value, string key):
+    string raw = json_find(value, key)
+    if (raw == ''):
+        throw 'json: missing key ' + key
+    return Json(raw)
+
+# Convert exponent notation to the fixed-point spelling accepted by to_num.
+num as_num(Json value):
+    if (value.json_kind() != 'number'):
+        throw 'json: expected number'
+    string s = value.raw
+    int e = s.index_of('e')
+    if (e < 0):
+        e = s.index_of('E')
+    if (e < 0):
+        return s.to_num()
+    int exponent = s[e + 1:].to_int()
+    if (exponent < -1024 || exponent > 1024):
+        throw 'json: exponent outside -1024..1024'
+    string mantissa = s[:e]
+    string sign = ''
+    if (mantissa.starts_with('-')):
+        sign = '-'
+        mantissa = mantissa[1:]
+    int point = mantissa.index_of('.')
+    if (point < 0):
+        point = mantissa.length()
+    string digits = mantissa.replace('.', '')
+    point += exponent
+    while (point <= 0):
+        digits = '0' + digits
+        point += 1
+    while (point > digits.length()):
+        digits += '0'
+    if (point < digits.length()):
+        digits = digits[:point] + '.' + digits[point:]
+    return (sign + digits).to_num()
+
+Json json_string(string text):
+    string[] chunks = ['"']
+    int start = 0
+    int i = 0
+    for (string ch : text):
+        if (ch == '"' || ch == '\\' || ch < ' '):
+            chunks.push(text[start:i])
+            if (ch < ' '):
+                int code = JSON_BYTES.byte_index_of(ch) + 1
+                chunks.push((code < 16 ? '\\u000' : '\\u00') + code.to_hex())
+            else:
+                chunks.push('\\' + ch)
+            start = i + 1
+        i += 1
+    chunks.push(text[start:])
+    chunks.push('"')
+    return json_parse(chunks.join(''))
+
+Json json_int(int value):
+    return Json(value.to_string())
+
+Json json_num(num value):
+    return Json(value.to_string())
+
+Json json_bool(bool value):
+    return Json(value ? 'true' : 'false')
+
+Json json_null():
+    return Json('null')
+
+Json json_array(Json[] items):
+    string[] parts = []
+    for (Json item : items):
+        parts.push(item.raw)
+    return Json('[' + parts.join(',') + ']')
+
+Json json_object(map<string, Json> fields):
+    string[] parts = []
+    for (string key : fields.keys()):
+        parts.push(json_string(key).json_stringify() + ':' + fields[key].json_stringify())
+    return Json('{' + parts.join(',') + '}')
