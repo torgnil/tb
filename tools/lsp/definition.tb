@@ -1,3 +1,6 @@
+import '../../compiler/tb/lexer.tb';
+import json;
+
 private string octets = __tb_nonzero_bytes()
 
 int hex_value(string text):
@@ -56,11 +59,38 @@ string location(string uri, int row, int start, int size):
     return '{"uri":' + path + ',"range":{"start":' + position(row, start) + ',"end":' + position(row, start + size) + '}}'
 
 
+# Keep the already encoded parent URI intact. Encode only the new segments.
+string import_uri(string uri, string path):
+    string parent = uri[:uri.byte_last_index_of('/')]
+    for (string part : path.split('/')):
+        if (part == '' || part == '.'):
+            continue
+        if (part == '..'):
+            if (parent != 'file://'):
+                parent = parent[:parent.byte_last_index_of('/')]
+            continue
+        parent += '/'
+        for (string ch : part):
+            if (ch.is_alnum() || '-._~'.contains(ch)):
+                parent += ch
+            else:
+                int code = octets.byte_index_of(ch) + 1
+                string hex = '0123456789ABCDEF'
+                parent += '%' + hex[code / 16] + hex[code % 16]
+    return parent
+
 string symbol_at(Token[] tokens, string line, int row, int col):
-    for (Token t : tokens):
-        if (t.line == row + 1 && t.kind == 'IDENTIFIER'):
+    for (int i = 0; i < tokens.length(); i++):
+        Token t = tokens[i]
+        if (t.line != row + 1):
+            continue
+        if (t.kind == 'IDENTIFIER'):
             int start = units(line, t.column - 1)
             if (start <= col && col < start + t.value.length()):
+                return t.value
+        else if (t.kind == 'STRING' && i > 0 && is_token(tokens[i - 1], 'KEYWORD', 'import')):
+            int start = units(line, t.column - 1)
+            if (start <= col && col < start + units(t.value, t.value.length()) + 2):
                 return t.value
     return ''
 
@@ -102,7 +132,6 @@ string resolve_symbol(string uri, string symbol, int row, int col, set<string> s
     bool past = row < 0
     string local = ''
     int parens = 0
-    int slash = uri.byte_last_index_of('/')
     for (int i = 0; i < tokens.length() - 1; i++):
         Token t = tokens[i]
         bool target = t.kind == 'IDENTIFIER' && t.value == symbol
@@ -126,11 +155,13 @@ string resolve_symbol(string uri, string symbol, int row, int col, set<string> s
                 pending = ''
         else if (is_token(t, 'KEYWORD', 'private')):
             hidden = true
-        else if (is_token(t, 'KEYWORD', 'import') && tokens[i + 1].kind == 'IDENTIFIER'):
-            string module = tokens[i + 1].value
-            string[] builtins = ['strings', 'regex', 'uuid', 'process', 'filesystem', 'random', 'union_find', 'raylib']
-            if (!builtins.contains(module)):
-                string other = uri[:slash + 1] + module + '.tb'
+        else if (is_token(t, 'KEYWORD', 'import')):
+            Token spec = tokens[i + 1]
+            string module = spec.value
+            string[] builtins = ['strings', 'regex', 'uuid', 'json', 'process', 'filesystem', 'random', 'union_find', 'raylib']
+            bool quoted = spec.kind == 'STRING' && module.ends_with('.tb') && !module.starts_with('/')
+            if (quoted || (spec.kind == 'IDENTIFIER' && !builtins.contains(module))):
+                string other = import_uri(uri, quoted ? module : module + '.tb')
                 if (module == symbol && t.line == row + 1 && source_for(other) != ''):
                     return location(other, 0, 0, 0)
                 imports.push(other)

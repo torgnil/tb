@@ -112,7 +112,16 @@ with status 0 on success or 1 if any test failed.
   runs in the normal global initialization order before `main`.
 - Top-level executable statements are rejected: executable code belongs inside `main` or other functions.
 
-Imports are expanded relative to the importing source file. Unmarked top-level
+Imports are expanded relative to the importing source file. A bare name
+such as `import helper;` selects a built-in module or a sibling `helper.tb`.
+Use a single-quoted relative path to select a file explicitly, for example
+`import '../shared/helper.tb';` or `import './json.tb';`. Include the `.tb`
+extension and use forward slashes on every platform. Spaces are allowed.
+Absolute paths, drive names, backslashes and embedded quotes are rejected.
+Each imported file resolves its own imports relative to its directory.
+Paths that differ only by `.` or redundant directory steps are loaded once.
+
+Unmarked top-level
 functions remain public and are visible through transitive imports. Prefix an
 ordinary top-level function with `private` to restrict it to its declaring
 source file; use `private cached` for a cached function. The declaring file can

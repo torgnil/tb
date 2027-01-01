@@ -1,7 +1,7 @@
 # tb language server preview
 
 Run `./tools/lsp/build.sh` from the repository root with Clang and a local
-`bin/tb` built with the embedded `json` module. Set `TB_COMPILER` to select another compatible compiler.
+`bin/tb` built with quoted relative imports and the embedded `json` module. Set `TB_COMPILER` to select another compatible compiler.
 The script builds `bin/tb-lsp`. Start it with `bin/tb-lsp --stdio` or
 enter its absolute path in the tb IntelliJ plugin's Language server executable
 setting. The build has been tested on macOS.
