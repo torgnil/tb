@@ -15,4 +15,7 @@ to use for relative paths.
 ```
 
 With no output path, the launcher writes an `.exe` next to the source.
-The language reference is in `tb.md`.
+Use `.\tb.exe --check .\hello.tb` to check a file without writing build
+outputs. For editor integration, select `tb.exe`. To run a test suite,
+compile the file containing the test blocks with `tb.ps1`, then run the
+resulting executable. The language reference is in `tb.md`.

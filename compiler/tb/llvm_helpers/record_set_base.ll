@@ -75,10 +75,16 @@ entry:
   %clone = call ptr @tb_bootstrap_record_array_clone___RECORD__(ptr %set)
   ret ptr %clone
 }
+define private ptr @tb_bootstrap_record_set_to_array___RECORD__(ptr %source) {
+entry:
+  ; Extend clones even borrowed records so array edits cannot mutate set keys.
+  %result = call ptr @tb_bootstrap_record_array_new___RECORD__(i32 0)
+  call void @tb_bootstrap_record_array_extend___RECORD__(ptr %result, ptr %source)
+  ret ptr %result
+}
 define private ptr @tb_bootstrap_record_set_union___RECORD__(ptr %left, ptr %right) {
 entry:
-  %result = call ptr @tb_bootstrap_record_set_new___RECORD__()
-  call void @tb_bootstrap_record_array_extend___RECORD__(ptr %result, ptr %left)
+  %result = call ptr @tb_bootstrap_record_set_to_array___RECORD__(ptr %left)
   call void @tb_record_set_append_filtered___RECORD__(ptr %result, ptr %right, ptr %left, i1 false)
   ret ptr %result
 }

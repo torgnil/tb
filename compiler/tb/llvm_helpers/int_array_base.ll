@@ -1,5 +1,9 @@
 %tb_bootstrap_int_array = type { i32, i32, ptr }
 define private ptr @tb_bootstrap_int_array_new(i32 %len) {
+  %result = call ptr @tb_packed_array_new(i32 %len, i64 8)
+  ret ptr %result
+}
+define private ptr @tb_packed_array_new(i32 %len, i64 %stride) {
 entry:
   %len.negative = icmp slt i32 %len, 0
   br i1 %len.negative, label %invalid.length, label %allocate.object
@@ -20,7 +24,7 @@ allocate.data:
   %cap.small = icmp slt i32 %len, 4
   %cap = select i1 %cap.small, i32 4, i32 %len
   %cap64 = sext i32 %cap to i64
-  %bytes = mul i64 %cap64, 8
+  %bytes = mul i64 %cap64, %stride
   %data = call ptr @malloc(i64 %bytes)
   %data.null = icmp eq ptr %data, null
   br i1 %data.null, label %allocation.failed, label %initialize
@@ -49,6 +53,10 @@ read:
   ret i32 %len
 }
 define private ptr @tb_bootstrap_int_array_slice(ptr %array, i64 %start, i64 %end) {
+  %result = call ptr @tb_packed_array_slice(ptr %array, i64 %start, i64 %end, i64 8)
+  ret ptr %result
+}
+define private ptr @tb_packed_array_slice(ptr %array, i64 %start, i64 %end, i64 %stride) {
 entry:
   %len32 = call i32 @tb_bootstrap_int_array_length(ptr %array)
   %len = sext i32 %len32 to i64
@@ -70,16 +78,17 @@ entry:
   %end.clamped = select i1 %end.before.start, i64 %start.clamped, i64 %end.clamped.high
   %slice.len64 = sub i64 %end.clamped, %start.clamped
   %slice.len32 = trunc i64 %slice.len64 to i32
-  %result = call ptr @tb_bootstrap_int_array_new(i32 %slice.len32)
+  %result = call ptr @tb_packed_array_new(i32 %slice.len32, i64 %stride)
   %empty = icmp eq i64 %slice.len64, 0
   br i1 %empty, label %done, label %copy
 copy:
   %source.slot = getelementptr inbounds %tb_bootstrap_int_array, ptr %array, i32 0, i32 2
   %source = load ptr, ptr %source.slot
-  %first = getelementptr inbounds i64, ptr %source, i64 %start.clamped
+  %offset = mul i64 %stride, %start.clamped
+  %first = getelementptr inbounds i8, ptr %source, i64 %offset
   %dest.slot = getelementptr inbounds %tb_bootstrap_int_array, ptr %result, i32 0, i32 2
   %dest = load ptr, ptr %dest.slot
-  %bytes = mul i64 %slice.len64, 8
+  %bytes = mul i64 %slice.len64, %stride
   call void @llvm.memcpy.p0.p0.i64(ptr %dest, ptr %first, i64 %bytes, i1 false)
   br label %done
 done:
@@ -434,6 +443,10 @@ copy:
 }
 ; Reserve a nonempty suffix and return its first slot for immediate initialization.
 define private ptr @tb_int_array_append_slots(ptr %array, i32 %count) {
+  %result = call ptr @tb_packed_array_append_slots(ptr %array, i32 %count, i64 8)
+  ret ptr %result
+}
+define private ptr @tb_packed_array_append_slots(ptr %array, i32 %count, i64 %stride) {
 entry:
   %len = load i32, ptr %array
   %remaining = sub i32 2147483647, %len
@@ -457,7 +470,7 @@ grow:
   %required = zext i32 %next.len to i64
   %short = icmp ult i64 %target, %required
   %capacity = select i1 %short, i64 %required, i64 %target
-  %bytes = mul i64 %capacity, 8
+  %bytes = mul i64 %capacity, %stride
   %data.new = call ptr @realloc(ptr %data.old, i64 %bytes)
   %failed = icmp eq ptr %data.new, null
   br i1 %failed, label %fail, label %install
@@ -471,7 +484,9 @@ install:
   br label %append
 append:
   %data = phi ptr [%data.old, %check.growth], [%data.new, %install]
-  %slot = getelementptr inbounds i64, ptr %data, i32 %len
+  %length64 = zext i32 %len to i64
+  %offset = mul i64 %stride, %length64
+  %slot = getelementptr inbounds i8, ptr %data, i64 %offset
   store i32 %next.len, ptr %array
   ret ptr %slot
 }

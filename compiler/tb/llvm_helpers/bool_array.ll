@@ -132,7 +132,15 @@ entry:
   %new.len = add i32 %len, 1
   ret i32 %new.len
 }
+; bool[] and byte[] share one-byte slots. Move the raw bytes without
+; interpreting them as booleans.
 define private void @tb_bootstrap_bool_array_insert(ptr %array, i64 %index, i1 %value) {
+entry:
+  %byte = zext i1 %value to i8
+  call void @tb_packed_array_insert(ptr %array, i64 %index, i8 %byte)
+  ret void
+}
+define private void @tb_packed_array_insert(ptr %array, i64 %index, i8 %byte) {
 entry:
   %len32 = call i32 @tb_bootstrap_bool_array_length(ptr %array)
   %len = zext i32 %len32 to i64
@@ -145,11 +153,16 @@ entry:
   %next = getelementptr inbounds i8, ptr %slot, i64 1
   %tail = sub i64 %len, %index.clamped
   call void @llvm.memmove.p0.p0.i64(ptr %next, ptr %slot, i64 %tail, i1 false)
-  %byte = zext i1 %value to i8
   store i8 %byte, ptr %slot
   ret void
 }
 define private i1 @tb_bootstrap_bool_array_remove_at(ptr %array, i64 %index) {
+entry:
+  %byte = call i8 @tb_packed_array_remove_at(ptr %array, i64 %index)
+  %value = icmp ne i8 %byte, 0
+  ret i1 %value
+}
+define private i8 @tb_packed_array_remove_at(ptr %array, i64 %index) {
 entry:
   %len32 = call i32 @tb_bootstrap_bool_array_length(ptr %array)
   %len = sext i32 %len32 to i64
@@ -158,26 +171,19 @@ entry:
   %bad.index = or i1 %index.negative, %index.past.end
   br i1 %bad.index, label %invalid, label %remove
 invalid:
-  ret i1 false
+  ret i8 0
 remove:
-  %index32 = trunc i64 %index to i32
-  %value = call i1 @tb_bootstrap_bool_array_get(ptr %array, i32 %index32)
-  %last.index = sub i32 %len32, 1
-  br label %loop.cond
-loop.cond:
-  %current = phi i32 [%index32, %remove], [%next.current, %loop.body]
-  %keep.loop = icmp slt i32 %current, %last.index
-  br i1 %keep.loop, label %loop.body, label %shrink
-loop.body:
-  %source.index = add i32 %current, 1
-  %item = call i1 @tb_bootstrap_bool_array_get(ptr %array, i32 %source.index)
-  call void @tb_bootstrap_bool_array_set(ptr %array, i32 %current, i1 %item)
-  %next.current = add i32 %current, 1
-  br label %loop.cond
-shrink:
-  %len.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 0
-  store i32 %last.index, ptr %len.ptr
-  ret i1 %value
+  %data.ptr = getelementptr inbounds %tb_bootstrap_bool_array, ptr %array, i32 0, i32 2
+  %data = load ptr, ptr %data.ptr
+  %slot = getelementptr inbounds i8, ptr %data, i64 %index
+  %value = load i8, ptr %slot
+  %next = getelementptr inbounds i8, ptr %slot, i64 1
+  %remaining = sub i64 %len, %index
+  %tail = sub i64 %remaining, 1
+  call void @llvm.memmove.p0.p0.i64(ptr %slot, ptr %next, i64 %tail, i1 false)
+  %new.len = sub i32 %len32, 1
+  store i32 %new.len, ptr %array
+  ret i8 %value
 }
 define private i1 @tb_bootstrap_bool_array_get(ptr %array, i32 %index) {
 entry:

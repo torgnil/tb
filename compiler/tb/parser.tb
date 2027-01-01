@@ -14,12 +14,15 @@
 
 import lexer;
 
+bool TRACE_RUNTIME = false
+bool PARSING_TEST = false
+
 record Node(string kind, string value, Node[] children);
 record ParseResult(Node node, int next_index);
 record ParseNodesResult(Node[] nodes, int next_index);
 record TypeParseResult(string value, int next_index, int pending_closers);
 record BindingParseResult(string binding, int next_index);
-record FunctionDeclParseResult(string return_type, string name, string[] params, Node[] body_nodes, int next_index, bool is_cached, bool is_private);
+record FunctionDeclParseResult(string return_type, string name, string[] type_params, string[] params, Node[] body_nodes, int next_index, bool is_cached, bool is_private);
 
 string token_diagnostic_location(Token token):
     if (DIAGNOSTIC_FILES.is_empty()):
@@ -60,10 +63,36 @@ Token token_at(Token[] tokens, int index):
 bool token_is(Token token, string kind, string value):
     return token.kind == kind && token.value == value
 
+# Tuple shapes are interned per compilation. The dollar sign is not a source identifier character.
+string[] TUPLE_SHAPES = []
+
+string tuple_type_name(string[] types):
+    string shape = join_type_strings(types, '|')
+    int i = TUPLE_SHAPES.index_of(shape)
+    if (i < 0):
+        i = TUPLE_SHAPES.length()
+        TUPLE_SHAPES.push(shape)
+    return 'Tuple$' + i.to_string()
+
+private bool tuple_binding_starts(Token[] tokens, int index):
+    int depth = 1
+    int i = index + 1
+    while (i < tokens.length() && depth > 0):
+        if (token_is(tokens[i], 'SYMBOL', '(')):
+            depth += 1
+        else if (token_is(tokens[i], 'SYMBOL', ')')):
+            depth -= 1
+        i += 1
+    while (i + 1 < tokens.length() && token_is(tokens[i], 'SYMBOL', '[') && token_is(tokens[i + 1], 'SYMBOL', ']')):
+        i += 2
+    return i < tokens.length() && tokens[i].kind == 'IDENTIFIER'
+
 bool could_start_type(Token[] tokens, int index):
     if (index >= tokens.length()):
         return false
     Token token = token_at(tokens, index)
+    if (token_is(token, 'SYMBOL', '(')):
+        return tuple_binding_starts(tokens, index)
     if (token.kind != 'KEYWORD' && token.kind != 'IDENTIFIER'):
         return false
     if (token.kind == 'KEYWORD'):
@@ -110,6 +139,30 @@ ParseResult parse_lambda_body(Token[] tokens, int index):
         ParseNodesResult body = parse_block(tokens, index)
         return ParseResult(Node('Block', '', body.nodes), body.next_index)
     return parse_expression(tokens, index)
+
+private ParseResult parse_comprehension(Token[] tokens, int opening, Node projection, int index):
+    Node[] clauses = []
+    int current = index
+    while (true):
+        Token keyword = token_at(tokens, current)
+        if (token_is(keyword, 'KEYWORD', 'for')):
+            Token item = token_at(tokens, current + 1)
+            if (item.kind != 'IDENTIFIER'):
+                throw parser_error(item, 'expected a comprehension variable')
+            Token separator = token_at(tokens, current + 2)
+            if (!token_is(separator, 'KEYWORD', 'in')):
+                throw parser_error(separator, 'expected in after comprehension variable')
+            ParseResult source = parse_expression(tokens, current + 3)
+            clauses.push(Node('Generator', item.value, [source.node]))
+            current = source.next_index
+        else if (token_is(keyword, 'KEYWORD', 'if')):
+            ParseResult condition = parse_expression(tokens, current + 1)
+            clauses.push(Node('Guard', token_diagnostic_location(keyword), [condition.node]))
+            current = condition.next_index
+        else:
+            break
+    clauses.push(projection)
+    return ParseResult(Node('Comprehension', token_diagnostic_location(tokens[opening]), clauses), expect_symbol(tokens, current, ']'))
 
 ParseResult parse_primary(Token[] tokens, int index):
     Token token = token_at(tokens, index)
@@ -220,6 +273,8 @@ ParseResult parse_primary(Token[] tokens, int index):
         if (!token_is(token_at(tokens, current), 'SYMBOL', ']')):
             while (true):
                 ParseResult item = parse_expression(tokens, current)
+                if (items.is_empty() && token_is(token_at(tokens, item.next_index), 'KEYWORD', 'for')):
+                    return parse_comprehension(tokens, index, item.node, item.next_index)
                 if (items.is_empty()):
                     items.push(locate_argument_literal(item.node, token_at(tokens, current)))
                 else:
@@ -265,15 +320,52 @@ ParseResult parse_primary(Token[] tokens, int index):
         return ParseResult(Node('Set', '', items), current)
     if (token_is(token, 'SYMBOL', '(')):
         ParseResult inner = parse_expression(tokens, index + 1)
+        if (token_is(token_at(tokens, inner.next_index), 'SYMBOL', ',')):
+            Node[] items = [locate_argument_literal(inner.node, tokens[index + 1])]
+            int pos = inner.next_index
+            while (token_is(token_at(tokens, pos), 'SYMBOL', ',')):
+                ParseResult item = parse_expression(tokens, pos + 1)
+                items.push(item.node)
+                pos = item.next_index
+            return ParseResult(Node('Call', '$tuple', items), expect_symbol(tokens, pos, ')'))
         int current = expect_symbol(tokens, inner.next_index, ')')
         return ParseResult(inner.node, current)
 
     throw parser_error(token, 'expected primary expression')
 
+bool array_aggregate_method(string name):
+    return name == 'count' || name == 'sum_by'
+
+bool array_scan_method(string name):
+    return name == 'all' || name == 'any' || array_aggregate_method(name)
+
+bool ordering_name(string name):
+    return name == 'sort_by' || name == 'min_by' || name == 'max_by'
+
+bool collection_key_method(string name):
+    return ordering_name(name) || name == 'frequencies' || name == 'distinct' || name == 'group_by'
+
+bool array_binary_method(string name):
+    return name == 'reduce' || name == 'sort'
+
+bool array_transform_method(string name):
+    return name == 'map' || name == 'filter' || name == 'flat_map'
+
 bool array_callback_method(string name):
-    return name == 'map' || name == 'filter' || name == 'flat_map' || name == 'reduce' || name == 'sort' || name == 'create_prio_q' || name == 'all' || name == 'any'
+    if (ordering_name(name)):
+        return true
+    return name == 'group_by' || array_transform_method(name) || array_binary_method(name) || name == 'create_prio_q' || array_scan_method(name)
 
 ParseNodesResult parse_receiver_callback_args(Token[] tokens, int index, Node callee):
+    if (callee.kind == 'Identifier' && callee.value != 'create_prio_q' && array_callback_method(callee.value) && !token_is(tokens[index], 'SYMBOL', ')')):
+        ParseResult source = parse_expression(tokens, index)
+        Node[] args = [locate_argument_literal(source.node, tokens[index])]
+        if (!token_is(tokens[source.next_index], 'SYMBOL', ',')):
+            return ParseNodesResult(args, source.next_index)
+        ParseNodesResult rest = parse_receiver_callback_args(tokens, source.next_index + 1, Node('Field', callee.value, args))
+        for (Node arg in rest.nodes):
+            args.push(arg)
+        return ParseNodesResult(args, rest.next_index)
     if (callee.kind == 'Field' && array_callback_method(callee.value)):
         int pos = index
         bool grouped = token_is(tokens[pos], 'SYMBOL', '(')
@@ -505,6 +597,26 @@ ParseResult parse_expression(Token[] tokens, int index):
 
 TypeParseResult parse_type_info(Token[] tokens, int index):
     Token token = token_at(tokens, index)
+    if (token_is(token, 'SYMBOL', '(')):
+        string[] types = []
+        int pos = index + 1
+        while (true):
+            TypeParseResult part = parse_type_info(tokens, pos)
+            if (part.value == 'void' || part.value == 'var' || part.pending_closers != 0):
+                throw parser_error(tokens[pos], 'expected tuple element type')
+            types.push(part.value)
+            pos = part.next_index
+            if (!token_is(tokens[pos], 'SYMBOL', ',')):
+                break
+            pos += 1
+        if (types.length() < 2):
+            throw parser_error(token, 'tuple types require at least two elements')
+        pos = expect_symbol(tokens, pos, ')')
+        string tuple_type = tuple_type_name(types)
+        while (pos + 1 < tokens.length() && token_is(tokens[pos], 'SYMBOL', '[') && token_is(tokens[pos + 1], 'SYMBOL', ']')):
+            tuple_type += '[]'
+            pos += 2
+        return TypeParseResult(tuple_type, pos, 0)
     if (token.kind != 'KEYWORD' && token.kind != 'IDENTIFIER'):
         throw parser_error(token, 'expected type')
 
@@ -553,6 +665,8 @@ int type_end(Token[] tokens, int index):
 
 BindingParseResult parse_typed_binding(Token[] tokens, int index):
     string type_name = parse_type(tokens, index)
+    if (type_name == 'var'):
+        throw parser_error(token_at(tokens, index), 'var requires a local initializer')
     int current = type_end(tokens, index)
     Token name_token = token_at(tokens, current)
     if (name_token.kind != 'IDENTIFIER'):
@@ -648,12 +762,20 @@ ParseResult parse_assignment_statement(Token[] tokens, int index):
     ParseResult target = parse_postfix(tokens, index)
     return parse_assignment_from_target(tokens, target.node, target.next_index)
 
+private bool starts_inferred_binding(Token[] tokens, int index):
+    Token token = token_at(tokens, index)
+    return (token_is(token, 'IDENTIFIER', 'var') || token_is(token, 'KEYWORD', 'const')) && token_at(tokens, index + 1).kind == 'IDENTIFIER' && token_is(token_at(tokens, index + 2), 'SYMBOL', '=')
+
 ParseResult parse_variable_declaration(Token[] tokens, int index):
     bool is_const = token_is(token_at(tokens, index), 'KEYWORD', 'const')
     int current = index
     if (is_const):
         current += 1
-    BindingParseResult binding = parse_typed_binding(tokens, current)
+    BindingParseResult binding = BindingParseResult('', current)
+    if (starts_inferred_binding(tokens, index)):
+        binding = BindingParseResult('? ' + token_at(tokens, index + 1).value, index + 2)
+    else:
+        binding = parse_typed_binding(tokens, current)
     current = binding.next_index
     current = expect_symbol(tokens, current, '=')
     ParseResult value = parse_expression(tokens, current)
@@ -765,31 +887,85 @@ ParseResult parse_enum_declaration(Token[] tokens, int index):
     current = expect_symbol(tokens, current, '}')
     return ParseResult(Node('EnumDecl', name_token.value, values), current)
 
+private bool starts_unpack(Token[] tokens, int index):
+    Token keyword = tokens[index]
+    if (!token_is(keyword, 'IDENTIFIER', 'var') && !token_is(keyword, 'KEYWORD', 'const')):
+        return false
+    if (!token_is(tokens[index + 1], 'SYMBOL', '(')):
+        return false
+    int pos = index + 2
+    while (pos < tokens.length() && (tokens[pos].kind == 'IDENTIFIER' || token_is(tokens[pos], 'SYMBOL', ','))):
+        pos += 1
+    return pos + 1 < tokens.length() && token_is(tokens[pos], 'SYMBOL', ')') && token_is(tokens[pos + 1], 'SYMBOL', '=')
+
+private int parse_unpack_names(Token[] tokens, int opening, string[] names):
+    int pos = opening + 1
+    while (true):
+        Token name = tokens[pos]
+        if (name.kind != 'IDENTIFIER'):
+            throw parser_error(name, 'expected unpacking name')
+        if (names.contains(name.value)):
+            throw parser_error(name, 'duplicate unpacking name: ' + name.value)
+        names.push(name.value)
+        pos += 1
+        if (!token_is(tokens[pos], 'SYMBOL', ',')):
+            break
+        pos += 1
+    return expect_symbol(tokens, pos, ')')
+
+# The source is already bound once, either as a temporary or as a loop item.
+private void append_unpack_bindings(Node[] statements, string[] names, string temp, Token keyword):
+    string count = names.length().to_string()
+    string location = token_diagnostic_location(keyword)
+    Node origin = Node('SourceLocation', location, [])
+    Node source = Node('Identifier', temp, [origin])
+    Node expected = Node('Int', count, [])
+    Node size = Node('Call', '$unpack_size', [source, expected])
+    Node mismatch = Node('Binary', '!=', [size, expected])
+    Node error = Node('String', 'unpacking expected ' + count + ' values', [])
+    statements.push(Node('If', location, [mismatch, Node('Throw', '', [error])]))
+
+    string prefix = keyword.value == 'const' ? 'const ? ' : '? '
+    for (int i : range(names.length())):
+        Node item = Node('Call', '$unpack_item', [source, Node('Int', i.to_string(), [])])
+        statements.push(Node('VarDecl', prefix + names[i], [item, origin]))
+
+private int parse_unpack(Token[] tokens, int index, Node[] statements):
+    string[] names = []
+    int pos = parse_unpack_names(tokens, index + 1, names)
+    pos = expect_symbol(tokens, pos, '=')
+    ParseResult value = parse_expression(tokens, pos)
+    string location = token_diagnostic_location(tokens[index])
+    if (value.node.kind == 'Array' && value.node.children.length() != names.length()):
+        throw diagnostic_at(location, 'unpacking expected ' + names.length().to_string() + ' values, got ' + value.node.children.length().to_string())
+    string temp = '$unpack' + index.to_string()
+    statements.push(Node('VarDecl', '? ' + temp, [value.node, Node('SourceLocation', location, [])]))
+    append_unpack_bindings(statements, names, temp, tokens[index])
+    return value.next_index
+
 ParseNodesResult parse_block(Token[] tokens, int index):
-    if (token_is(token_at(tokens, index), 'SYMBOL', '{')):
-        Node[] statements = []
-        int current = index + 1
-        current = skip_statement_separators(tokens, current)
-
-        while (!token_is(token_at(tokens, current), 'SYMBOL', '}')):
-            ParseResult statement = parse_statement(tokens, current)
-            statements.push(statement.node)
-            current = skip_statement_separators(tokens, statement.next_index)
-
-        current = expect_symbol(tokens, current, '}')
-        return ParseNodesResult(statements, current)
-
-    Node[] statements = []
-    int current = expect_kind(tokens, index, 'INDENT')
+    bool braces = token_is(tokens[index], 'SYMBOL', '{')
+    int current = braces ? index + 1 : expect_kind(tokens, index, 'INDENT')
     current = skip_statement_separators(tokens, current)
-
-    while (!token_is(token_at(tokens, current), 'DEDENT', '')):
-        ParseResult statement = parse_statement(tokens, current)
-        statements.push(statement.node)
-        current = skip_statement_separators(tokens, statement.next_index)
-
-    current += 1
-    return ParseNodesResult(statements, current)
+    Node[] statements = []
+    string end_kind = braces ? 'SYMBOL' : 'DEDENT'
+    string end_value = braces ? '}' : ''
+    while (!token_is(tokens[current], end_kind, end_value)):
+        if (starts_unpack(tokens, current)):
+            current = parse_unpack(tokens, current, statements)
+        else:
+            ParseResult statement = parse_statement(tokens, current)
+            Node parsed = statement.node
+            if (TRACE_RUNTIME && (parsed.kind == 'Return' || parsed.kind == 'Throw' || parsed.kind == 'ExprStmt' || parsed.kind == 'Switch')):
+                parsed = Node(parsed.kind, token_diagnostic_location(tokens[current]), parsed.children)
+            # ForEach uses its value for the binding, so keep the position
+            # before the loop, where its iterable is evaluated exactly once.
+            if (TRACE_RUNTIME && (parsed.kind == 'ForEach' || (parsed.kind == 'LabeledLoop' && parsed.children[0].kind == 'ForEach'))):
+                statements.push(Node('Trace', token_diagnostic_location(tokens[current]), []))
+            statements.push(parsed)
+            current = statement.next_index
+        current = skip_statement_separators(tokens, current)
+    return ParseNodesResult(statements, current + 1)
 
 Node wrap_else(Node[] statements):
     return Node('Else', '', statements)
@@ -826,7 +1002,9 @@ ParseResult parse_while_statement(Token[] tokens, int index):
 
 ParseResult parse_for_clause_statement(Token[] tokens, int index):
     Token token = token_at(tokens, index)
-    if (token_is(token, 'KEYWORD', 'const') || token.kind == 'KEYWORD' || token.kind == 'IDENTIFIER'):
+    if (starts_inferred_binding(tokens, index)):
+        return parse_variable_declaration(tokens, index)
+    if (token_is(token, 'SYMBOL', '(') || token.kind == 'KEYWORD' || token.kind == 'IDENTIFIER'):
         int type_index = index
         if (token_is(token, 'KEYWORD', 'const')):
             type_index = index + 1
@@ -906,38 +1084,29 @@ ParseResult parse_for_each_statement(Token[] tokens, int index):
     int current = index + 1
     current = expect_symbol(tokens, current, '(')
 
+    Token keyword = tokens[current]
+    bool is_const = token_is(keyword, 'KEYWORD', 'const')
+    bool is_var = token_is(keyword, 'IDENTIFIER', 'var') && (tokens[current + 1].kind == 'IDENTIFIER' || token_is(tokens[current + 1], 'SYMBOL', '('))
+    if (is_const || is_var):
+        current += 1
     string binding = ''
-    bool is_const = token_is(token_at(tokens, current), 'KEYWORD', 'const')
-    if (is_const):
-        current += 1
-    Token first = token_at(tokens, current)
-    if (is_const):
-        int const_binding_end = type_end(tokens, current)
-        if (const_binding_end >= tokens.length()):
-            throw parser_error(first, 'expected typed const foreach binding')
-        if (token_at(tokens, const_binding_end).kind != 'IDENTIFIER'):
-            throw parser_error(first, 'expected typed const foreach binding')
-    if (first.kind == 'KEYWORD' || first.kind == 'IDENTIFIER'):
-        int after_type = type_end(tokens, current)
-        if (after_type < tokens.length() && token_at(tokens, after_type).kind == 'IDENTIFIER'):
-            BindingParseResult typed_binding = parse_typed_binding(tokens, current)
-            binding = typed_binding.binding
-            current = typed_binding.next_index
-        else:
-            Token name_token = token_at(tokens, current)
-            if (name_token.kind != 'IDENTIFIER'):
-                throw parser_error(name_token, 'expected loop binding')
-            binding = name_token.value
-            current += 1
+    string[] names = []
+    string temp = ''
+    if ((is_const || is_var) && token_is(tokens[current], 'SYMBOL', '(') && !tuple_binding_starts(tokens, current)):
+        current = parse_unpack_names(tokens, current, names)
+        temp = '$unpack' + index.to_string()
+        binding = '? ' + temp
     else:
-        Token name_token = token_at(tokens, current)
-        if (name_token.kind != 'IDENTIFIER'):
-            throw parser_error(name_token, 'expected loop binding')
-        binding = name_token.value
-        current += 1
-
-    if (is_const):
-        binding = 'const ' + binding
+        Token first = tokens[current]
+        if (first.kind == 'IDENTIFIER' && (is_var || token_is(tokens[current + 1], 'SYMBOL', ':') || token_is(tokens[current + 1], 'KEYWORD', 'in'))):
+            binding = '? ' + first.value
+            current += 1
+        else:
+            BindingParseResult typed = parse_typed_binding(tokens, current)
+            binding = typed.binding
+            current = typed.next_index
+        if (is_const):
+            binding = 'const ' + binding
 
     Token separator = token_at(tokens, current)
     if (token_is(separator, 'SYMBOL', ':') || token_is(separator, 'KEYWORD', 'in')):
@@ -945,6 +1114,8 @@ ParseResult parse_for_each_statement(Token[] tokens, int index):
     else:
         throw parser_error(separator, 'expected : or in')
     ParseResult iterable = parse_expression(tokens, current)
+    if (iterable.node.kind == 'Array' && iterable.node.children.is_empty() && (binding.starts_with('? ') || binding.starts_with('const ? '))):
+        throw diagnostic_at(token_diagnostic_location(tokens[current]), 'cannot infer foreach element type from an empty array')
     current = expect_symbol(tokens, iterable.next_index, ')')
     ParseNodesResult body = ParseNodesResult([], current)
     if (token_is(token_at(tokens, current), 'SYMBOL', ':')):
@@ -957,6 +1128,8 @@ ParseResult parse_for_each_statement(Token[] tokens, int index):
         throw parser_error(token_at(tokens, current), 'expected foreach body')
 
     Node[] children = [iterable.node]
+    if (!names.is_empty()):
+        append_unpack_bindings(children, names, temp, keyword)
     for (Node statement in body.nodes):
         children.push(statement)
     return ParseResult(Node('ForEach', binding, children), body.next_index)
@@ -1093,8 +1266,23 @@ ParseResult parse_switch_statement(Token[] tokens, int index):
 
 map<string, string> FUNCTION_DECLARATION_LOCATIONS = {}
 
+# Keep operator available as an ordinary identifier outside this header.
+bool record_operator_header(Token[] tokens, int index):
+    if (index + 3 >= tokens.length() || !token_is(tokens[index + 1], 'IDENTIFIER', 'operator')):
+        return false
+    return tokens[index + 2].kind == 'SYMBOL' && tokens[index + 2].value != '=' && token_is(tokens[index + 3], 'SYMBOL', '(')
+
+string record_operator_name(string symbol):
+    if (symbol == '+'):
+        return 'operator.add'
+    if (symbol == '-'):
+        return 'operator.subtract'
+    return ''
+
 FunctionDeclParseResult parse_function_declaration_parts(Token[] tokens, int index, bool is_cached, bool is_private):
     string return_type = parse_type(tokens, index)
+    if (return_type == 'var'):
+        throw parser_error(token_at(tokens, index), 'functions require an explicit return type')
     int current = type_end(tokens, index)
     Token name_token = token_at(tokens, current)
     if (name_token.kind != 'IDENTIFIER'):
@@ -1102,6 +1290,30 @@ FunctionDeclParseResult parse_function_declaration_parts(Token[] tokens, int ind
     if (is_private && name_token.value == 'main'):
         throw parser_error(name_token, 'private main functions are not supported')
     current += 1
+    if (record_operator_header(tokens, index)):
+        Token symbol = tokens[current]
+        string internal = record_operator_name(symbol.value)
+        if (internal == ''):
+            throw parser_error(symbol, 'only binary + and - can be overloaded')
+        if (is_private || is_cached):
+            throw parser_error(name_token, 'record operators cannot be private or cached')
+        name_token = Token('IDENTIFIER', internal, symbol.line, symbol.column)
+        current += 1
+    string[] type_params = []
+    if (token_is(token_at(tokens, current), 'SYMBOL', '<')):
+        if (is_cached || is_private || name_token.value == 'main'):
+            throw parser_error(name_token, 'generic functions require an ordinary function declaration')
+        current += 1
+        while (true):
+            Token parameter = token_at(tokens, current)
+            if (parameter.kind != 'IDENTIFIER' || type_params.contains(parameter.value)):
+                throw parser_error(parameter, 'expected a distinct type parameter')
+            type_params.push(parameter.value)
+            current += 1
+            if (!token_is(token_at(tokens, current), 'SYMBOL', ',')):
+                break
+            current += 1
+        current = expect_symbol(tokens, current, '>')
     current = expect_symbol(tokens, current, '(')
 
     string[] params = []
@@ -1133,16 +1345,20 @@ FunctionDeclParseResult parse_function_declaration_parts(Token[] tokens, int ind
 
     if (!is_private && !DIAGNOSTIC_FILES.is_empty()):
         FUNCTION_DECLARATION_LOCATIONS[name_token.value + '(' + join_type_strings(params, ', ') + ')'] = token_diagnostic_location(name_token)
-    return FunctionDeclParseResult(return_type, name_token.value, params, body.nodes, body.next_index, is_cached, is_private)
+    return FunctionDeclParseResult(return_type, name_token.value, type_params, params, body.nodes, body.next_index, is_cached, is_private)
 
 ParseResult parse_function_declaration(Token[] tokens, int index, bool is_cached, bool is_private):
     FunctionDeclParseResult function_decl = parse_function_declaration_parts(tokens, index, is_cached, is_private)
     Node[] children = []
+    for (string parameter in function_decl.type_params):
+        children.push(Node('TypeParam', parameter, []))
     for (string param_binding in function_decl.params):
         children.push(Node('Param', param_binding, []))
     for (Node statement in function_decl.body_nodes):
         children.push(statement)
     string kind = 'Function'
+    if (!function_decl.type_params.is_empty()):
+        kind = 'GenericFunction'
     if (function_decl.is_cached):
         kind = 'CachedFunction'
         if (function_decl.is_private):
@@ -1153,6 +1369,14 @@ ParseResult parse_function_declaration(Token[] tokens, int index, bool is_cached
 
 ParseResult parse_statement(Token[] tokens, int index):
     Token token = token_at(tokens, index)
+
+    if (PARSING_TEST && token_is(token, 'IDENTIFIER', 'assert') && token_is(token_at(tokens, index + 1), 'SYMBOL', '(')):
+        ParseResult condition = parse_expression(tokens, index + 2)
+        int end = expect_symbol(tokens, condition.next_index, ')')
+        string location = token_diagnostic_location(token)
+        Node message = Node('String', diagnostic_at(location, 'assertion failed'), [])
+        Node failed = Node('Unary', '!', [condition.node])
+        return ParseResult(Node('If', location, [failed, Node('Throw', '', [message])]), end)
 
     if (token.kind == 'IDENTIFIER' && token_is(token_at(tokens, index + 1), 'SYMBOL', ':')):
         int loop_index = index + 2
@@ -1210,7 +1434,9 @@ ParseResult parse_statement(Token[] tokens, int index):
         if (token_is(token_at(tokens, index + 1), 'KEYWORD', 'private')):
             throw parser_error(token_at(tokens, index + 1), 'private cached functions are not supported')
         return parse_function_declaration(tokens, index + 1, true, false)
-    if (token_is(token, 'KEYWORD', 'const') || token.kind == 'KEYWORD' || token.kind == 'IDENTIFIER'):
+    if (starts_inferred_binding(tokens, index)):
+        return parse_variable_declaration(tokens, index)
+    if (token_is(token, 'SYMBOL', '(') || token.kind == 'KEYWORD' || token.kind == 'IDENTIFIER'):
         int type_index = index
         if (token_is(token, 'KEYWORD', 'const')):
             type_index = index + 1
@@ -1224,7 +1450,7 @@ ParseResult parse_statement(Token[] tokens, int index):
                     if (!token_is(token_at(tokens, probe + 1), 'SYMBOL', ']')):
                         break
                     probe += 2
-                if (probe < tokens.length() && token_is(token_at(tokens, probe), 'SYMBOL', '(')):
+                if (probe < tokens.length() && (token_is(token_at(tokens, probe), 'SYMBOL', '(') || token_is(token_at(tokens, probe), 'SYMBOL', '<'))):
                     return parse_function_declaration(tokens, index, false, false)
                 if (probe < tokens.length() && token_is(token_at(tokens, probe), 'SYMBOL', '=')):
                     return parse_variable_declaration(tokens, index)
@@ -1368,17 +1594,49 @@ string instantiate_record_type(string type_name, RecordTemplate[] templates, map
         append_generic_source(prefix, keyword + concrete + '(' + join_type_strings(fields, ', ') + ');', true)
     return concrete + suffix
 
+private void append_entry_helper(string concrete, string[] args, map<string, bool> helpers, Token[] prefix):
+    if (!helpers.contains(concrete)):
+        helpers[concrete] = true
+        string source = concrete + '[] __tb_entries_' + concrete + '(const map<' + join_type_strings(args, ', ') + '> counts):\n'
+        source += '    ' + concrete + '[] result = []\n'
+        if (args[0].ends_with('[][]')):
+            source += '    for (int i = 0; i < counts.length(); i++):\n        ' + args[0] + ' key = counts.__tb_grid_key_at(i)\n'
+        else:
+            string key_method = 'keys'
+            if (args[0] == 'int'):
+                key_method = 'int_keys'
+            source += '    ' + args[0] + '[] keys = counts.' + key_method + '()\n    for (' + args[0] + ' key : keys):\n'
+        source += '        result.push(' + concrete + '(key, counts[key]))\n    return result\n'
+        append_generic_source(prefix, source, true)
+
+Node[] inferred_frequency_entries(string key, string concrete, bool declared):
+    Token[] tokens = []
+    if (!declared):
+        string display = GENERIC_RECORD_DISPLAY_NAMES.contains(key) ? GENERIC_RECORD_DISPLAY_NAMES[key] : key
+        GENERIC_RECORD_DISPLAY_NAMES[concrete] = 'Entry<' + display + ', int>'
+        append_generic_source(tokens, 'record ' + concrete + '(' + key + ' key, int value)\n', true)
+    map<string, bool> helpers = {}
+    append_entry_helper(concrete, [key, 'int'], helpers, tokens)
+    tokens.push(Token('EOF', '', 0, 0))
+    return parse_specialized_program(tokens).children
+
 Token[] specialize_record_tokens(Token[] tokens):
     RecordTemplate[] templates = []
     map<string, int> by_name = {}
     map<string, bool> integer_enums = {}
     bool map_entries = false
+    bool frequencies = false
+    bool groups = false
     string module_id = ''
     for (int i = 0; i + 2 < tokens.length(); i++):
         if (tokens[i].kind == 'MODULE'):
             module_id = tokens[i].value
         if (token_is(tokens[i], 'IDENTIFIER', 'entries') && token_is(tokens[i + 1], 'SYMBOL', '(')):
             map_entries = true
+        if (token_is(tokens[i], 'IDENTIFIER', 'frequencies')):
+            frequencies = true
+        if (token_is(tokens[i], 'IDENTIFIER', 'group_by')):
+            groups = true
         if (token_is(tokens[i], 'KEYWORD', 'enum')):
             Node enumeration = parse_enum_declaration(tokens, i).node
             if (!enumeration.children.is_empty() && enumeration.children[0].value.contains('=')):
@@ -1469,26 +1727,29 @@ Token[] specialize_record_tokens(Token[] tokens):
             if (is_map):
                 args[arg_index] = entry_storage_type(args[arg_index], integer_enums)
         string concrete = instantiate_record_type(template_name + '<' + join_type_strings(args, ', ') + '>', templates, by_name, declared, integer_enums, prefix, token, 0)
-        if (is_map && !helpers.contains(concrete)):
-            helpers[concrete] = true
-            string source = concrete + '[] __tb_entries_' + concrete + '(const map<' + join_type_strings(args, ', ') + '> counts):\n'
-            source += '    ' + concrete + '[] result = []\n'
-            if (args[0].ends_with('[][]')):
-                source += '    for (int i = 0; i < counts.length(); i++):\n        ' + args[0] + ' key = counts.__tb_grid_key_at(i)\n'
-            else:
-                string key_method = 'keys'
-                if (args[0] == 'int'):
-                    key_method = 'int_keys'
-                source += '    ' + args[0] + '[] keys = counts.' + key_method + '()\n    for (' + args[0] + ' key : keys):\n'
-            source += '        result.push(' + concrete + '(key, counts[key]))\n    return result\n'
-            append_generic_source(prefix, source, true)
         if (is_map):
+            append_entry_helper(concrete, args, helpers, prefix)
             rewritten.push(token)
         else:
             rewritten.push(Token('IDENTIFIER', concrete, token.line, token.column))
             if (pending > 0):
                 rewritten.push(Token('SYMBOL', '>', token.line, token.column))
             i = j - 1
+    # Inferred maps can reach entries() without a map declaration in the source.
+    if (map_entries && (frequencies || groups)):
+        string[] values = []
+        if (frequencies):
+            values.push('int')
+            for (string key : ['bool', 'num']):
+                string concrete = instantiate_record_type('Entry<' + key + ', int>', templates, by_name, declared, integer_enums, prefix, tokens[0], 0)
+                append_entry_helper(concrete, [key, 'int'], helpers, prefix)
+        if (groups):
+            values.push('int[]')
+            values.push('string[]')
+        for (string key : ['int', 'string']):
+            for (string value : values):
+                string concrete = instantiate_record_type('Entry<' + key + ', ' + value + '>', templates, by_name, declared, integer_enums, prefix, tokens[0], 0)
+                append_entry_helper(concrete, [key, value], helpers, prefix)
     for (Token token : rewritten):
         prefix.push(token)
     prefix.push(body[body.length() - 1])
@@ -1499,14 +1760,53 @@ Node parse_program(Token[] tokens):
         return parse_specialized_program(specialize_record_tokens(tokens))
     return parse_specialized_program(tokens)
 
+private Node test_print(Node value):
+    return Node('ExprStmt', '', [Node('Call', 'print', [value])])
+
+# Use ordinary calls and catches so each test has its own locals and cleanup.
+private Node test_runner(string[] labels):
+    Node failures = Node('Identifier', 'tests.failed', [])
+    Node one = Node('Int', '1', [])
+    Node[] body = [Node('VarDecl', 'int tests.failed', [Node('Int', '0', [])])]
+    int index = 0
+    for (string label : labels):
+        string suffix = index.to_string()
+        string error_name = 'tests.error.' + suffix
+        Node call = Node('Call', 'tests.case.' + suffix, [])
+        Node increment = Node('Assign', '', [failures, Node('Binary', '+', [failures, one])])
+        Node report = test_print(Node('Binary', '+', [Node('String', 'FAIL ' + label + ': ', []), Node('Identifier', error_name, [])]))
+        Node handler = Node('Catch', 'string ' + error_name, [increment, report])
+        body.push(Node('Try', '', [Node('ExprStmt', '', [call]), test_print(Node('String', 'PASS ' + label, [])), handler]))
+        index += 1
+    Node summary = Node('Binary', '+', [Node('String', labels.length().to_string() + ' tests, failed: ', []), failures])
+    body.push(test_print(summary))
+    body.push(Node('If', '', [Node('Binary', '>', [failures, Node('Int', '0', [])]), Node('Return', '', [one])]))
+    body.push(Node('Return', '', [Node('Int', '0', [])]))
+    return Node('Function', 'int main', body)
+
 Node parse_specialized_program(Token[] tokens):
     Node[] statements = []
+    string[] tests = []
     int current = skip_statement_separators(tokens, 0)
 
     while (!token_is(token_at(tokens, current), 'EOF', '')):
         if (token_at(tokens, current).kind == 'MODULE'):
             statements.push(Node('ModuleMarker', token_at(tokens, current).value, []))
             current += 1
+            continue
+        if (token_is(tokens[current], 'IDENTIFIER', 'test') && token_at(tokens, current + 1).kind == 'STRING'):
+            string label = tokens[current + 1].value
+            current += 2
+            if (token_is(tokens[current], 'SYMBOL', ':')):
+                current = expect_kind(tokens, current + 1, 'NEWLINE')
+            else if (!token_is(tokens[current], 'SYMBOL', '{')):
+                throw parser_error(tokens[current], 'expected test body')
+            PARSING_TEST = true
+            ParseNodesResult body = parse_block(tokens, current)
+            PARSING_TEST = false
+            statements.push(Node('Function', 'void tests.case.' + tests.length().to_string(), body.nodes))
+            tests.push(label)
+            current = skip_statement_separators(tokens, body.next_index)
             continue
         if (token_is(token_at(tokens, current), 'KEYWORD', 'private')):
             int function_start = current + 1
@@ -1552,10 +1852,20 @@ Node parse_specialized_program(Token[] tokens):
             statements.push(private_function.node)
             current = skip_statement_separators(tokens, private_function.next_index)
             continue
+        if (record_operator_header(tokens, current)):
+            ParseResult operator_decl = parse_function_declaration(tokens, current, false, false)
+            statements.push(operator_decl.node)
+            current = skip_statement_separators(tokens, operator_decl.next_index)
+            continue
         ParseResult statement = parse_statement(tokens, current)
         statements.push(statement.node)
         current = skip_statement_separators(tokens, statement.next_index)
 
+    if (!tests.is_empty()):
+        for (Node decl : statements):
+            if (decl.kind.ends_with('Function') && decl.value.ends_with(' main')):
+                throw 'test blocks generate their own main function'
+        statements.push(test_runner(tests))
     return Node('Program', '', statements)
 
 Node parse_source(string source):

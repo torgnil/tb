@@ -1,13 +1,18 @@
 ; The first field of each entry is passed to the existing comparator ABI.
 %tb_prio_entry = type { i64, i64 }
-%tb_prio_heap = type { ptr, ptr, i32, i32, i64 }
+%tb_prio_heap = type { ptr, ptr, i32, i32, i64, i64, ptr }
 
 define private ptr @tb_prio_heap_new(i32 %len, ptr %cmp) {
+  %heap = call ptr @tb_prio_heap_allocate(i32 %len, ptr %cmp, i64 32)
+  ret ptr %heap
+}
+
+define private ptr @tb_prio_heap_allocate(i32 %len, ptr %cmp, i64 %header_bytes) {
 entry:
   %negative = icmp slt i32 %len, 0
   br i1 %negative, label %abort, label %create
 create:
-  %heap = call ptr @malloc(i64 32)
+  %heap = call ptr @malloc(i64 %header_bytes)
   %failed = icmp eq ptr %heap, null
   br i1 %failed, label %abort, label %check.empty
 check.empty:

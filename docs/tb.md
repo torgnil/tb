@@ -13,7 +13,7 @@ Checklist
 - Compile-time vs runtime folding rules
 - Standard library function reference
 
-Note: examples use single-quoted strings (tb requires single quotes). All `int` values are 64-bit. Programs must declare an explicit entry point such as `int main(string[] args) { ... }` or `int main(string[] args): ...`.
+Note: examples use single-quoted strings (tb requires single quotes). All `int` values are 64-bit. Except for test suites, programs must declare an explicit entry point such as `int main(string[] args) { ... }` or `int main(string[] args): ...`.
 
 ---
 
@@ -34,6 +34,53 @@ int main(string[] args):
 
 Build and invocation details are documented in the repository or release `README.md`. This document focuses on language and standard library behavior.
 
+### Checking a source file
+
+Use the compiler directly to check a program without writing LLVM or
+build metadata. In a source checkout, run `bin/tb --check example.tb`.
+For a release bundle, run `./tb-ir --check example.tb` on macOS or Linux
+or `.\tb.exe --check .\example.tb` on Windows. Success is silent with
+exit status 0. On failure the compiler prints its first diagnostic to
+stdout and exits with status 1.
+This includes the compiler's LLVM generation checks. It does not invoke
+clang, link or run the program.
+
+Editors can pass `--check --editor --snapshot buffer.txt example.tb` to the compiler.
+The snapshot supplies the main file's text. Imports resolve from the
+original file's directory and use saved files. With `--editor`, the first line of an error is
+`tb-error LINE COLUMN FILE` followed by the message on subsequent lines.
+The filename occupies the rest of the header and can contain spaces.
+Lines and UTF-8 byte columns start at 1. Errors without a location
+use `tb-error 0 0`. Check mode rejects output paths and `--profile-phases`.
+
+### Writing tests
+
+Put top-level test blocks in a separate file such as `math_tests.tb`.
+Build it like any other program and run the resulting executable.
+From the repository root, use `./tb.sh math_tests.tb` followed by `./math_tests`.
+In the macOS and Linux bundles use `./tb math_tests.tb` for the build.
+On Windows use `.\tb.ps1 .\math_tests.tb` and run `.\math_tests.exe`.
+
+```tb
+test 'sum of integers':
+    int[] numbers = [2, 3]
+    assert(numbers.sum() == 5)
+
+test 'empty sum' {
+    int[] numbers = [];
+    assert(numbers.sum() == 0);
+}
+```
+
+The compiler supplies `main` when it sees a test block. Do not define your own
+`main` in the suite or its imports. Tests run in declaration order after
+import expansion. Each has separate locals and shares program globals.
+Inside a test, `assert(condition)` evaluates its boolean condition once.
+A false condition throws an assertion failure with the source file, line
+and column. An uncaught exception fails that test and the runner continues
+with the next one. The runner prints each result and a summary, then exits
+with status 0 on success or 1 if any test failed.
+
 2. Lexical rules
 
 - Strings: single quotes only. Example: `'hello'`.
@@ -53,7 +100,7 @@ Build and invocation details are documented in the repository or release `README
 
 3. Program structure and entry point
 
-- Every runnable program must declare `int main(string[] args) { ... }` or `int main(string[] args): ...` as the entry point.
+- Declare `int main()` or `int main(string[] args)` using braces or indentation. Test suites generate their own entry point.
 - `args[0]` is the executable path from the generated `main(argc, argv)` wrapper. User-supplied CLI arguments start at `args[1]`.
 - The entry wrapper copies process arguments into the `string[]` binding; the native backend releases that owned array and its copied strings when `main` returns normally.
 - There is currently no built-in “user args only” helper; use manual indexing/slicing patterns or helpers such as `has_flag(args, '--flag')` and `option_value(args, '--opt')` on the full `args` array.
@@ -153,6 +200,18 @@ import cycle is a compiler error.
 4. Types
 
 - int — 64-bit signed integer.
+- byte — unsigned integer from 0 through 255. Use `n.to_byte()` to narrow an
+  integer and `b.to_int()` before arithmetic. Out-of-range conversion raises
+  `byte: value outside 0..255` without wrapping.
+  - `byte[]` stores one byte per element. Convert an `int[]` with
+    `.to_bytes()` (checks every element) and convert back with `.to_ints()`.
+    Both conversions produce independent arrays.
+  - Use `byte[] data = [0, 128, 255].to_bytes()` or `byte[] data = []`.
+    Indexed writes and `push` take a byte, for example `data[0] = 13.to_byte()`.
+    Indexing and iteration yield bytes. Slices and `copy()` are independent.
+  - Byte arrays support equality, `length`, `is_empty`, `extend`, `+=`, `clear`,
+    `fill`, `insert`, `remove_at`, `reverse`, `last`, `pop`, `contains`, `in`, `index_of`, and integer `sum`.
+    Use `.to_ints()` for other integer array operations.
 - void — no return value; valid for function return types such as `void log(string s) { ... }`.
 - num — fixed-point numeric type (decimal stored as integer value + scale).
 - Numeric comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) compare the represented decimal values exactly across scales. `min` and `max` use the same comparison and preserve the selected operand's scale; equal values select the right operand.
@@ -167,6 +226,10 @@ import cycle is a compiler error.
     To change the stored set directly, use `graph.get_or_insert(id, {}).add(neighbor)`.
     For example, adding the same neighbor twice leaves one edge. Replacing
     `graph[id]` leaves any previously read sets unchanged.
+  - `map<bool, int>` and `map<num, int>` support counts keyed by boolean or
+    decimal values. Their `keys()` and `values()` arrays use insertion order.
+    Numerically equal keys such as `1.50` and `1.5` share a count, retaining
+    the first key's scale. Lookup and insertion scan the keys linearly.
   - Maps with declared record keys support `int`, `bool` and `string` values.
     Key fields can be integers,
     booleans, strings, or nested records of the same kinds. Equality and hashing use
@@ -176,7 +239,7 @@ import cycle is a compiler error.
     `Entry<Pos, string>[]` in insertion order. Replacing a value keeps its
     position and leaves earlier snapshots unchanged.
   - `counts.entries()` returns a snapshot of type `Entry<K, V>[]`. Both `Entry<K, V>` and `.entries()` are built in. Each record keeps its typed `key` and `value` together during sorting or reversal. For example, a `map<string, int[]>` produces `Entry<string, int[]>[]`. String and array keys follow insertion order. Integer keys follow `int_keys()` order.
-  - The native backend supports `int`, `string`, and `int[]` keys, plus direct `int[][]` keys with `bool`, `int`, `string`, `bool[]`, `int[]`, or `string[]` values. `map<int[], bool>`, `map<int[], int>`, `map<int[], string>`, `map<int[], bool[]>`, `map<int[], int[]>`, and `map<int[], string[]>` compare keys by length and ordered signed integer elements. `map<int[][], bool>`, `map<int[][], int>`, `map<int[][], string>`, `map<int[][], bool[]>`, `map<int[][], int[]>`, and `map<int[][], string[]>` compare keys by ordered deep integer contents. The map stores an independent snapshot of each inserted key; later changes to the source array or rows do not change the stored key. Duplicate keys replace the value and keep the first key's insertion position. Direct `int[]` key maps support indexing, membership, copying, and `keys()` snapshots; direct `int[][]` key maps support indexing, membership, and copying. `map<int[], bool>` stores primitive boolean values and `values()` returns an independent `bool[]` snapshot. `map<int[][], int>` returns an independent ordered `int[]` snapshot from `values()`, `map<int[][], int[]>` returns an ordered independent `int[][]` snapshot, `map<int[][], string[]>` returns an ordered independent `string[][]` snapshot, and `map<int[][], bool[]>` returns an ordered independent `bool[][]` snapshot. `map<int[], string>` and `map<int[][], string>` retain managed borrowed strings, copy unmanaged borrowed text, and transfer owned string temporaries; replacement prepares the new value before releasing the previous one. `map<int[], bool[]>`, `map<int[], int[]>`, `map<int[], string[]>`, `map<int[][], int[]>`, and `map<int[][], string[]>` copy borrowed rows when stored, transfer owned rows, and return an owned independent row snapshot on indexed reads. A missing array-valued read returns a new empty owned row; changing that array does not insert a key, so use `contains` to distinguish a missing key. A missing direct string read returns the existing null string value; use `contains` to distinguish a missing key from a stored empty string. Indexed `+=` on direct array-key string-valued maps accepts a string or integer right-hand side and treats a missing value as empty text. Its old value is retained before the right-hand side runs, so that side may safely replace the same entry. A bare empty `[]` used directly as a key in indexing, membership, `contains`, or a typed map literal receives the appropriate `int[]` or `int[][]` key type in the matching direct map context. `keys()` returns an owned `int[][]` snapshot for `int[]` keys; it is not supported for `int[][]` keys because the language cannot represent the required `int[][][]` result. `values()` returns ordered snapshots for `map<int[], int[]>` and `map<int[][], int[]>` (`int[][]`), `map<int[], bool[]>` and `map<int[][], bool[]>` (`bool[][]`), `map<int[], string[]>` and `map<int[][], string[]>` (`string[][]`); every row is an independent copy. The `bool[][]` result supports local and global bindings or function return, length and `is_empty` queries, row indexing and boolean indexing/assignment. Function parameters borrow the grid: mutations affect the caller, callees do not free the parameter, and returning a parameter creates an independent deep snapshot. Owned temporary arguments are released after a normal helper call. Record fields are supported. These array-key map forms are supported as direct bindings, globals, function types, or record fields. Some nested combinations are accepted by existing generic map handling, but arbitrary nesting is not guaranteed; thread-pool transfer remains unsupported. Global maps follow process-lifetime retention, including replacement.
+  - The native backend also supports `int`, `string`, and `int[]` keys, plus direct `int[][]` keys with `bool`, `int`, `string`, `bool[]`, `int[]`, or `string[]` values. `map<int[], bool>`, `map<int[], int>`, `map<int[], string>`, `map<int[], bool[]>`, `map<int[], int[]>`, and `map<int[], string[]>` compare keys by length and ordered signed integer elements. `map<int[][], bool>`, `map<int[][], int>`, `map<int[][], string>`, `map<int[][], bool[]>`, `map<int[][], int[]>`, and `map<int[][], string[]>` compare keys by ordered deep integer contents. The map stores an independent snapshot of each inserted key; later changes to the source array or rows do not change the stored key. Duplicate keys replace the value and keep the first key's insertion position. Direct `int[]` key maps support indexing, membership, copying, and `keys()` snapshots; direct `int[][]` key maps support indexing, membership, and copying. `map<int[], bool>` stores primitive boolean values and `values()` returns an independent `bool[]` snapshot. `map<int[][], int>` returns an independent ordered `int[]` snapshot from `values()`, `map<int[][], int[]>` returns an ordered independent `int[][]` snapshot, `map<int[][], string[]>` returns an ordered independent `string[][]` snapshot, and `map<int[][], bool[]>` returns an ordered independent `bool[][]` snapshot. `map<int[], string>` and `map<int[][], string>` retain managed borrowed strings, copy unmanaged borrowed text, and transfer owned string temporaries; replacement prepares the new value before releasing the previous one. `map<int[], bool[]>`, `map<int[], int[]>`, `map<int[], string[]>`, `map<int[][], int[]>`, and `map<int[][], string[]>` copy borrowed rows when stored, transfer owned rows, and return an owned independent row snapshot on indexed reads. A missing array-valued read returns a new empty owned row; changing that array does not insert a key, so use `contains` to distinguish a missing key. A missing direct string read returns the existing null string value; use `contains` to distinguish a missing key from a stored empty string. Indexed `+=` on direct array-key string-valued maps accepts a string or integer right-hand side and treats a missing value as empty text. Its old value is retained before the right-hand side runs, so that side may safely replace the same entry. A bare empty `[]` used directly as a key in indexing, membership, `contains`, or a typed map literal receives the appropriate `int[]` or `int[][]` key type in the matching direct map context. `keys()` returns an owned `int[][]` snapshot for `int[]` keys; it is not supported for `int[][]` keys because the language cannot represent the required `int[][][]` result. `values()` returns ordered snapshots for `map<int[], int[]>` and `map<int[][], int[]>` (`int[][]`), `map<int[], bool[]>` and `map<int[][], bool[]>` (`bool[][]`), `map<int[], string[]>` and `map<int[][], string[]>` (`string[][]`); every row is an independent copy. The `bool[][]` result supports local and global bindings or function return, length and `is_empty` queries, row indexing and boolean indexing/assignment. Function parameters borrow the grid: mutations affect the caller, callees do not free the parameter, and returning a parameter creates an independent deep snapshot. Owned temporary arguments are released after a normal helper call. Record fields are supported. These array-key map forms are supported as direct bindings, globals, function types, or record fields. Some nested combinations are accepted by existing generic map handling, but arbitrary nesting is not guaranteed; thread-pool transfer remains unsupported. Global maps follow process-lifetime retention, including replacement.
   - A scalar integer-backed enum used as a map key or value has the same `int` representation as an ordinary integer, so enum maps interoperate with maps that use the equivalent `int` type. One- and two-dimensional integer-backed enum arrays are supported as map values using the existing `int[]` and `int[][]` representations. One-dimensional enum arrays can also be keys in the direct `map<Opcode[], bool>`, `map<Opcode[], int>`, `map<Opcode[], string>`, `map<Opcode[], bool[]>`, `map<Opcode[], int[]>`, and `map<Opcode[], string[]>` forms. Two-dimensional enum arrays can be keys in direct `map<Opcode[][], bool>`, `map<Opcode[][], int>`, `map<Opcode[][], string>`, `map<Opcode[][], bool[]>`, `map<Opcode[][], int[]>`, and `map<Opcode[][], string[]>` forms; `map<int[][], bool>`, `map<int[][], int>`, `map<int[][], string>`, `map<int[][], bool[]>`, `map<int[][], int[]>`, `map<int[][], string[]>`, `map<Opcode[][], bool>`, `map<Opcode[][], int>`, `map<Opcode[][], string>`, `map<Opcode[][], bool[]>`, `map<Opcode[][], int[]>`, and `map<Opcode[][], string[]>` keys use deep content equality and snapshot the outer array and each non-null row when stored, so later source mutation does not change a key. Null rows compare equal only to null rows and differ from empty rows. Integer and enum array keys with equal contents address the same entry. Other value types, nested maps, and deeper-rank array keys remain unsupported. These rules apply to local and global bindings, function parameters and results, and direct record fields. Map subscript reads and writes require the key expression to match `K`; assignments require the stored expression to match `V`. A bare empty `[]` assigned to an array-valued map value receives the array type from the target, including integer-backed enum arrays. A bare empty `{}` assigned to a map value receives that map type from the target. Empty rows inside a map literal receive the appropriate array type, including normalized `int[]` rows inside a `Code[][]` value, when the literal initializes or reassigns a typed map, initializes or replaces a matching record map field, or is returned directly from a function declared to return the corresponding map type. This applies to local and global declarations, including const maps. Const string and integer keys and const stored values use their underlying types for matching. Const maps support reads but cannot be mutated.
   - Native array bindings require matching known types when initialized or reassigned, including mutable parameters and globals. Top-level `const` is ignored for matching, integer-backed enum arrays use their integer representation, and supported empty array literals receive their existing context. Unknown types remain deferred. For example, an `int[]` binding cannot take a `bool[]` value.
 - A known map used to initialize or reassign a map binding must have the same complete normalized type, including key, value, nested container, array rank, and declared record identity. A top-level `const` qualifier is ignored. This applies to local and global bindings and mutable parameters; an unknown type remains deferred. Empty maps and supported empty map-literal rows first receive their existing target context, then undergo the same type check. For example, `map<int, int> numbers = source;` rejects a known `map<int, string>` source.
@@ -279,6 +342,23 @@ storage behavior.
 
   `string s = 'hello';`
 
+- Local declarations with inferred types
+
+  ```tb
+  const row = 'abc'
+  const width = row.length()
+  var total = 0
+  for (var i = 0; i < width; i += 1):
+      total += i
+  ```
+
+  The initializer determines the type once. Here `total` is a mutable
+  `int` and `width` follows the same rules as `const int width`. Later
+  assignments must match the inferred type. Give an explicit type when
+  the initializer alone is ambiguous, as in `int[] ids = []` or
+  `map<string, int> counts = {}`. Globals, function parameters and
+  function results still require explicit types.
+
 Ordinary function locals have lexical scope. A declaration becomes visible after
 its initializer, so an inner `int value = value + 1` reads the previously visible
 `value`. Inner blocks may shadow locals, parameters, or globals with a different
@@ -304,6 +384,88 @@ captures resolve to the nearest binding visible when submission occurs.
   type and can be used as an array element or a typed lambda parameter.
   A record constructor may share a name with a mutating builtin, such as `record pop(bool[] flags);`; passing a const array to that constructor is accepted and the record receives its normal array snapshot. The collision does not affect UFCS dispatch: `flags.pop()` and `words.pop()` still remove and return the last boolean or string, while `pop(flags)` constructs the record. A user-defined function named `pop` keeps its normal precedence.
   By convention, fixed configuration values and named constants use `UPPER_CASE`.
+
+- Generic functions
+
+  Ordinary top-level functions can declare type parameters after the name.
+  Direct calls and UFCS infer them from the arguments.
+
+  ```tb
+  T first<T>(const T[] items):
+      return items[0]
+
+  T[] every_other<T>(const T[] items):
+      T[] result = []
+      for (int i = 0; i < items.length(); i += 2):
+          result.push(items[i])
+      return result
+
+  int main():
+      print(first([3, 5]))                   # 3
+      print(['red', 'blue'].first())         # red
+      print([1, 2, 3, 4].every_other())      # [1, 3]
+      return 0
+  ```
+
+  A parameter can stand for a concrete value type, including a record, or
+  occur inside an array, map or set type. For example,
+  `V lookup<K, V>(const map<K, V> values, K key)` infers both types from
+  the map and checks that the key agrees. Each type parameter must be
+  inferable from arguments. A bare `[]` alone supplies no element type.
+  Give empty arrays a type before calling `first` or similar functions.
+  Ordinary bounds checks still apply.
+
+  The compiler generates one function per concrete type combination and
+  checks operations in the specialized body. For example, subtraction
+  requires numeric operands. Use a distinct function name for each template.
+  Explicit type arguments at call sites, generic overloads, and local,
+  private or cached generic functions are outside this initial support.
+
+- Typed tuples and multiple return values
+
+  A tuple groups two or more values in order. A function can return both
+  answers in one call. Access the elements with `item1`, `item2` and so on.
+
+  ```tb
+  (int, int) solve(string[] lines):
+      int[] values = lines.map(line -> line.to_int())
+      return (values.sum(), values.product())
+
+  int main():
+      const answers = solve(['2', '3'])
+      print(answers.item1)  # 5
+      print(answers.item2)  # 6
+      print(answers)        # (5, 6)
+      return 0
+  ```
+
+  The number, order and types of the elements must match. For example,
+  `(string, int) entry = ('red', 3)` can be passed to a parameter declared
+  as `(string, int) entry`. Each expression in a tuple literal must have a
+  known type. Bind an empty array to a typed local before using it as an
+  element. Parentheses around a single expression still group that expression.
+  Tuples use the same storage and ownership rules as records.
+
+- Unpacking local declarations
+
+  ```tb
+  const (total, product) = solve(['2', '3'])
+  var (left, right) = [10, 20]
+  left += 1
+  const (key, value) = counts.entries()[0]
+  ```
+
+  Use distinct names inside the parentheses. Each name gets the type of its
+  element. Use `const` for read-only bindings or `var` for mutable ones.
+  Tuples and arrays unpack in order. Records unpack in field declaration
+  order, so a map entry yields its key followed by its value.
+
+  The initializer runs once, before any of the new names enter scope.
+  The number of values must match exactly. A mismatch in a tuple, record
+  or array literal is a compile-time error. Other arrays are checked at
+  runtime before binding any elements. For example, unpacking three values
+  into two names throws `unpacking expected 2 values`. Patterns are flat
+  and supported in local declarations and ordinary foreach loops.
 
 - Record declaration (example):
 
@@ -461,14 +623,30 @@ relative to that directory.
 6. Expressions and operators
 
 - Arithmetic: `+`, `-`, `*`, `/`, `%`. Unary `-` accepts `int` and `num` values, including `const` values, and preserves the operand type.
-- Known operands for binary `+`, `-`, `*`, and `/` are checked before LLVM generation. Numeric arithmetic accepts `int` and `num` pairs; `+` also concatenates `string` with `string` or `int` in either order. Other known operand pairs receive a compiler diagnostic. An operand whose type is still unknown keeps the existing deferred behavior.
+- Known operands for binary `+`, `-`, `*`, and `/` are checked before LLVM generation. Numeric arithmetic accepts `int` and `num` pairs; `+` also concatenates `string` with `string` or `int` in either order. Two records can use a matching binary overload as shown below. Other known operand pairs receive a compiler diagnostic. An operand whose type is still unknown keeps the existing deferred behavior.
+- Declare binary `+` or `-` for two records with a top-level function. The result can be any declared record type. Matching uses the exact operand types in order. Swapping the operands requires a separate declaration. Neither the result type nor `const` alone distinguishes overloads. Normal precedence and function argument rules apply. These declarations cannot be private or cached and do not define compound assignments.
+
+  ```tb
+  record Point(int x, int y)
+  record Step(int dx, int dy)
+
+  Point operator +(Point p, Step delta):
+      return Point(p.x + delta.dx, p.y + delta.dy)
+
+  int main():
+      Point current = Point(2, 4)
+      Step direction = Step(1, -1)
+      print(current + direction)  # Point(x=3, y=3)
+      return 0
+  ```
+
 - Integer `%`, `&`, `|`, `^`, `<<`, and `>>` require `int` operands when their types are known; `const int` operands use their underlying `int` type. Other known types, including `num` values with scale zero, are rejected. The same rule applies to ordinary compound assignments such as `values[0] ^= mask` and `point.value %= divisor`.
 - Integer `/` and `%` use signed truncating division. Division rounds toward zero, and the remainder keeps the sign of the left operand. Examples: `(0 - 5) / 3` is `-1`, `(0 - 5) % 3` is `-2`, `5 % (0 - 3)` is `2`, and `(0 - 5) % (0 - 3)` is `-2`. A zero divisor, or `INT64_MIN` divided or remaindered by `-1`, aborts the process. Integer remainder with a zero divisor prints `integer remainder by zero` to standard output before aborting. The same rule applies in integer-array `map` operations; an empty source array performs no element operation.
 - Compile-time `num` arithmetic keeps the highest operand precision for `+`, `-`, `*`, and `/`. For example, `1.5 + 2.50` yields `4.00`, `2.50 * 1.5` yields `3.75`, and `2.50 / 1.5` yields `1.67`.
 - Bitwise integers: `&`, `|`, `^`, `<<`, `>>`.
 - Integer shifts require a non-negative shift count; a negative runtime count aborts. Counts `>= 64` shift all bits out: `x << 64` becomes `0`, and `x >> 64` becomes `0` for non-negative `x` or `-1` for negative `x`.
 - Comparison: `==`, `!=`, `<`, `<=`, `>`, `>=`.
-- `==` compares matching `int[]` or `int[][]` operands by length and element
+- `==` compares matching `int[]`, `num[]` or `int[][]` operands by length and element
   order, stopping at the first difference. Nested arrays compare row by row.
   `!=` returns the inverse. An empty array literal can take its type from
   the other operand, and skipped rows in a grown grid compare as empty rows.
@@ -487,14 +665,17 @@ relative to that directory.
 - FIFO and priority queues accept `int` and declared records. Both check
   the element type on `push`. To queue a `bool`, a `string` or an array,
   wrap it in a record such as `record Job(int rank, string name)`.
-- A FIFO `queue<int>` or `queue<Record>` can be initialized with `[]` or
+- A FIFO `queue<T>` accepts `int`, `bool`, `num`, `string`, declared records, arrays and grids. Initialize it with `[]` or
   a list of items, such as `queue<int> pending = [1, 2]`. Use `push(item)`
   to enqueue and get the new length, `pop_left()` to remove and return the
   oldest item, and `length()` or `is_empty()` to query the queue. Popping
   from an empty queue aborts. Popping takes constant time, and pushing takes
   amortized constant time. Queue bindings share the same queue. Inserting a
   borrowed record copies it, and popping a record transfers ownership to the
-  caller. Unpopped records are released when the last queue binding goes away.
+  caller. A queued string remains valid if the original variable changes.
+  Decimal items preserve their scale. Unpopped items are released when the
+  last FIFO binding goes away. Direct `push(q, item)` and `pop_left(q)`
+  also work.
   Queue types are supported for local variables, parameters, and function
   results.
 - Native `set<int>` supports up to 2147483647 distinct values. Adding another distinct value at that limit aborts. Adding an existing value preserves the length. Construction and growth also abort if a required allocation fails.
@@ -518,7 +699,7 @@ relative to that directory.
     second set. Intersection and difference keep matching and nonmatching
     rows respectively, in receiver order. For example, `[1, 2]` and `[2, 1]`
     are distinct rows in all three operations.
-- `values.to_array()` and `to_array(values)` copy a `set<int>` to an independent mutable `int[]` in insertion order. For example, `values.to_array().sum()` sums the unique elements.
+- `values.to_array()` and `to_array(values)` return an independent mutable array in insertion order, including for a const set. The result is `int[]` for `set<int>`, `string[]` for `set<string>`, `Record[]` for `set<Record>`, and `int[][]` for `set<int[]>`. Records and rows are copied so editing them leaves the set unchanged. For example, `string[] words = unique_words.to_array()` lets you sort the words without changing their order in the set.
 - `print(values)` displays integer, string, and record sets in insertion order, enclosed in braces. Record elements print their field names and values.
 - `set<Record>.union(other)` returns a new set containing the receiver's values followed by values from `other` that are not structurally equal to an earlier value. Both operands must have the same declared record type; record fields supported by set equality are `int`, `bool`, and `string`. The result owns cloned records, so adding or removing result values does not change either input. A const receiver is allowed, and a matching user-defined `union` method takes precedence.
 - `set<int>`, `set<string>`, and `set<Record>` support `intersection(other)` and
@@ -804,6 +985,39 @@ a pool whose workers are all blocked on tasks queued to it.
 - While loops: `while (cond) { ... }` or `while (cond): ...`.
 - For loops (C-style): `for (int i = 0; i < n; i++) { ... }` or `for (int i = 0; i < n; i++): ...` — lowers to structured IR with condition, body, update and end labels.
 - Foreach (array or set iteration): `for (string line : lines) { ... }`, `for (string line : lines): ...`, `for (string line in lines) { ... }`, or `for (string line in lines): ...`. Arrays of declared records can also be iterated; record fields are available through the loop binding.
+- Ordinary foreach loops can infer the element type. Use `for (const item : items)`
+  for a read-only binding or `for (var item : items)` for a mutable one.
+  A bare name such as `for (item in items)` is also mutable. Both `in`
+  and `:` work with inferred and explicit types. Use a typed source when
+  iterating an empty array, since `[]` alone has no element type.
+- Use a flat `const` or `var` pattern to unpack each tuple, record or array
+  row before running the body. The same length checks apply as in local
+  declarations. Names are scoped to the loop body. Iterating a map directly
+  yields keys. Use `entries()` for key/value pairs.
+
+  ```tb
+  map<string, int> counts = {'red': 3, 'blue': 4}
+  for (const (key, value) : counts.entries()):
+      print(key + ' ' + value.to_string())
+
+  int[][] rows = [[1, 2], [3, 4]]
+  for (var (left, right) in rows):
+      left += right
+      print(left)
+  ```
+
+- Arrays and strings support `enumerate()` and `zip(other)`. Enumeration pairs each zero-based index with its value. Zip pairs values at the same index and stops when either input ends. Strings use ordinary string indexing. Give empty arrays an element type.
+- Direct foreach loops evaluate the inputs once, left to right, without building an array of pairs. Unpack each pair or bind it to a single name and use `.item1` and `.item2`. Outside a direct loop, both methods return a reusable array of tuples.
+
+  ```tb
+  string[] words = ['red', 'blue']
+  for (const (i, word) : words.enumerate()):
+      print((i, word))
+  for (const (word, size) : words.zip([3, 4, 5])):
+      print(word.length() == size)
+  (int, string)[] indexed = words.enumerate()
+  ```
+
 - A foreach loop evaluates its iterable once and checks the current length on each iteration. Borrowed arrays keep their existing alias behavior. Owned `int[]` helper-call and literal results, plus a selected row copied from an owned `int[][]` helper result, stay alive through the loop and are released at normal completion or `break`; `continue` keeps the iterable for the next iteration, and an early function return releases it with the other owned locals.
 - An ordinary foreach over an owned `set<int>` or `set<string>` source keeps the set alive through traversal and releases it on normal completion, `break`, early return, or an escaping throw.
 - `for (string key in counts)` iterates the keys of a native `map<string, V>` for any supported value type `V`. The iterable is evaluated once and its keys are copied in `counts.keys()` order before the loop. Keys inserted inside the loop are only visible to a later traversal.
@@ -880,6 +1094,79 @@ a pool whose workers are all blocked on tasks queued to it.
 - Empty rows in a typed nested array literal use the row element type, for example `int[][] rows = [[1], []];` creates an empty `int[]` row.
 - Indexing: `arr[0]`, with negative indexing like `arr[-1]` (last element) supported for arrays and strings. Array and string subscript indices must have type `int`; const integer indices are accepted. Const strings support the same indexed reads as mutable strings; the selected character remains valid after the source binding leaves scope. For arrays, negative indices count from the end for both reads and writes: `arr[-length(arr)]` refers to the first element. Indexing the sole use of an owned `int[][]` temporary from a direct helper call or array literal copies the selected row before releasing the outer array. Bind that row to a local before iterating it so the owned row remains live through the loop and is released at scope exit. A recognized owned `int[]` or `bool[]` temporary used only for a scalar indexed read is released after index normalization and the element read. A recognized owned `string[]` temporary used only to read one string element is released after the selected string has been copied. That copied result remains valid when stored or returned and is released after a single-use scalar string operation such as printing, measuring its length, testing whether it is empty, hashing, parsing it as an integer, searching it, checking a prefix or suffix, or testing a character predicate. Named, borrowed, global, record-field, const, and otherwise reused receivers remain available to their owners. Indexed rows and records are outside this cleanup behavior.
 - Indexed assignment to `int[]`, `bool[]`, `string[]`, or an array of any declared record type, including a zero-field record, requires a value of the array's element type. Const values of the matching type are accepted.
+- Array comprehensions build a new array from an expression followed by
+  one or more `for name in source` clauses. Add `if` clauses to filter
+  items. Each condition must be a `bool`.
+
+  ```tb
+  int[] numbers = [-1, 0, 2, 3]
+  var squares = [x * x for x in numbers if x > 0]  # [4, 9]
+  var pairs = [(i, j) for i in range(3) for j in range(i)]
+  # [(1, 0), (2, 0), (2, 1)]
+  ```
+
+  Clauses run from left to right like nested foreach loops. An inner
+  source is evaluated once for each outer item that reaches it. A false
+  condition skips the remaining clauses and the result expression for
+  that item. The compiler appends each result directly to the output
+  array. An empty source or no matching items yields an empty array.
+
+  Each loop variable is read-only and local to the comprehension. Its
+  type comes from the source, so give empty arrays an element type before
+  using them as sources. The result expression determines the array's
+  element type. Sources follow ordinary foreach iteration order.
+
+- `take`, `drop`, `windows`, `chunks`, `pairwise`, `enumerate`, `zip`,
+  `combinations` and `permutations` also accept the input as the first
+  argument in a direct call. For example, `windows(values, 2)` is equivalent
+  to `values.windows(2)`. Direct calls preserve lazy iteration in the same
+  `for` loops as their method forms.
+- One-dimensional arrays and strings support the following methods. String
+  positions follow ordinary string indexing and slicing.
+  - `take(n)` returns the first `n` items. `drop(n)` returns the rest.
+    Counts above the length clamp to the length. Negative counts raise an
+    exception. Both also work on `int[][]`, `bool[][]` and `string[][]`.
+  - `windows(n)` returns all full slices of width `n`, moving one position
+    at a time. `chunks(n)` returns consecutive non-overlapping slices and
+    keeps a shorter final slice. Both require a positive integer width,
+    even for empty inputs. Empty inputs produce no slices.
+  - `pairwise()` returns an array of adjacent tuples in input order. Fewer
+    than two items produce an empty array.
+  - These methods leave the input unchanged. Slices use the ownership
+    rules below. Each window or chunk has its own storage, including when
+    windows overlap. Decimal windows and chunks have type `num[][]` and
+    preserve each element's scale. Pairs use ordinary tuple value semantics.
+
+  ```tb
+  int[] values = [1, 2, 3]
+  print(values.take(2))    # [1, 2]
+  print(values.drop(2))    # [3]
+  print(values.windows(2)) # [[1, 2], [2, 3]]
+  print(values.chunks(2))  # [[1, 2], [3]]
+  print(values.pairwise()) # [(1, 2), (2, 3)]
+  ```
+
+- One-dimensional arrays and strings support `combinations(n)` and
+  `permutations()`. Each result selects distinct **positions** in the input.
+  Equal values at different positions can produce repeated results.
+  - Combinations select `n` positions in increasing order. A negative size
+    raises `combinations: negative size`. A size above the input length
+    produces no results. Size zero produces one empty result.
+  - Permutations use every position once. Empty input has one empty permutation.
+  - Both visit index sequences in lexicographic order, regardless of the
+    values at those positions. Array inputs yield fresh arrays. Strings
+    yield strings using ordinary string indexing.
+  - A direct foreach loop takes a snapshot of the input and builds one
+    result at a time. Use this form to stop early with `break`. Other
+    expressions collect all results into an array, which can be very large.
+
+  ```tb
+  print('abc'.combinations(2))  # ['ab', 'ac', 'bc']
+  print([2, 1].permutations())  # [[2, 1], [1, 2]]
+  for (const (a, b) : [1, 2, 3].combinations(2)):
+      print(a + b)              # 3, 4, 5
+  ```
+
 - Slice notation with `[]` is supported for both arrays and strings. For example, `nums[1:3]` gives a subarray, and `text[2:5]` gives a substring. Open-ended, omitted-start, and negative-end slices are supported, e.g. `arr[1:]`, `text[:3]`, `text[:-1]`.
   - Every explicit slice bound must have type `int`. Const integers are accepted; values of other types produce a compiler diagnostic before LLVM generation.
   - Runtime slices of `int[][]`, `bool[][]`, and `string[][]` copy the selected outer range and each row into an independent mutable result. This also works with const sources, so changing a selected row does not change the source. String values in copied rows may be shared because strings are immutable.
@@ -892,7 +1179,7 @@ a pool whose workers are all blocked on tasks queued to it.
   - Example (string): `string s = 'hello'; string sub = s[1:4];  // 'ell'`
 - Function-local `int[]` declarations and reassignment copy borrowed arrays, including const arrays, parameters, globals, indexed rows, and record fields. Mutating the copy leaves its source unchanged. Owned array literals and call results transfer into the local binding. Record construction and field replacement snapshot borrowed `int[]` arrays, and record cloning copies owned `int[]` fields; owned array temporaries transfer into the field. Returning an `int[]` field from a local record snapshots it before the record is released, while returning an owned local array transfers it directly to the caller.
 - Function-local `set<int>` and `set<string>` declarations and reassignment copy borrowed sets, including const bindings, parameters, globals, and record fields. Mutating the copy leaves its source unchanged. Owned set literals and call or method results transfer into the local binding. Direct self-assignment remains valid. String-set copies own their stored strings independently, and indexing retains the selected string so it remains valid when the receiver is a temporary set.
-- Built-in array sort results borrow their receiver, including when sorting rows. Comparator-free `int[]` and `bool[]` sorts order values ascending (signed integer order for `int`, `false` before `true` for `bool`); comparator-free `string[]` sort uses ascending bytewise lexicographic order. Assigning a sort result back to that same local or parameter is redundant because `sort()` already mutates the receiver in place; the compiler keeps the receiver's current owner. Record-field replacement uses the normal array snapshot path. Indexed row replacement in `int[][]` and `string[][]` also snapshots a borrowed row before releasing the old slot, so forms such as `rows[i] = rows[i]` and `rows[i] = rows[i].sort(compare)` keep valid independent rows. The replacement row must have the matching `int[]` or `string[]` type; a bare empty literal such as `rows[i] = [];` receives that type from the target. Owned row literals and call results transfer into the slot.
+- Built-in array sort results borrow their receiver, including when sorting rows. Comparator-free `int[]`, `num[]` and `bool[]` sorts order values ascending (signed integer order for `int`, `false` before `true` for `bool`); comparator-free `string[]` sort uses ascending bytewise lexicographic order. Assigning a sort result back to that same local or parameter is redundant because `sort()` already mutates the receiver in place; the compiler keeps the receiver's current owner. Record-field replacement uses the normal array snapshot path. Indexed row replacement in `int[][]` and `string[][]` also snapshots a borrowed row before releasing the old slot, so forms such as `rows[i] = rows[i]` and `rows[i] = rows[i].sort(compare)` keep valid independent rows. The replacement row must have the matching `int[]` or `string[]` type; a bare empty literal such as `rows[i] = [];` receives that type from the target. Owned row literals and call results transfer into the slot.
 - Function-local `bool[]` declarations and reassignment also copy borrowed arrays, including const arrays, parameters, globals, and record fields. Mutating the copy leaves its source unchanged. Owned array literals and call results transfer into the local binding.
 - Native record-field replacement for `string`, `int[]`, `bool[]`, `string[]`, `int[][]`, `string[][]`, maps, declared records with fields, `set<int>`, and `set<string>` prepares a borrowed value according to its type-specific copy or retain behavior before releasing the old owned field. Managed strings are retained and unmanaged strings are copied; owned literals and call results transfer into the field. This keeps direct self-assignment valid. String elements inside copied arrays may share their immutable values.
 - Constructing a record with a `set<int>` or `set<string>` field snapshots a borrowed set, so later mutation of the source does not change the field. Owned set literals and call results transfer to the field. Replacing a set field prepares the new value before releasing the old one, including for direct self-assignment; copying a record clones its owned set fields.
@@ -913,6 +1200,9 @@ a pool whose workers are all blocked on tasks queued to it.
 - Returning `int[][]` or `string[][]` snapshots a borrowed parameter, global, or record field before local cleanup. Returning an owned local transfers it to the caller; nested array structure is independent while immutable strings are shared.
 - `copy(array)` and `array.copy()` return an independent mutable snapshot for `int[]`, `bool[]`, `string[]`, `int[][]`, `bool[][]`, and `string[][]`. For one-dimensional arrays of a declared record type, they return a new owned array, clone owned record elements, and preserve borrowed record elements as borrowed aliases; higher-rank record arrays are unsupported. Nested array copies clone both array structure levels, and record fields follow the existing record-clone ownership rules. Const sources are accepted.
 - A copied array can be queried or copied again in the same expression. For example, `make_values(seed).copy().sum()` sums a snapshot of an `int[]` result, and `flags.copy().sum()` counts the `true` values in a `bool[]` snapshot.
+- `all`, `any`, `count` and `sum_by` accept the array as the first argument
+  in direct calls. For example, `count(values, n -> n > limit)` is equivalent
+  to `values.count(n -> n > limit)`.
 - `values.all(predicate)` and `values.any(predicate)` accept a named function,
   an expression lambda, or a block lambda on `int[]`, `bool[]`, `string[]`,
   record arrays, and grids of those types. The predicate takes one element
@@ -927,8 +1217,23 @@ a pool whose workers are all blocked on tasks queued to it.
   Predicates run in array order. `all` stops at the first false result, and
   `any` stops at the first true result. An empty array yields true for `all`
   and false for `any` without calling the predicate.
+- `values.count(predicate)` returns the number of items for which the
+  predicate returns `true`. `values.sum_by(f)` adds the integer or decimal
+  returned by `f` for each item. A decimal selector may capture decimal
+  values. Its result is a `num`, including `0.0` for an empty input.
+  Integer sums and counts return `0` for an empty input. They accept the same array and grid receivers, callback
+  forms and scalar captures as `all` and `any`. Each visits the items once
+  in order without building a filtered or mapped array. If the callback
+  throws, iteration stops and the exception propagates.
+
+  ```tb
+  string[] words = ['red', '', 'green']
+  print(words.count(word -> !word.is_empty()))  # 2
+  print(words.sum_by(word -> word.length()))    # 8
+  ```
+
 - Runtime arrays are heap-backed when mutation or runtime flow requires it. Helpers: `push`, `pop`, `insert`, `remove_at`, `clear`, `sort`, `map`, `filter`, and `flat_map`.
-- `destination.extend(source)` appends the elements of a matching array in order and returns `void`. The statement `destination += source` performs the same mutation. A self-extension appends the original elements once. Appended managed elements follow the same ownership rules as `push()`.
+- `destination.extend(source)` or `extend(destination, source)` appends the elements of a matching array in order and returns `void`. The statement `destination += source` performs the same mutation. A self-extension appends the original elements once. Appended managed elements follow the same ownership rules as `push()`.
   - For `int[]`, `bool[]`, `string[]`, record arrays and the three grid types
     (`int[][]`, `bool[][]`, `string[][]`), both forms check the combined length
     before appending. If the result would exceed 2,147,483,647 elements, the runtime aborts.
@@ -937,12 +1242,73 @@ a pool whose workers are all blocked on tasks queued to it.
     Record arrays and grids reserve space once and clone each appended record or row.
 - `array.push(value)` requires exactly one value whose type matches the array element type. This is supported for `int[]`, `bool[]`, `string[]`, `int[][]`, `bool[][]`, `string[][]`, and arrays of any declared record type, including zero-field records; const values of the matching type are accepted. Native `int[]`, `bool[]`, and `string[]` lengths are limited to `2147483647`; growth checks the limit before increasing the length and aborts if required storage cannot be allocated. Their constructors also abort on invalid negative lengths or failed required allocations; an empty `bool[]` does not require backing storage. String-array growth doubles capacity without exceeding the length limit, and splitting a string into characters aborts if its length exceeds that limit. Integer-array `insert` and integer priority-queue `push` use the same checked growth path. Array `push` resolves to the built-in method even when a user function has the same name; scalar and record-field UFCS calls can still resolve to a same-named user function.
 - `filter` keeps the elements whose predicate returns `true` and returns a new array of the same item type.
-- Create a `prio_q<int>` or `prio_q<Record>` with `values.create_prio_q(comparator)`. Named comparators also support `create_prio_q(values, comparator)`. Mutate it with `pq.push(value)`, test with `is_empty(pq)` or `pq.is_empty()`, and remove the highest-priority item with `pop(pq)` or `pq.pop()`. For native `int[]` and record-array queue methods, a named comparator must be an `int`-returning function with exactly two parameters matching the array element type, for example `int compare(int left, int right)`. Inline comparator lambdas remain supported. For record arrays, `items.create_prio_q((a, b) -> a.priority - b.priority)` pops the lowest priority value first. Use `(a, b) -> b.priority - a.priority` for the highest value first. The field must be an `int`. Both parameter types can be inferred or explicitly declared to match the element record. Invalid named comparators and missing or non-`int` inline comparator fields produce a compiler diagnostic before LLVM is passed to clang. The queue copies the source array, so later mutations of the original array do not affect the queue. Native integer and record queues use a binary heap with linear-time construction, amortized logarithmic push, and logarithmic pop. Items with equal priority are popped in insertion order, including items in the initial array. If the native integer or record queue header cannot be allocated, construction aborts before copying or sorting the input.
-- `pq.length()` and `length(pq)` return the current number of items in a native integer or record priority queue in constant time.
-- Direct `pop(pq)` now uses the native implementation for `prio_q<int>` and queues of declared record types, matching `pq.pop()` for those queue item types.
-- `peek(pq)` and `pq.peek()` return the item that the next `pop()` would remove without changing the queue. This is supported for `prio_q<int>` and queues of declared record types. Empty integer queues return `0`; empty record queues return null, so check `is_empty()` before reading record fields. A record result is an independent deep copy, including managed fields. A declared function named `peek` keeps normal direct and UFCS precedence.
+- Priority queues support `int`, `bool`, `num`, `string`, declared records,
+  arrays and grids.
+  Use `values.create_prio_q(compare)` or `create_prio_q(values, compare)`.
+  A named comparator takes two parameters of the item type and returns an
+  `int`. Negative puts the left item first. Ties preserve insertion order,
+  including the order of the initial values. For `bool`, `string` and `num`,
+  use a named comparator. An empty literal can infer these types from it.
+  A `prio_q<num>` accepts a literal or a named `num[]`. It copies the
+  initial values so subsequent array edits leave the queue unchanged.
+
+  ```tb
+  int shortest(string a, string b):
+      return a.length() - b.length()
+
+  int main():
+      string[] words = ['peach', 'fig']
+      prio_q<string> pending = words.create_prio_q(shortest)
+      pending.push('pear')
+      print(pending.pop())  # fig
+      return 0
+  ```
+
+- Both queue families accept arrays and grids of `int`, `bool`, `string`
+  or a declared record. Insertion takes a snapshot, including borrowed
+  rows and records. Later changes to the source do not affect the queue.
+  A priority queue's `peek()` returns a separate copy. Removing an item
+  transfers it to the caller. The queue releases remaining items when its
+  last binding goes away. Copying costs time proportional to the data copied.
+- Use a named comparator for array and grid items. For `prio_q<int[]>`,
+  pass an `int[][]` or a list of rows. For `prio_q<int[][]>`, pass a literal
+  list of grids, such as `create_prio_q([grid], compare_grids)`. An empty
+  list uses the comparator's parameter type. Standalone three-dimensional
+  arrays are unsupported.
+
+  ```tb
+  int shortest_row(int[] a, int[] b):
+      return a.length() - b.length()
+
+  int main():
+      int[][] rows = [[1, 2], [3]]
+      prio_q<int[]> pending = rows.create_prio_q(shortest_row)
+      queue<int[]> ordered = []
+      ordered.push(pending.pop())
+      print(ordered.pop_left())  # [3]
+      return 0
+  ```
+
+- Integer and record arrays also support inline comparators. For records,
+  `items.create_prio_q((a, b) -> a.priority - b.priority)` pops the lowest
+  priority value first. Reverse the operands for the highest first. The
+  field must be an `int`. Both parameter types can be inferred or explicitly
+  declared to match the element record. Invalid named comparator signatures
+  and invalid inline fields produce a compiler diagnostic.
+- The binary heap copies its input in linear time. Later changes to the
+  source array do not change the queue. Use `pq.push(value)` to insert,
+  `pq.peek()` to inspect the next item and `pq.pop()` to remove it. Push is
+  amortized logarithmic and pop is logarithmic. Use `pq.length()` and
+  `pq.is_empty()` to query the queue. These operations also accept direct
+  calls such as `pop(pq)`. A matching user-defined `peek` takes precedence.
+- Empty priority queues return zero for numbers, `false` for booleans,
+  an empty string for strings, empty arrays or grids for those item types,
+  and null for records. Check `is_empty()`
+  before reading record fields. A peeked record is an independent deep
+  copy. A peeked string stays valid after removal. If allocation of the
+  queue header fails, construction aborts before copying or sorting.
 - For known arguments to calls that resolve to named tb functions, `prio_q<T>` must match the parameter's complete queue type, including its element type. Const-qualified matching queues are accepted; different element types, nominal record types, or queue/non-queue pairs are rejected before LLVM generation. Existing unknown and untyped-array argument handling is unchanged.
-- `fill(array, value)` and `array.fill(value)` replace every element in a mutable `int[]`, `bool[]`, or `string[]`, preserve the array length, and return `void`. For mutable `int[][]`, `bool[][]`, and `string[][]`, the value is a matching row copied independently into every slot; later row or source changes do not affect the others. The input row is copied before replacement, so it may alias a row in the destination grid. Empty outer arrays are unchanged, and typed empty rows are supported. Const scalar and row values are accepted, while const array receivers cannot be mutated. String values retain their immutable text safely, including when the value aliases an array element being replaced. A user-defined function named `fill` takes precedence.
+- `fill(array, value)` and `array.fill(value)` replace every element in a mutable `byte[]`, `int[]`, `bool[]`, or `string[]`, preserve the array length, and return `void`. For mutable `int[][]`, `bool[][]`, and `string[][]`, the value is a matching row copied independently into every slot; later row or source changes do not affect the others. The input row is copied before replacement, so it may alias a row in the destination grid. Empty outer arrays are unchanged, and typed empty rows are supported. Const scalar and row values are accepted, while const array receivers cannot be mutated. String values retain their immutable text safely, including when the value aliases an array element being replaced. A user-defined function named `fill` takes precedence.
 - For `Record[]` and `Record[][]`, each slot receives an independent deep copy of the record or row, including mutable array fields. For example, after `items.fill(items[0])`, changing `items[0].ids` leaves the other records unchanged. Use `rows.fill([])` to replace each row with a separate empty record array.
 - `import union_find;` provides mutable disjoint sets for dense integer IDs. Create a set with `union_find_new(count)`, query its representative with `union_find_find(parents, item)`, and merge two sets with `union_find_union(parents, left, right)`, which returns `true` only when it merges distinct components. `union_find_connected(parents, left, right)` checks connectivity, and `union_find_component_size(parents, item)` returns a component's size. Negative counts throw `union_find: count must be non-negative`; invalid IDs throw `union_find: index out of range`. The returned `int[]` is mutable module state: keep it intact and use the module functions to operate on it. The implementation stores negative component sizes at roots and parent IDs elsewhere, merges by size, and compresses paths during find/query operations.
   - `union_find_component_count(parents)` counts the current components with one linear scan. It accepts read-only bindings, leaves the array unchanged, and returns `0` for an empty set of IDs. The UFCS form is `parents.union_find_component_count()`.
@@ -1029,6 +1395,37 @@ a pool whose workers are all blocked on tasks queued to it.
 - String `==` and `!=` compare by content. A recognized owned string temporary used only by the comparison is released after `strcmp` and the boolean result are computed. This includes owned helper results and copied string-array elements; named, borrowed, moved, reused, and otherwise owner-held strings remain with their owners.
 
 12. Error reporting
+
+### Runtime stack traces
+
+Compile with `./tb.sh --trace program.tb -O2` or pass `--trace` to the LLVM
+compiler before the source path. Run the resulting executable normally.
+The compiler includes function names and source positions in the executable
+and tracks calls per thread. Ordinary builds omit this instrumentation.
+
+For example, if `main` calls `parse_count` and an integer conversion fails,
+the program prints the error followed by the most recent call first:
+
+```text
+to_int: invalid integer
+Stack trace:
+  at parse_count (counts.tb:2:5)
+  at main (program.tb:4:5)
+```
+
+- Locations identify the enclosing statement or initializer, including in
+  imported files. Generated code may have only a function name. Multiple
+  calls in one statement can share a position.
+- An uncaught exception or a fatal check in generated LLVM prints the trace
+  to standard output. The original termination behavior is preserved.
+  Caught exceptions keep their original message and print no automatic trace.
+- A trace describes the current thread. An exception propagated through a
+  future is reported at the awaiting call. Traces do not cover native crashes,
+  stack exhaustion or foreign library failures outside the generated checks.
+- Beyond 256 frames, the trace shows the current function and the outermost
+  256 frames with an omission marker.
+
+### Other diagnostics
 
 - Lexer and parser errors include exact line and column. Runtime errors print a diagnostic and exit non-zero when uncaught; the message format depends on the failing operation.
 - The self-hosted compiler writes generated LLVM before resolving all foreign-module build metadata. A later metadata failure can leave LLVM in the requested output path, so output preservation is not guaranteed for every compiler failure.
@@ -1227,6 +1624,22 @@ Core IO and string helpers
     or closing the file fails, the reader discards the partial array and
     raises `read_lines: unable to read <path>`.
 
+- read_bytes(path: string) -> byte[]
+  - Read a binary file into a new compact byte array. For an `int[]`
+    result, use `path.read_bytes().to_ints()`.
+    Empty files produce an empty array. NUL, LF and CRLF bytes are preserved.
+    A failed open, read or close raises `read_bytes: unable to read <path>`.
+- write_bytes(path: string, data: byte[]) -> void
+- write_bytes(path: string, data: int[]) -> void
+  - Replace the file with the exact bytes in `data`. An empty array creates
+    or truncates the file. Values outside 0 through 255 raise
+    `write_bytes: value outside 0..255 for <path>` before the file is opened.
+    A failed open, write or close raises `write_bytes: unable to write <path>`.
+    An I/O failure after opening can leave a partial file.
+  - Both functions support method syntax. For example,
+    `path.write_bytes([0, 13, 10, 255])` followed by `path.read_bytes()`
+    returns `[0, 13, 10, 255]` on every platform.
+
 - read_file(path: string) -> string
   - Read the file as one tb string in binary mode (`rb`). Like `write_all`
     and `append_all`, this preserves LF and CRLF exactly on every platform.
@@ -1333,6 +1746,54 @@ String helpers
 
 Managed string allocation aborts if its requested length is invalid or storage cannot be allocated.
 
+- `text.parse(pattern)` matches a whole string against a string literal.
+  The compiler uses the fields in the pattern to determine the return type.
+  One field returns a scalar. Multiple fields return a tuple in field order.
+
+  ```tb
+  string line = 'RRP is at -12,+34'
+  const (name, x, y) = line.parse('{} is at {:int},{:int}')
+  int id = 'id=42'.parse('id={:int}')
+  ```
+
+  - `{}` and `{:string}` capture text exactly, including whitespace or
+    an empty string. `{:int}` uses the signed 64-bit rules of `to_int()`.
+    Write `{{` or `}}` for a literal brace.
+  - The prefix and suffix must match the beginning and end of the input.
+    Each interior separator matches its first occurrence after the previous
+    field starts. There is no backtracking. For example, `'a:b:c'.parse('{}:{}')`
+    returns `('a', 'b:c')`.
+  - A missing literal or overlapping prefix and suffix raises
+    `parse: pattern mismatch`. Once the structure matches, an invalid or
+    out-of-range integer raises `to_int: invalid integer`.
+  - Patterns must contain at least one field. Adjacent fields without a
+    literal separator, unmatched braces, unknown field types and nonliteral
+    patterns are compile errors. A declared function named `parse` keeps
+    precedence.
+
+- With `import strings;`, these parsing helpers return new arrays. Empty
+  input or no matches produce an empty array.
+  - `text.ints()` extracts runs of ASCII digits in order. A `+` or `-`
+    immediately before a run is its sign, so `'1-3'.ints()` yields
+    `[1, -3]`. Use `split('-')` for unsigned range endpoints. Each run
+    uses `to_int()` and raises `to_int: invalid integer` on signed 64-bit overflow.
+  - `text.words()` splits on runs of spaces, tabs, LF and CR, omitting
+    empty fields and keeping punctuation.
+  - `text.split_blocks()` groups consecutive nonblank lines. It normalizes
+    CRLF to LF, ignores leading, repeated and trailing blank lines, and
+    preserves the text of nonblank lines, including indentation. A line
+    is blank if trimming it leaves no text. Blocks have no trailing LF.
+
+  ```tb
+  import strings;
+
+  int main():
+      const (x, y) = 'Point(-3, +5)'.ints()
+      print('one   two'.words())            # ['one', 'two']
+      print('a\r\n\r\nb'.split_blocks())    # ['a', 'b']
+      return 0
+  ```
+
 - split(s: string, sep: string) -> string[]
   - Split string on `sep`. Also available as UFCS: `s.split(',')`. A string separator that produces more than 2,147,483,647 fields causes the native runtime to abort before allocating the result array.
   - A matching declared function named `split` keeps direct-call precedence;
@@ -1433,11 +1894,12 @@ Array helpers
   - A matching same-name user function or lowercase `last` record constructor takes precedence; a different parameter signature does not block the builtin. Record constructors can be called directly or through UFCS.
 
 - insert(arr: T[], index: int, value: T) -> int for `int[]`, void for other supported arrays
+  - For packed `byte[]`, use `data.insert(index, value)` or `insert(data, index, value)` with an `int` index and a `byte` value. Negative indices insert at the front and indices beyond the end append. For example, `data.insert(0, 255.to_byte())` prepends one byte.
   - For record arrays and grids (`Record[]`, `Record[][]`, `int[][]`, `bool[][]`, and `string[][]`), use `values.insert(index, value)` or `insert(values, index, value)` as a statement. A grid takes a whole row of the matching type, including `[]`. Negative indices insert at the front and indices beyond the end append. Borrowed records and rows are copied before shifting, so `rows.insert(0, rows[1])` creates an independent row. Owned temporaries transfer into the array. A user function named `insert` takes precedence in both forms.
   - Both direct calls (`insert(values, index, value)`) and array methods (`values.insert(index, value)`) are supported for native `int[]`, `bool[]`, and `string[]`. Insertion shifts the selected element and later values right. The full signed 64-bit index is used: negative indices clamp to the start, and indices past the end append. Inserting at the last occupied index preserves that element in the new final slot. The index must be `int`, and the value must match the array element type. `int[]` insertion returns the new array length; `bool[]` and `string[]` insertion return `void` and must be used as statements. Borrowed strings are retained before mutation; owned string temporaries transfer into the array. A direct user-defined `insert` function or a record named `insert` keeps precedence over the builtin. For UFCS, `int[]` uses the builtin ahead of a same-named user function; `bool[]` and `string[]` preserve user-function precedence. A recognized sole-use owned array temporary passed to the direct builtin call or used as the receiver of a builtin UFCS method call is released after insertion. Named, borrowed, global, record-field, or reused arrays remain with their owners.
 
 - remove_at(arr: T[], index: int) -> T
-  - For native arrays, both `remove_at(arr, index)` and `arr.remove_at(index)` remove the selected value, shift later values left, and return it. The index must be an `int`; the full signed 64-bit value is used. Negative and past-end indices return `0` for `int[]` or `false` for `bool[]` without changing the array.
+  - For native arrays, both `remove_at(arr, index)` and `arr.remove_at(index)` remove the selected value, shift later values left, and return it. The index must be an `int`; the full signed 64-bit value is used. Negative and past-end indices return `0` for `int[]` or `byte[]`, or `false` for `bool[]` without changing the array.
   - A recognized owned `int[]` or `bool[]` temporary used only as the direct or UFCS receiver is released after the scalar result is read; named, borrowed, global, record-field, or reused arrays remain with their owners. Empty arrays and invalid indices keep their existing default results.
   - A direct user-defined `remove_at` function takes precedence over the builtin; a record named `remove_at` remains a direct-call constructor. For UFCS, `int[]` uses the builtin ahead of a same-named function, while `bool[]` and `string[]` preserve user-function precedence.
   - For `string[]`, removal returns the selected string. The index must be an `int`; negative and out-of-range indices, including on an empty array, return an owned empty string without changing the array. The returned string remains valid after the source is cleared or reused. Owned slots transfer their string; borrowed slots return an independent copy. A recognized owned array temporary used only as the direct or UFCS receiver is released after the string has been detached, including on invalid or empty calls. Named, borrowed, global, record-field, or reused arrays remain with their owners.
@@ -1449,7 +1911,7 @@ Array helpers
     after clearing or reusing the grid.
   - For declared record arrays, `remove_at(items, index)` and `items.remove_at(index)` remove and return the selected record, shifting later elements left. The result owns the removed record. Negative indices count from the end, and an out-of-range index fails the bounds check.
 
-- fill(arr, value) -> void for matching pairs: `int[]`/`int`, `bool[]`/`bool`, `string[]`/`string`, `int[][]`/`int[]`, `bool[][]`/`bool[]`, `string[][]`/`string[]`, `Record[]`/`Record`, or `Record[][]`/`Record[]`.
+- fill(arr, value) -> void for matching pairs: `byte[]`/`byte`, `int[]`/`int`, `bool[]`/`bool`, `string[]`/`string`, `int[][]`/`int[]`, `bool[][]`/`bool[]`, `string[][]`/`string[]`, `Record[]`/`Record`, or `Record[][]`/`Record[]`.
   - Replace every existing element with `value`, preserving length. The value type must match the array element type. Also available as `arr.fill(value)`. When a declared user function named `fill` is selected, its typed array parameters provide context for bare empty literals in direct and UFCS calls, including the receiver. Same-named record declarations remain excluded from UFCS empty-literal context.
 
 - copy(arr: int[] | bool[] | string[] | int[][] | bool[][] | string[][]) -> same array type
@@ -1484,6 +1946,45 @@ Array helpers
   record arrays. For two-dimensional arrays, it reverses the order of the rows.
   Empty and single-element arrays keep their order.
 - `print(records)` displays records with their field names in declaration order. Fields use the same formatting recursively, including arrays and other records. For example, an array containing `Entry('x', 2)` prints `[Entry(key='x', value=2)]`.
+- `items.distinct()` returns an independent array of the first occurrence of
+  each value, in input order. It accepts `int[]`, `num[]`, `bool[]` and
+  `string[]`, including const arrays. Records with supported map-key fields
+  also work. For records, all fields participate in equality and the first
+  matching record is copied into the result. Strings compare case-sensitively.
+  Decimals compare by numeric value and retain the first occurrence's scale.
+  For example, `[2.50, 2.5, 0.0].distinct()` returns `[2.50, 0.0]`.
+  Empty inputs produce empty arrays.
+- `distinct`, `frequencies`, `group_by`, `sort_by`, `min_by` and `max_by` also
+  accept the array as the first argument in a direct call. For example,
+  `group_by(ids, n -> n % 2)` is equivalent to `ids.group_by(n -> n % 2)`.
+- The following methods return new collections and leave
+  the input unchanged. Empty inputs produce empty results. Keys use ordinary
+  map equality.
+  - `items.frequencies()` returns a map from each item to its occurrence count.
+    The input may contain integers, strings, booleans, decimals or records
+    suitable for map keys. For example, `[true, false, true].frequencies()`
+    returns a `map<bool, int>` with counts 2 and 1.
+  - `items.group_by(f)` also accepts `bool[]`, `num[]` and one-dimensional arrays
+    of declared records. For example, `prices.group_by(x -> x.floor())`
+    returns a `map<int, num[]>` and preserves each decimal's scale.
+    For boolean input, `flags.group_by(x -> x ? 1 : 0)`
+    returns a `map<int, bool[]>` with independent buckets for the values present.
+    For example, `items.group_by(x -> x.id)` returns a `map<int, Item[]>` for
+    an `Item[]` with integer IDs. Each bucket holds independent copies of its
+    records, so clearing the source leaves the groups intact.
+    The method calls a named function or noncapturing expression
+    lambda once per item in input order. The key must be an `int` or `string`.
+    Each key maps to an array of matching items in input order, including duplicates.
+  - Both maps use normal map iteration order. String keys follow first occurrence.
+    Integer keys follow `int_keys()` table order, which can change as a map grows.
+
+  ```tb
+  int[] ids = [3, 1, 3, 2]
+  var counts = ids.frequencies().entries()
+  print(ids.distinct())                # [3, 1, 2]
+  var groups = ids.group_by(n -> n % 2)
+  print(groups[1])                     # [3, 1, 3]
+  ```
 - `values.sort()` and `values.sort(compare)` sort in place and return a
   borrowed reference to the array. The built-in operation is method-only.
   - Without a comparator, integers sort in ascending signed order, booleans
@@ -1508,16 +2009,90 @@ Array helpers
   - Record arrays also accept inline integer-field comparators such as `(Item left, Item right) -> left.key - right.key` for ascending order and `(Item left, Item right) -> right.key - left.key` for descending order when `key` is a declared `int` field. The backend compares signed field values using their declared record offsets; this form sorts in place and the result borrows the source array. Both comparator parameters must match the declared record element type. A mismatched parameter or a missing or non-`int` field produces a compiler diagnostic before LLVM emission.
   - Invalid named comparators for those native array sort methods produce a compiler diagnostic. Scalar functions named `sort` keep normal method-call dispatch, for example `value.sort()` can call `int sort(int value)`.
 
-- Inline callbacks on `map`, `filter`, `flat_map`, `sort`, `reduce`, and `create_prio_q` can omit parameter types when the receiver's array element type is known. For example, `entries.map(e -> e.key)` projects a record field, `entries.sort((a, b) -> b.value - a.value)` sorts by descending value, and `ids.reduce(a, b -> a * b)` multiplies integers. A typed empty array provides an element type. A bare `[]` does not.
-- `values.product()` multiplies the elements of an `int[]` and returns an `int`. An empty array returns `1`. Multiplication follows the ordinary `int` overflow behavior.
-- `values.reduce(int acc, int item -> expression)` folds an `int[]` from left to right. The first element initializes the accumulator. Each later element is combined with it using the integer expression. A singleton returns its element, and an empty array raises `reduce: empty array`. For example, `values.reduce(int a, int b -> a * b)` multiplies all elements.
+- `values.sort_by(f)`, `values.min_by(f)` and `values.max_by(f)` select an
+  `int`, `num`, `bool` or `string` key with a named function or a noncapturing
+  expression lambda. Boolean keys order `false` before `true`. For example,
+  `tasks.max_by(t -> t.urgent)` returns the first urgent task, or the first
+  task if none are urgent. Other keys use ordinary `<` and `>` comparisons.
+  - `sort_by` sorts in place by ascending key and borrows the array like
+    `sort`. An empty array stays empty. Equal keys have no guaranteed
+    relative order. The sort can evaluate a key multiple times, so use a
+    deterministic selector without side effects or exceptions.
+  - `min_by` and `max_by` return the first element with the smallest or
+    largest key. They evaluate the selector once per element in input order
+    without rearranging the array. Empty arrays raise `min_by: empty array`
+    or `max_by: empty array`.
 
+  ```tb
+  int[] ids = [2, 1, 2]
+  var entries = ids.frequencies().entries()
+  entries.sort_by(e -> -e.value)
+  print(entries[0].key)              # 2
+  print(entries.min_by(e -> e.value).key)  # 1
+  ```
+
+- Inline callbacks on `map`, `filter`, `flat_map`, `sort`, `reduce`, and `create_prio_q` can omit parameter types when the receiver's array element type is known. For example, `entries.map(e -> e.key)` projects a record field, `entries.sort((a, b) -> b.value - a.value)` sorts by descending value, and `ids.reduce(a, b -> a * b)` multiplies integers. A typed empty array provides an element type. A bare `[]` does not.
+- Decimal arrays preserve each element's scale. For example, `num[] prices = [1.50, 2.0]` prints as `[1.50, 2.0]` and `prices.contains(1.5)` returns `true`. Equality and searches compare numeric values.
+  - Use `num` elements for literals, indexed writes, `push`, `insert` and `fill`. Arrays support iteration, slices, `copy`, `length`, `is_empty`, `last`, `pop`, `remove_at`, `index_of`, `in`, `extend`, `+=`, `clear` and `reverse`.
+  - `prices.sort()` orders values numerically in place and returns the sorted array. For example, `prices.copy().sort().last()` gets the largest price from a nonempty array without changing the original. A named comparator can take two `num` arguments and return an `int`.
+  - `prices.sum()` and `prices.product()` use fixed-point arithmetic and return `num`. Empty arrays return `0` and `1` respectively.
+- `values.product()` or `product(values)` multiplies the elements of an `int[]` and returns an `int`. An empty array returns `1`. Multiplication follows the ordinary `int` overflow behavior.
+- Direct calls to `reduce` and `sort` also accept inline two-parameter callbacks.
+  For example, `reduce(values, a, b -> a + b)` folds the array and
+  `sort(values, (a, b) -> b - a)` sorts integers in place in descending order.
+- `values.reduce(acc, item -> expression)` folds a one-dimensional array
+  of scalars or records from left to right. A named function works in
+  either form, such as `items.reduce(larger)` or `reduce(items, larger)`
+  for a function `Item larger(Item a, Item b)`. Both parameters and the expression result must have the element type. For example, on a `num[]` use `prices.reduce(a, b -> a + b)` or declare both parameters as `num`. The first element initializes the accumulator. A singleton returns its element without calling the lambda, and an empty array raises `reduce: empty array`. For example, `values.reduce(int a, int b -> a * b)` multiplies integers and `words.reduce(a, b -> a + '/' + b)` joins nonempty lists of strings.
+
+- On a two-dimensional array, `map`, `filter` and `flat_map` pass one row
+  at a time to the callback. For example, `grid.map(row -> row.length())`
+  returns the row lengths, `grid.filter(row -> !row.is_empty())` copies
+  the nonempty rows, and `grid.flat_map(row -> row)` flattens the grid
+  in row order. Use either a named function or a lambda.
+- `map`, `filter` and `flat_map` accept the array as the first argument in
+  direct calls. For example, `map(filter(values, x -> x > 0), x -> x * 2)`
+  is equivalent to `values.filter(x -> x > 0).map(x -> x * 2)`. The same
+  callback restrictions apply to both forms.
 - map(arr: T[], item -> expr) -> U[]
-  - Transform each element with a single-parameter lambda and return a new array containing the lambda results.
-  - Example: `lines.map(string line -> parse_point(line))`
-  - Record arrays support direct field projection for `int`, `string`, and `bool` fields. For example, `entries[0:3].map(Entry<int, int> e -> e.key).sum()` sums the keys in the slice. The projected array is independent and preserves element order.
-  - For native `string[]`, a typed `string` parameter may return an integer or string expression using its item, string literals, ordinary string operators and methods, direct calls to declared helpers with matching types, and read-only captures of visible `int`, `bool`, `string`, `int[]`, `bool[]`, and `string[]` bindings inside function bodies. Each captured array is an independent snapshot taken after the receiver and capture expressions are evaluated and before traversal; callbacks may index it and pass it to a matching array helper. A helper with a mutable array parameter can change that private snapshot for later callback invocations; the caller's array remains unchanged. Top-level global initializers cannot use captures. For example, `int[] ids = read_lines(path).map(string line -> line.to_int())` converts each line in order and raises the usual `to_int` exception on invalid input. The result is an independent `int[]` or `string[]`, according to the callback result type; empty input skips the callback, and a callback exception releases captured arrays, the partial result, and any owned temporary source before it is rethrown. Borrowed receivers stay available. Brace blocks may use initialized `int`/`bool` locals, scalar control flow, string comparisons, indexing, concatenation, `length()`/`is_empty()` queries, and compatible declared helper calls. Every returning path must produce the same type (`string` or `int`), and a block may also throw. The item and captured bindings are read-only; local names must be unique. Other string methods in blocks, other managed array captures, and managed locals remain unsupported.
-  - For native `int[]`, the scalar-expression form lets an `int` parameter use integer and boolean literals, that parameter, integer arithmetic/bitwise/shift operators, comparisons, boolean logic, unary `-`, `!`/`not`, nested conditional expressions, and direct calls to declared top-level helpers. Nested, forward-declared, and cached helpers are supported with exact arity and type checks. Helpers run as part of the per-item expression, may read or mutate ordinary program state, and may throw. Boolean operators and conditionals retain lazy evaluation. The expression can also read in-scope `int`, `bool`, and `string` bindings, including const bindings, parameters, and uniquely declared globals. Captured strings support `length()` and `is_empty()` queries and can be passed to declared helpers. Capture values are evaluated after the receiver and before traversal; the nearest visible binding is used, and the lambda parameter shadows an outer binding of the same name. The complete expression must return `int`. For example, `values.map(int item -> item * (item + 1))`, `values.map(int item -> enabled ? scale(item, factor) : item)`, and `values.map(int item -> adjust(adjust(item, 1), offset))` build independent arrays without a manual push loop. Empty arrays do not evaluate the expression or call its helpers. Integer division/remainder and shifts keep their checked runtime behavior. Existing scalar-right-operand forms still evaluate an independent `int` operand once before traversal, and the existing exact same-item and specialized map forms keep their behavior. String captures and string helper parameters are supported. Managed captures, helper results, and locals are described below. Brace blocks are also accepted for native `int[]` callbacks. Their expressions use the scalar callback vocabulary above, plus string `length()`/`is_empty()` queries and string arguments to declared helpers. Blocks may use initialized scalar and managed locals, assignments, the scalar control-flow rules described for submitted workers, and declared helper calls in expressions. For `map`, every path must return `int` or `string`; for `filter`, every path must return `bool`. Each block needs at least one value return and may throw. Loops and switches need a fallback return or throw. Local names are unique across the block, including the parameter and captures. The callback parameter is mutable for each item; captures are read-only snapshots. Top-level global initializers may capture uniquely declared global `int` and `bool` bindings using the same receiver-first snapshot rules; other capture types remain unsupported. Runtime initializers retain their existing declaration-order evaluation and ordinary global initialization rules; callback-side global mutations do not change that callback’s captured values. Existing legacy scalar-right-operand global maps remain available.
+  - Apply a unary callback to each element in order and return a new array.
+  - On `int[]` and `string[]`, a named function accepting the element type
+    can return either `int` or `string`. For example, given `int size(string s)`,
+    both `words.map(size)` and `map(words, size)` return an `int[]`.
+  - For `int[]` and `string[]`, a named function, expression lambda or brace
+    block returning `bool` produces a new `bool[]`, and one returning `num`
+    produces a new `num[]`. For example, `values.map(x -> x > limit)`
+    returns one flag per item, including false results.
+    `lines.map(s -> s.to_num())` preserves the decimal scale of each input.
+    Both forms can capture scalar values. All returning paths in a block
+    must return the same type.
+  - Arrays of `int`, `string`, `num` and `bool` can map to declared records
+    with an expression lambda, named function or brace block. A record-returning
+    block can capture scalar values. Each path must return the same declared
+    record type or throw. For example,
+    `words.map(w -> Item(w, w.length()))` builds an `Item[]` in input order.
+    If `parse_point` accepts a string and returns a `Point`, both
+    `lines.map(parse_point)` and `map(lines, parse_point)` produce a `Point[]`.
+  - For `num[]`, use an expression lambda such as `prices.filter(p -> p > minimum).map(p -> p + fee)`. The parameter can be inferred or declared as `num`. A filter requires a boolean result and keeps the original values and decimal scales. A map can produce `num[]`, `int[]`, `bool[]`, `string[]` or a record array. For example, `prices.map(p -> p.floor())` produces integers. Both methods read scalar captures, visit elements in order and return independent arrays. Empty input skips the callback.
+  - A decimal array also accepts a named function, as in `prices.filter(positive).map(twice)`. Each function takes one `num` or `const num` parameter. A filter must return `bool`. A map returns an array of the function's scalar or record result type. Use a unique function name for each callback.
+  - Decimal `map` and `filter` also accept brace blocks with local declarations, assignments, `if`, `return` and `throw`. Blocks can use `while`, C-style `for` and `for (int i : range(n))` loops with `break` and `continue`. A return inside a loop ends the current callback. Provide a fallback return or throw because a loop can run zero times. Each path must return a value or throw, and all value returns must agree on one scalar type. A filter must return `bool`. Changing the parameter affects only that invocation. Captures are read-only.
+
+    ```tb
+    num[] adjusted = prices.map(p -> {
+        if (p < 0.0) {
+            return 0.0
+        }
+        return p + fee
+    })
+    ```
+  - One-dimensional record arrays accept named callbacks, expressions and
+    brace blocks returning `int`, `num`, `string`, `bool` or a declared record.
+    For example, `items.map(x -> Label(x.name))` builds a `Label[]`, while
+    `items.map(x -> x)` copies the records in input order. Lambdas can
+    capture scalar values, as in `items.map(x -> x.count >= minimum)`.
+    A callback can also project a field directly. For example, `entries[0:3].map(Entry<int, int> e -> e.key).sum()` sums the keys in the slice. The projected array is independent and preserves element order.
+  - For `string[]` maps producing `int[]` or `string[]`, a typed `string` parameter may return an integer or string expression using its item, string literals, ordinary string operators and methods, direct calls to declared helpers with matching types, and read-only captures of visible `int`, `bool`, `string`, `int[]`, `bool[]`, and `string[]` bindings inside function bodies. Each captured array is an independent snapshot taken after the receiver and capture expressions are evaluated and before traversal; callbacks may index it and pass it to a matching array helper. A helper with a mutable array parameter can change that private snapshot for later callback invocations; the caller's array remains unchanged. Top-level global initializers cannot use captures. For example, `int[] ids = read_lines(path).map(string line -> line.to_int())` converts each line in order and raises the usual `to_int` exception on invalid input. The result is an independent `int[]` or `string[]`, according to the callback result type; empty input skips the callback, and a callback exception releases captured arrays, the partial result, and any owned temporary source before it is rethrown. Borrowed receivers stay available. Brace blocks may use initialized `int`/`bool` locals, scalar control flow, string comparisons, indexing, concatenation, `length()`/`is_empty()` queries, and compatible declared helper calls. Every returning path must produce the same type (`string` or `int`), and a block may also throw. The item and captured bindings are read-only; local names must be unique. Other string methods in blocks, other managed array captures, and managed locals remain unsupported.
+  - For `int[]` maps producing `int[]`, the scalar-expression form lets an `int` parameter use integer and boolean literals, that parameter, integer arithmetic/bitwise/shift operators, comparisons, boolean logic, unary `-`, `!`/`not`, nested conditional expressions, and direct calls to declared top-level helpers. Nested, forward-declared, and cached helpers are supported with exact arity and type checks. Helpers run as part of the per-item expression, may read or mutate ordinary program state, and may throw. Boolean operators and conditionals retain lazy evaluation. The expression can also read in-scope `int`, `bool`, and `string` bindings, including const bindings, parameters, and uniquely declared globals. Captured strings support `length()` and `is_empty()` queries and can be passed to declared helpers. Capture values are evaluated after the receiver and before traversal; the nearest visible binding is used, and the lambda parameter shadows an outer binding of the same name. The complete expression must return `int`. For example, `values.map(int item -> item * (item + 1))`, `values.map(int item -> enabled ? scale(item, factor) : item)`, and `values.map(int item -> adjust(adjust(item, 1), offset))` build independent arrays without a manual push loop. Empty arrays do not evaluate the expression or call its helpers. Integer division/remainder and shifts keep their checked runtime behavior. Existing scalar-right-operand forms still evaluate an independent `int` operand once before traversal, and the existing exact same-item and specialized map forms keep their behavior. String captures and string helper parameters are supported. Managed captures, helper results, and locals are described below. Brace blocks are also accepted for native `int[]` callbacks. Their expressions use the scalar callback vocabulary above, plus string `length()`/`is_empty()` queries and string arguments to declared helpers. Blocks may use initialized scalar and managed locals, assignments, the scalar control-flow rules described for submitted workers, and declared helper calls in expressions. For `map`, all returning paths must agree on the result type. For `filter`, every return must be `bool`. Each block needs at least one value return and may throw. Loops and switches need a fallback return or throw. Local names are unique across the block, including the parameter and captures. The callback parameter is mutable for each item; captures are read-only snapshots. Top-level global initializers may capture uniquely declared global `int` and `bool` bindings using the same receiver-first snapshot rules; other capture types remain unsupported. Runtime initializers retain their existing declaration-order evaluation and ordinary global initialization rules; callback-side global mutations do not change that callback’s captured values. Existing legacy scalar-right-operand global maps remain available.
 
   - For native `int[]`, a scalar-expression `map` callback may also return
   `string`, producing an independent owned `string[]`. The callback may use
@@ -1531,16 +2106,27 @@ Array helpers
   arrays are released before the exception is rethrown. Top-level global
   initializers retain their existing `int`/`bool` capture limit.
 
-  - For native `bool[]`, a scalar-expression `map` callback may use a typed
-  `bool` parameter, scalar operators and ternaries, and matching declared
-  scalar helper calls to produce an independent owned `int[]`. Items are
-  visited in source order; empty input skips the callback, and a throwing
-  callback releases the partial result before rethrowing. This form does not
-  support captures or brace blocks. For example,
-  `flags.map(bool flag -> flag ? 1 : 0)` converts a boolean mask to integer
-  weights.
+  - For `bool[]`, use a named function, expression lambda or brace block
+    returning `bool`, `int`, `num`, `string` or a declared record. The parameter can be inferred
+    or declared as `bool` or `const bool`. Lambdas can capture scalar values.
+    For example, `flags.map(x -> !x)` inverts each flag and
+    `flags.map(x -> x ? 1.50 : 0.25)` produces a new `num[]`.
+    The callback runs once per input element in order. Empty input skips
+    the callback. If it throws, the partial result is released.
 
 - filter(arr: T[], item -> bool) -> T[]
+  - For `string[]`, a named predicate takes one string and returns a bool.
+    Given `bool keep(string line)`, both `lines.filter(keep)` and
+    `filter(lines, keep)` return a new array of matching strings in input
+    order, including duplicates. Empty input skips the predicate.
+  - One-dimensional arrays of declared records accept a named predicate,
+    expression lambda or brace block returning `bool`. For example,
+    `items.filter(x -> x.score >= minimum)` copies matching records into a
+    new array in input order. Clearing the source leaves the result intact.
+  - For `bool[]`, use an expression, a brace block or a named function
+    taking a `bool` and returning a `bool`. Lambdas can capture visible
+    scalar values. For example, `flags.filter(x -> !x)` keeps every false
+    element in a new array. An empty input skips the predicate.
   - Keep the items for which the predicate returns `true` and return a new array.
   - For native `string[]`, a typed `string` parameter may return a boolean expression using that item, string, integer, and boolean literals, existing string methods/operators, comparisons, boolean operators, and direct calls to declared helpers with matching types. In a function body, the expression may capture visible `int`, `bool`, `string`, `int[]`, `bool[]`, and `string[]` bindings as read-only snapshots evaluated after the receiver and before traversal; captured arrays may be indexed or passed to matching array helpers, and the lambda parameter shadows an outer binding with the same name. A helper with a mutable array parameter can change its private snapshot for later callback invocations without changing the caller's array. Brace blocks support the same scalar locals, control flow, string expressions, queries, and helper calls as string-array map blocks; every path must return a bool or throw. The item and captures are read-only. Set captures are described below; other managed values and global-initializer captures remain unsupported. Results preserve source order and duplicates in an independent array; empty input skips the callback. If a callback throws, captured arrays, partial output, and an owned temporary source are released before the exception is rethrown.
   - For native `int[]`, a scalar predicate can use an `int` parameter, integer and boolean literals, arithmetic and bitwise/shift operators, comparisons, boolean operators, unary `-` and `!`/`not`, nested conditionals, and direct calls to declared top-level helpers with matching parameter types. Nested, forward-declared, and cached helpers are checked for exact arity and types; helper calls run only when the predicate expression evaluates them. The predicate can also read in-scope `int`, `bool`, and `string` bindings with the same snapshot and shadowing rules as `map`. Captured strings support `length()` and `is_empty()` queries and can be passed to declared helpers. It must return `bool`. Filtering preserves source order and duplicates, returns an independent owned `int[]`, and does not evaluate the predicate or its helpers for an empty source. For example, `values.filter(int item -> item > threshold && is_allowed(item))` selects values using scalar captures. String captures and string helper parameters are supported. Managed captures, helper results, and locals are described below. Brace blocks are also accepted for native `int[]` predicates. Their expressions use the scalar callback vocabulary above, plus string `length()`/`is_empty()` queries and string arguments to declared helpers. Blocks may use initialized scalar and managed locals, assignments, the scalar control-flow rules described for submitted workers, and declared helper calls. Every path must return `bool` or throw, with at least one value return. Loops and switches need a fallback return or throw. Local names are unique across the block, including the parameter and captures. The callback parameter is mutable for each item; captures are read-only snapshots. Filtering preserves the original input item even when the block assigns to its local parameter. Top-level global initializers may capture uniquely declared global `int` and `bool` bindings using the same receiver-first snapshot rules; other capture types remain unsupported.
@@ -1590,16 +2176,27 @@ Array helpers
 
 - flat_map(arr: T[], item -> U[]) -> U[]
   - Transform each element into an array and flatten the results by one level.
-  - For `int[]`, `bool[]`, `string[]` and the specialized `edges_for_point` helper's
+  - On one-dimensional arrays of scalars or declared records, use a named
+    function, expression lambda or brace block returning a scalar or record
+    array. The input and result element types can differ. For example,
+    `points.flat_map(p -> [p.x, p.y])` collects both coordinates of each
+    point in order. `ids.flat_map(i -> [Point(i, 0)])` builds a `Point[]`.
+    For example, `prices.flat_map(p -> [p, p])` repeats each decimal twice.
+    Given `string[] words(string line)`,
+    both `lines.flat_map(words)` and `flat_map(lines, words)` concatenate the
+    chunks in input order.
+  - For integer and string inputs with `int[]`, `bool[]`, `string[]` or specialized `edges_for_point`
     `Edge[]` results, the runtime checks the combined length before appending
     each chunk. If the result would exceed 2,147,483,647 elements, it aborts.
   - Example: `range(n).flat_map(int i -> edges_for_point(points, i))`
-  - On `int[]` and `string[]`, return array literals or declared helper results. Every nonthrowing block path must return the same chunk type. An empty `[]` adopts the type of the other chunks. If every return is an empty literal, the result defaults to the receiver type.
-  - Callbacks may capture `int`, `bool` and `string` values as read-only snapshots taken after evaluating the receiver. Managed collection captures and callbacks in global initializers are unsupported.
+  - Return array literals or declared helper results. Every nonthrowing block path must return the same chunk type. An empty `[]` adopts the type of the other chunks. If every return is an empty literal, the result defaults to the receiver type.
+  - Callbacks may capture `int`, `bool` and `string` values as read-only snapshots taken after evaluating the receiver. Callbacks may also capture `num` when the input contains booleans, decimals or records, or the chunks contain decimals or records. Managed collection captures and callbacks in global initializers are unsupported.
   - The result is independent of the chunks. Empty input skips the callback. If a callback throws, the runtime releases the partial result and any owned temporary receiver before rethrowing.
 
 - sum(arr: int[] | bool[]) -> int
-  - Only one-dimensional integer and boolean arrays support `sum(values)` and `values.sum()`. Grids are not flattened implicitly. `true` contributes 1 and `false` contributes 0; empty arrays sum to 0. Runtime calls borrow the array and do not modify it. Constant arrays may be folded at compile time. A recognized owned array temporary used only by a direct or UFCS sum query is released after the scalar result is computed; named or reused arrays remain available.
+- sum(arr: num[]) -> num
+  - One-dimensional integer, decimal and boolean arrays support `sum(values)` and `values.sum()`. Grids are not flattened implicitly. `true` contributes 1 and `false` contributes 0; empty arrays sum to 0. Runtime calls borrow the array and do not modify it. Constant arrays may be folded at compile time. A recognized owned array temporary used only by a direct or UFCS sum query is released after the scalar result is computed; named or reused arrays remain available.
+  - For a named `int[]`, the compiler can evaluate `numbers.filter(x -> x > 0).map(x -> x * x).sum()` in one loop without intermediate arrays. Both lambdas must be scalar expressions using only their own parameter and literals, returning `bool` and `int` respectively. Calls, captures, indexing, division and remainder retain separate stages so callback effects and errors occur in their original order.
   - When a lowercase record named `sum` is declared, direct `sum(value)` calls construct that record, including when `value` is an `int[]` or `bool[]`. UFCS calls such as `values.sum()` and `flags.sum()` remain native array aggregation. Without a `sum` record, direct `sum(int[])` and `sum(bool[])` keep native builtin precedence over a same-named user function. A matching one-argument `sum` function can provide type context for an empty array literal; native types still use the builtin, while other supported array types call the user function.
 
 - abs(x: int | num) -> int | num — returns the value's magnitude and preserves a `num` value's decimal scale.
@@ -1634,9 +2231,9 @@ Set and map helpers
 
 - map literal syntax: `{'a': 1, 'b': 2}` in a typed context such as `map<string, int> counts = {'a': 1};`
 - In a typed map literal, the declared map value type also supplies the full type of a bare empty map entry. For example, `map<int, map<string, int>> groups = {1: {}, 2: {'leaf': 3}};` creates an empty `map<string, int>` at key `1`; it can be populated after insertion. This works in typed local and global declarations, reassignment, record construction and field replacement, and direct map-literal returns. Populated entry maps still need to match the declared value type.
-- For native maps whose value type is `int[]`, `bool[]`, `string[]`, or a one-dimensional array of a declared record, the declared map type supplies the row type for bare empty array values in a direct map literal. This works with `int` and `string` keys and with supported direct `int[]`-key maps in typed declarations, reassignment, record construction and field replacement, direct map-literal returns, and unambiguous named map-parameter calls. For example, a function returning `map<int, Item[]>` may return `{seed: [], seed + 1: [Item(1, 'row')]}`. The record type must be declared; nested record-array ranks and arbitrary empty-array function arguments do not gain context from this rule.
+- For native maps whose value type is `int[]`, `bool[]`, `num[]`, `string[]`, or a one-dimensional array of a declared record, the declared map type supplies the row type for bare empty array values in a direct map literal. This works with `int` and `string` keys and with supported direct `int[]`-key maps in typed declarations, reassignment, record construction and field replacement, direct map-literal returns, and unambiguous named map-parameter calls. For example, a function returning `map<int, Item[]>` may return `{seed: [], seed + 1: [Item(1, 'row')]}`. The record type must be declared; nested record-array ranks and arbitrary empty-array function arguments do not gain context from this rule.
 - empty map literal: `map<string, int> counts = {};` The declared map type supplies the key and value types for local and global declarations, including `const map<string, int> counts = {};`, and when resetting an existing mutable typed map with `counts = {};`. A record field declaration also supplies the type for a bare empty map passed directly to that record's constructor or assigned to an existing mutable map field, such as `Box box = Box({});` and `box.counts = {};`. A direct `return {};` in a function returning a native map also uses its declared return type. This includes maps with `int` or `string` keys and scalar, array, nested-map, or record values supported by the native backend.
-- When assigning through a map subscript, the declared map value type supplies the type of a bare empty `[]` for `int[]`, `bool[]`, `string[]`, and one-dimensional declared-record-array values, or a bare empty `{}` for map values. For example, `rows['row'] = [];` works for `map<string, Item[]> rows` when `Item` is declared, and `labels[key] = [];` works for `map<int[], string[]> labels`. `groups[key] = {};` works when the map value is itself a map. The empty literal must be the direct assignment value; populated literals and other expressions still need a matching type.
+- When assigning through a map subscript, the declared map value type supplies the type of a bare empty `[]` for `int[]`, `bool[]`, `num[]`, `string[]`, and one-dimensional declared-record-array values, or a bare empty `{}` for map values. For example, `rows['row'] = [];` works for `map<string, Item[]> rows` when `Item` is declared, and `labels[key] = [];` works for `map<int[], string[]> labels`. `groups[key] = {};` works when the map value is itself a map. The empty literal must be the direct assignment value; populated literals and other expressions still need a matching type.
 - `map<K, V>` supports cache-stringifiable keys such as `int`, `string`, arrays, and records with cache-stringifiable fields; the native backend currently supports `int` and `string` subscript keys.
 - Native maps with `int[]` values snapshot borrowed arrays when values are inserted by literal or subscript assignment, and transfer owned literals and call results into the map. Map copies clone those arrays, and replacing a stored value releases its previous owned array after preparing the replacement. For native `map<int, int[]>` and `map<string, int[]>`, `values()` returns an owned `int[][]` snapshot in map insertion order. Each row is an independent mutable copy, including for const maps; updating a key keeps its existing position. Empty typed maps return a valid empty `int[][]`. Native `map<int, string[]>`, `map<string, string[]>`, and `map<int[], string[]>` return an owned, independent mutable `string[][]` snapshot in insertion order. Each row is copied and its immutable managed strings remain valid independently of the map. Empty maps work, and updating a key keeps its original position. Native `map<int, bool>` and `map<string, bool>` return an owned, independent mutable `bool[]` snapshot in insertion order, including for const and empty maps. Updating a key keeps its original position. For an `int[][]` or `string[][]` result, bind it before indexing a row, for example `int[][] rows = counts.values(); print(rows[0][0]);`; a `bool[]` result can be indexed directly.
 - For maps with one-dimensional integer-backed enum-array values, `values()` uses the same `int[][]` result as the normalized `map<K, int[]>` representation. It is an owned snapshot whose rows can be mutated independently of the map. This result type does not add `Enum[][]` declarations.

@@ -1,7 +1,7 @@
-define private ptr @tb_bootstrap_bool_array_map_int_expr(ptr %array, ptr %callback) {
+define private ptr @tb_bootstrap_bool_array_map_OUTPUT_expr(ptr %array, ptr %callback) {
 entry:
   %len = call i32 @tb_bootstrap_bool_array_length(ptr %array)
-  %result = call ptr @tb_bootstrap_int_array_new(i32 %len)
+  %result = call ptr @tb_bootstrap_OUTPUT_array_new(i32 %len)
   %env = alloca [192 x i8]
   %env.ptr = getelementptr [192 x i8], ptr %env, i32 0, i32 0
   %prior.handler = load ptr, ptr @__tb_exception_handler
@@ -18,15 +18,15 @@ loop.cond:
   br i1 %keep.loop, label %loop.body, label %done
 loop.body:
   %value = call i1 @tb_bootstrap_bool_array_get(ptr %array, i32 %index)
-  %mapped = call i64 %callback(i1 %value)
-  call void @tb_bootstrap_int_array_set(ptr %result, i32 %index, i64 %mapped)
+  %mapped = call SCALAR %callback(i1 %value)
+  call void @tb_bootstrap_OUTPUT_array_set(ptr %result, i32 %index, SCALAR %mapped)
   br label %loop.step
 loop.step:
   %next.index = add i32 %index, 1
   br label %loop.cond
 callback.exception:
   store ptr %prior.handler, ptr @__tb_exception_handler
-  call void @tb_bootstrap_int_array_free(ptr %result)
+  call void @tb_bootstrap_OUTPUT_array_free(ptr %result)
   call void @longjmp(ptr %prior.handler, i32 1)
   unreachable
 done:

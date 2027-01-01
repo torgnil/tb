@@ -12,7 +12,9 @@ Current highlights:
 - working self-hosted compiler build path
 - core language support for strings, arrays, records, enums, maps, sets, slices, and exceptions
 - public function overloads, labeled loops, and array callbacks with inferred parameter types
-- generic records, record map keys, FIFO queues, and heap-backed priority queues
+- inferred local types, tuple unpacking, array comprehensions and generic functions
+- generic records, record map keys, FIFO queues and heap-backed priority queues
+- packed byte arrays, binary file I/O and [built-in tests](docs/tb.md#writing-tests)
 - explicit thread pools and futures for the task types described in the
   [language reference](docs/tb.md)
 - built-in foreign module support for `raylib`
@@ -47,6 +49,10 @@ Use `-o` to choose an output path, for example
 platform headers from Apple's command line developer tools. Required tb
 runtime sources are compiled and linked automatically.
 
+To check a file without creating build outputs, run `tb-ir --check program.tb`
+on macOS or Linux, or `.\tb.exe --check program.tb` on Windows. In a source
+checkout, use `bin/tb --check program.tb` after building the compiler.
+
 To generate LLVM IR without linking:
 
 ```bash
@@ -55,15 +61,15 @@ tb-ir path/to/program.tb output.ll
 
 ## Build from source
 
-Build the self-hosted compiler using the native compiler from the `v0.5.1`
+Build the self-hosted compiler using the native compiler from the `v0.7.0`
 release:
 
 ```bash
 ./build_tb.sh
 ```
 
-The default seed is the LLVM compiler binary in Homebrew's versioned tb 0.5.1
-Cellar directory. The `v0.5.1` tag and release provide the pinned bootstrap
+The default seed is the LLVM compiler binary in Homebrew's versioned tb 0.7.0
+Cellar directory. The `v0.7.0` tag and release provide the pinned bootstrap
 compiler; this checkout does not include or require the Python compiler. The
 build checks the seed version, records its SHA-256 in
 `.build/stage2/bootstrap.json`, and uses a private copy for stage 1. It then
@@ -72,7 +78,7 @@ It never selects the active `bin/tb` or an arbitrary `tb` command from PATH.
 Python 3.8+ is still required for build utilities, and `clang` is required
 for linking.
 
-For another installation, set `TB_BOOTSTRAP_COMPILER` to the actual tb 0.5.1
+For another installation, set `TB_BOOTSTRAP_COMPILER` to the actual tb 0.7.0
 LLVM compiler binary, rather than the executable-building `tb` shell wrapper.
 Set `TB_BOOTSTRAP_SHA256` as well to require an exact seed artifact:
 
@@ -83,7 +89,7 @@ TB_BOOTSTRAP_SHA256='<expected-sha256>' ./build_tb.sh
 
 Check the compiler version with `bin/tb --version`. Builds embed the version
 and default to `dev`. For a release or Homebrew source build, specify the
-version once at build time, for example `TB_VERSION=0.7.0 ./build_tb.sh`.
+version once at build time, for example `TB_VERSION=0.8.0 ./build_tb.sh`.
 `TB_VERSION` sets the version reported by the compiler being built; it does not
 select the bootstrap seed. A release build uses the previously pinned seed.
 After publishing a release, advance the seed pin on the next development branch.
@@ -95,6 +101,10 @@ Compile a tb program with the self-hosted compiler:
 ```bash
 ./tb.sh path/to/program.tb
 ```
+
+For source-level runtime stack traces, compile with
+`./tb.sh --trace path/to/program.tb` or `bin/tb --trace program.tb program.ll`.
+This works with optimized builds too. See [runtime diagnostics](docs/tb.md#runtime-stack-traces).
 
 `build_tb.sh` embeds the LLVM helper templates, C runtime sources, and bundled
 tb library modules into `bin/tb`.

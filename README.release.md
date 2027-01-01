@@ -50,6 +50,18 @@ By default, `tb` writes the executable beside the source, without `.tb`. Use
 ./tb --version
 ```
 
+To check a file without writing build outputs, run `./tb-ir --check program.tb`.
+The compiler exits silently on success or prints the first error and exits
+with status 1. For editor integration, select `libexec/tb` as the compiler.
+
+Build a file containing test blocks like any other program. Run the resulting
+executable to run the tests.
+
+```sh
+./tb math_tests.tb
+./math_tests
+```
+
 To generate LLVM IR only:
 
 ```sh

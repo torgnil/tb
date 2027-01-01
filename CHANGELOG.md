@@ -2,6 +2,44 @@
 
 All notable changes to tb will be documented in this file.
 
+## [0.8.0] - 2027-01-01
+
+### Added
+- Infer local types with `var` and `const`. Return multiple values as typed
+  tuples and unpack tuples, records and arrays in declarations and loops.
+- Write generic functions with inferred type arguments and overload binary
+  `+` and `-` for records.
+- Build arrays with filtered or nested comprehensions. Iterate with
+  `enumerate`, `zip`, `combinations` and `permutations`.
+- Group, count and order values with `frequencies`, `group_by`, `distinct`,
+  `count`, `sum_by`, `sort_by`, `min_by` and `max_by`. Split sequences with
+  `take`, `drop`, `windows`, `chunks` and `pairwise`.
+- Extract typed fields with `text.parse(pattern)`. The `strings` module
+  adds `ints()`, `words()` and `split_blocks()`.
+- Read and write binary files with `read_bytes()` and `write_bytes()`.
+  The new unsigned `byte` type checks conversions and `byte[]` stores one
+  byte per element.
+- Write [test suites](docs/tb.md) with named test blocks and `assert()`.
+  The generated runner reports failures and returns a nonzero exit status.
+- Check source without writing files with `--check`, including unsaved
+  editor buffers via `--snapshot`. Build with `--trace` to include source
+  locations in runtime stack traces.
+
+### Changed
+- More collection operations accept both direct calls and method syntax.
+  Extended callback support across scalar arrays, record arrays and grids.
+  FIFO and priority queues now accept more scalar types, arrays and grids.
+- Eligible integer `filter().map().sum()` chains run in a single loop
+  without allocating intermediate arrays.
+- Updated TextMate highlighting for declarations, generics, loop labels,
+  tests and built-in calls. Source builds now use tb 0.7.0 as their seed.
+
+### Fixed
+- Decimal array sorting returns the sorted array and preserves temporary
+  values through chained operations.
+- Type errors in `reduce()` identify the array and callback parameter types.
+- Corrected path counting in the 2025 Day 11 Advent of Code example.
+
 ## [0.7.0] - 2026-12-20
 
 ### Added
