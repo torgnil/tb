@@ -3,7 +3,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#define strncasecmp _strnicmp
+#else
 #include <strings.h>
+#endif
+
+#ifndef TB_LSP_VERSION
+#define TB_LSP_VERSION "dev"
+#endif
 
 extern unsigned char *lsp_input(int64_t size);
 extern void lsp_drop(unsigned char *data);
@@ -33,10 +43,19 @@ static int read_frame(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--version")) {
+        puts("tb-lsp " TB_LSP_VERSION);
+        return 0;
+    }
     if (argc != 2 || strcmp(argv[1], "--stdio")) {
-        fprintf(stderr, "Usage: tb-lsp --stdio\n");
+        fprintf(stderr, "Usage: tb-lsp --stdio | --version\n");
         return 2;
     }
+#ifdef _WIN32
+    // LSP framing counts bytes. The CRT must not translate CRLF or EOF.
+    if (_setmode(_fileno(stdin), _O_BINARY) == -1 ||
+        _setmode(_fileno(stdout), _O_BINARY) == -1) return 1;
+#endif
     int status;
     do { status = read_frame(); } while (status < 0);
     return status;

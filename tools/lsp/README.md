@@ -1,11 +1,26 @@
 # tb language server preview
 
+## Install
+
+Download the `tb-lsp` archive for your platform and its `.sha256` file from
+[tb releases](https://github.com/torgnil/tb/releases). The standalone server
+uses the same version as the compiler. Extract the archive and run
+`tb-lsp --version` (or `.\tb-lsp.exe --version` in PowerShell) to check it.
+
+In IntelliJ, open **Settings > Languages & Frameworks > tb** and set
+**Language server executable** to the absolute path of the extracted
+`tb-lsp` or `tb-lsp.exe`. Other clients can launch it with `--stdio`.
+The server runs without the compiler or Clang.
+
+## Build from source
+
 Run `./tools/lsp/build.sh` from the repository root with Clang and a local
 `bin/tb` built with quoted relative imports and the embedded `json` module.
 Set `TB_COMPILER` to select another compatible compiler. The script builds
-`bin/tb-lsp`. Start it with `bin/tb-lsp --stdio` or enter its absolute path
-in the tb IntelliJ plugin's Language server executable setting. The build
-has been tested on macOS.
+`bin/tb-lsp`. Local builds report `dev` unless `TB_VERSION`
+is set. Windows CI uses the native Windows IR adapter and CRT shim.
+
+## Editor features
 
 The server accepts full-document LSP synchronization and UTF-16 positions.
 Open documents take precedence over saved files.

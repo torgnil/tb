@@ -94,5 +94,12 @@ program. The verified ZIP and checksum are available as an Actions artifact.
 The ZIP bundles the native IR adapter. CI uses the Python adapter for the
 initial bootstrap and checks that the two adapters produce identical IR for
 the compiler and the numbered runtime fixtures.
+
+Each platform also builds a standalone language server with the verified
+compiler. CI extracts the server archive, checks its version and requests
+completion for a string with an imported function. Manual runs expose the
+archives and SHA-256 files in the `tb-dist-lsp-<target>` artifacts.
+
 For a published release, CI waits for the Linux, macOS, and Windows jobs and
-checks all three archive checksums before attaching the assets.
+checks the three compiler and three server archive checksums before attaching
+all six archives and their SHA-256 files.
