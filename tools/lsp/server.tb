@@ -2,6 +2,7 @@ import '../../compiler/tb/lexer.tb';
 import json;
 import definition;
 import completion;
+import hover;
 
 bool initialized = false
 bool stopped = false
@@ -11,16 +12,23 @@ void reply(string id, string body):
     print('Content-Length: ' + (data.length() + 1) + '\r\n\r\n' + data)
 
 int lsp_dispatch(string raw):
-    string id = 'null'
     try:
         Json request = json_parse(raw)
-        id = request.has('id') ? request.get('id').json_stringify() : ''
+        string id = request.has('id') ? request.get('id').json_stringify() : ''
+        return dispatch_request(request, id)
+    catch (string error):
+        reply('null', '"error":{"code":-32700,"message":"Invalid JSON"}')
+        return -1
+
+# Keep the request ID owned by the caller across exception cleanup.
+private int dispatch_request(Json request, string id):
+    try:
         string method = request.get('method').as_string()
         if (method == 'exit'):
             return stopped ? 0 : 1
         if (method == 'initialize' && !initialized):
             initialized = true
-            reply(id, '"result":{"capabilities":{"textDocumentSync":1,"definitionProvider":true,"completionProvider":{"triggerCharacters":["."]},"positionEncoding":"utf-16"}}')
+            reply(id, '"result":{"capabilities":{"textDocumentSync":1,"definitionProvider":true,"hoverProvider":true,"completionProvider":{"triggerCharacters":["."]},"positionEncoding":"utf-16"}}')
         else if (!initialized || stopped):
             if (id != ''):
                 reply(id, '"error":{"code":-32002,"message":"Server is not running"}')
@@ -45,6 +53,9 @@ int lsp_dispatch(string raw):
             else if (method == 'textDocument/didClose'):
                 opened.remove(path)
                 documents[path] = ''
+            else if (method == 'textDocument/hover'):
+                Json pos = params.get('position')
+                reply(id, '"result":' + hover(uri, pos.get('line').as_int(), pos.get('character').as_int()))
             else if (method == 'textDocument/completion'):
                 Json pos = params.get('position')
                 reply(id, '"result":' + complete(uri, pos.get('line').as_int(), pos.get('character').as_int()))
