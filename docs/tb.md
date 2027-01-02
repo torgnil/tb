@@ -1456,6 +1456,7 @@ The reference below lists supported standard library behavior and typical signat
 
 JSON
 
+Use `import './json.tb';` to select a local file named `json.tb`.
 `import json;` provides the embedded JSON module. It also imports `strings`.
 
 ```tb
