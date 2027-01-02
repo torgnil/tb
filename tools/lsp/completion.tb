@@ -1,0 +1,198 @@
+import definition;
+
+# LSP completion kinds: method 2, function 3, field 5, variable 6,
+# keyword 14, struct 22. Owner is the receiver type for dot completion.
+record Candidate(string name, string detail, int kind, string owner);
+
+private string declared_type(Token[] tokens, int i):
+    int end = i
+    while (i >= 2 && tokens[i].value == ']' && tokens[i - 1].value == '['):
+        i -= 2
+    string result = tokens[i].value
+    while (i < end):
+        result += '[]'
+        i += 2
+    return result
+
+private void collect_names(string uri, Token[] tokens, int cursor, Candidate[] names, set<string> seen):
+    int depth = 0
+    bool hidden = false
+    bool before = cursor >= 0
+    string record_name = ''
+    bool parameters = false
+    Candidate[] locals = []
+    int[] marks = []
+    for (int i = 0; i + 1 < tokens.length(); i++):
+        Token t = tokens[i]
+        Token next = tokens[i + 1]
+        if (i == cursor):
+            names.extend(locals)
+            before = false
+        if (is_token(t, 'KEYWORD', 'import')):
+            string other = module_uri(uri, next)
+            if (other != '' && !seen.contains(other)):
+                seen.add(other)
+                string source = source_for(other)
+                if (source != ''):
+                    try:
+                        collect_names(other, lex_source(source), -1, names, seen)
+                    catch (string error):
+                        continue
+        else if (starts_scope(t)):
+            if (before):
+                marks.push(locals.length())
+            depth += 1
+        else if (ends_scope(t)):
+            depth -= 1
+            if (before && !marks.is_empty()):
+                int size = marks.pop()
+                while (locals.length() > size):
+                    locals.pop()
+                if (depth == 0):
+                    locals.clear()
+        else if (t.kind == 'NEWLINE' || is_token(t, 'SYMBOL', ';')):
+            hidden = false
+        else if (is_token(t, 'KEYWORD', 'private')):
+            hidden = true
+        else if (is_token(t, 'SYMBOL', ')')):
+            parameters = false
+            record_name = ''
+        else if (t.kind == 'IDENTIFIER' && i > 0 && type_before(tokens[i - 1])):
+            string type = declared_type(tokens, i - 1)
+            bool visible = !hidden || cursor >= 0
+            if (depth == 0 && (type == 'record' || type == 'enum')):
+                record_name = t.value
+                if (visible):
+                    names.push(Candidate(t.value, type, 22, ''))
+            else if (depth == 0 && next.value == '(' && !parameters):
+                parameters = true
+                if (visible):
+                    string receiver = ''
+                    if (t.value != 'main' && i + 3 < tokens.length() && tokens[i + 2].value != ')'):
+                        int j = i + 2
+                        while (j + 2 < tokens.length() && tokens[j + 1].value == '[' && tokens[j + 2].value == ']'):
+                            j += 2
+                        receiver = declared_type(tokens, j)
+                    names.push(Candidate(t.value, type, 3, receiver))
+            else if (record_name != '' && visible):
+                names.push(Candidate(t.value, type, 5, record_name))
+            else if (next.value == '=' || parameters || next.value == ':'):
+                if (type == 'var' && i + 2 < tokens.length()):
+                    Token init = tokens[i + 2]
+                    if (init.kind == 'STRING'):
+                        type = 'string'
+                    else if (init.kind == 'INT'):
+                        type = 'int'
+                    else if (init.kind == 'IDENTIFIER' && i + 3 < tokens.length() && tokens[i + 3].value == '('):
+                        type = init.value
+                if (depth == 0 && !parameters && visible):
+                    names.push(Candidate(t.value, type, 6, ''))
+                else if (before):
+                    locals.push(Candidate(t.value, type, 6, ''))
+
+private void suggest_words(Candidate[] names, string words, int kind):
+    for (string word : words.split(' ')):
+        names.push(Candidate(word, '', kind, ''))
+
+private string completion_list(Candidate[] names, string prefix, bool dot, string receiver):
+    string type = ''
+    if (dot):
+        for (Candidate item : names):
+            if (item.kind == 6 && item.name == receiver):
+                type = item.detail
+        if (type == 'string'):
+            suggest_words(names, 'length contains starts_with ends_with split replace trim index_of substring to_int to_num', 2)
+        else if (type.ends_with('[]')):
+            suggest_words(names, 'length is_empty push pop insert remove_at contains reverse sort clear extend copy map filter', 2)
+        else if (type == 'int'):
+            suggest_words(names, 'to_hex to_oct to_byte', 2)
+        if (type != ''):
+            suggest_words(names, 'to_string', 2)
+    else:
+        for (string word : KEYWORDS):
+            names.push(Candidate(word, '', 14, ''))
+        suggest_words(names, 'var byte map set queue prio_queue', 14)
+        suggest_words(names, 'print range read_lines read_file write_all min max abs sqrt length enumerate zip', 3)
+    set<string> added = {}
+    string[] items = []
+    for (int i = names.length() - 1; i >= 0; i--):
+        Candidate item = names[i]
+        if (!item.name.starts_with(prefix) || added.contains(item.name)):
+            continue
+        int kind = item.kind
+        if (dot):
+            if (kind != 2 && (type == '' || item.owner != type || (kind != 5 && kind != 3))):
+                continue
+            if (kind == 3):
+                kind = 2
+        else if (kind == 5):
+            continue
+        added.add(item.name)
+        items.push('{"label":' + json_string(item.name).json_stringify() + ',"detail":' + json_string(item.detail).json_stringify() + ',"kind":' + kind + '}')
+    return '[' + items.join(',') + ']'
+
+# Only retain the last token stream. Typing more of the same word does
+# not change the normalized source. Imports are refreshed on each request.
+private string last_input = ''
+private Token[] last_tokens = []
+
+private Token[] cursor_tokens(string[] lines, int row, string head):
+    string normalized = lines.join('\n')
+    if (normalized == last_input):
+        return last_tokens
+    try:
+        last_tokens = lex_source_lines(lines)
+        last_input = normalized
+        return last_tokens
+    catch (string error):
+        # A partially written call or index can leave delimiters open.
+        # Recover just the prefix, ignoring syntax errors after the caret.
+        string[] partial = lines[:row + 1]
+        partial[row] = head
+        string[] closers = []
+        for (Token t : lex_line(head, row + 1)):
+            if (t.kind != 'SYMBOL'):
+                continue
+            if (t.value == '(' || t.value == '[' || t.value == '{'):
+                closers.push(t.value == '(' ? ')' : (t.value == '[' ? ']' : '}'))
+            else if (!closers.is_empty() && t.value == closers[closers.length() - 1]):
+                closers.pop()
+        while (!closers.is_empty()):
+            partial[row] += closers.pop()
+        return lex_source_lines(partial)
+
+string complete(string uri, int row, int column):
+    try:
+        return complete_at(uri, row, column)
+    catch (string error):
+        return '[]'
+
+private string complete_at(string uri, int row, int column):
+    string[] lines = source_for(uri).split_lines()
+    if (row == lines.length()):
+        lines.push('')
+    if (row < 0 || row >= lines.length() || column < 0):
+        return '[]'
+    string line = lines[row]
+    int pos = byte_offset(line, column)
+    int start = pos
+    while (start > 0 && (line[start - 1].is_alnum() || line[start - 1] == '_')):
+        start -= 1
+    string prefix = line[start:pos]
+    # Give the lexer an identifier even at a bare dot or blank line.
+    int end = pos
+    while (end < line.length() && (line[end].is_alnum() || line[end] == '_')):
+        end += 1
+    string head = line[:start] + '__tb_cursor'
+    lines[row] = head + line[end:]
+    Token[] tokens = cursor_tokens(lines, row, head)
+    for (int i = 0; i < tokens.length(); i++):
+        if (tokens[i].line == row + 1 && tokens[i].kind == 'IDENTIFIER' && tokens[i].value == '__tb_cursor'):
+            bool dot = i >= 1 && is_token(tokens[i - 1], 'SYMBOL', '.')
+            string receiver = dot && i >= 2 ? tokens[i - 2].value : ''
+            Candidate[] names = []
+            set<string> seen = {}
+            seen.add(uri)
+            collect_names(uri, tokens, i, names, seen)
+            return completion_list(names, prefix, dot, receiver)
+    return '[]'

@@ -1,0 +1,243 @@
+import '../../compiler/tb/lexer.tb';
+import json;
+
+private string octets = __tb_nonzero_bytes()
+
+int hex_value(string text):
+    int value = 0
+    for (string ch : text):
+        int digit = '0123456789abcdefABCDEF'.index_of(ch)
+        if (digit < 0):
+            throw 'invalid hex digit'
+        value = value * 16 + (digit >= 16 ? digit - 6 : digit)
+    return value
+
+map<string, string> documents = {}
+set<string> opened = {}
+
+string file_path(string uri):
+    if (!uri.starts_with('file:///')):
+        throw 'expected local URI'
+    string result = ''
+    int i = 7
+    while (i < uri.length()):
+        if (uri[i] == '%'):
+            if (i + 3 > uri.length()):
+                throw 'bad URI'
+            int n = hex_value(uri[i + 1:i + 3])
+            if (n == 0):
+                throw 'invalid path'
+            result += octets[n - 1]
+            i += 3
+        else:
+            result += uri[i]
+            i += 1
+    # Windows file URIs include a separator before the drive letter.
+    if (result.length() >= 4 && result[1].is_alpha() && result[2:4] == ':/'):
+        return result[1:]
+    return result
+
+string source_for(string uri):
+    string path = file_path(uri)
+    if (opened.contains(path)):
+        return documents[path]
+    if (!path.ends_with('.tb') || !is_file(path)):
+        return ''
+    return read_file(path)
+
+# Positions in the compiler are byte offsets, LSP uses UTF-16 code units.
+int units(string text, int limit):
+    int count = 0
+    for (int i = 0; i < limit; i++):
+        int b = octets.byte_index_of(text[i]) + 1
+        if (b < 128 || b >= 192):
+            count += b >= 240 ? 2 : 1
+    return count
+
+string position(int row, int col):
+    return '{"line":' + row + ',"character":' + col + '}'
+
+string location(string uri, int row, int start, int size):
+    string path = json_string(uri).json_stringify()
+    return '{"uri":' + path + ',"range":{"start":' + position(row, start) + ',"end":' + position(row, start + size) + '}}'
+
+
+# Keep the already encoded parent URI intact. Encode only the new segments.
+string import_uri(string uri, string path):
+    string parent = uri[:uri.byte_last_index_of('/')]
+    for (string part : path.split('/')):
+        if (part == '' || part == '.'):
+            continue
+        if (part == '..'):
+            if (parent != 'file://'):
+                parent = parent[:parent.byte_last_index_of('/')]
+            continue
+        parent += '/'
+        for (string ch : part):
+            if (ch.is_alnum() || '-._~'.contains(ch)):
+                parent += ch
+            else:
+                int code = octets.byte_index_of(ch) + 1
+                string hex = '0123456789ABCDEF'
+                parent += '%' + hex[code / 16] + hex[code % 16]
+    return parent
+
+string module_uri(string uri, Token spec):
+    string module = spec.value
+    if (spec.kind == 'STRING' && module.ends_with('.tb') && !module.starts_with('/')):
+        return import_uri(uri, module)
+    string[] builtins = ['strings', 'regex', 'uuid', 'json', 'process', 'filesystem', 'random', 'union_find', 'raylib']
+    if (spec.kind == 'IDENTIFIER' && !builtins.contains(module)):
+        return import_uri(uri, module + '.tb')
+    return ''
+
+string symbol_at(Token[] tokens, string line, int row, int col):
+    for (int i = 0; i < tokens.length(); i++):
+        Token t = tokens[i]
+        if (t.line != row + 1):
+            continue
+        if (t.kind == 'IDENTIFIER'):
+            int start = units(line, t.column - 1)
+            if (start <= col && col < start + t.value.length()):
+                return t.value
+        else if (t.kind == 'STRING' && i > 0 && is_token(tokens[i - 1], 'KEYWORD', 'import')):
+            int start = units(line, t.column - 1)
+            if (start <= col && col < start + units(t.value, t.value.length()) + 2):
+                return t.value
+    return ''
+
+bool starts_scope(Token t):
+    return t.kind == 'INDENT' || is_token(t, 'SYMBOL', '{')
+
+bool ends_scope(Token t):
+    return t.kind == 'DEDENT' || is_token(t, 'SYMBOL', '}')
+
+bool type_before(Token t):
+    if (t.kind == 'IDENTIFIER'):
+        return true
+    if (t.kind == 'SYMBOL'):
+        return t.value == ']' || t.value == '>' || t.value == '>>'
+    return t.kind == 'KEYWORD' && ['int', 'string', 'bool', 'num', 'void', 'record', 'enum', 'const'].contains(t.value)
+
+# Match a declaration only when a type (or inferred binding) precedes it.
+# Store the closest binding in each active block, discarding it on dedent.
+string resolve_symbol(string uri, string symbol, int row, int col, set<string> seen):
+    string path = file_path(uri)
+    if (seen.contains(path)):
+        return ''
+    seen.add(path)
+    string source = source_for(uri)
+    if (source == ''):
+        return ''
+    string[] lines = source.split_lines()
+    # Background highlighting requests definitions even mid-string. An
+    # unfinished document has no reliable target until it lexes again.
+    Token[] tokens = []
+    try:
+        tokens = lex_source(source)
+    catch (string error):
+        return ''
+    if (row >= 0):
+        if (row >= lines.length() || col < 0):
+            return 'null'
+        symbol = symbol_at(tokens, lines[row], row, col)
+        if (symbol == ''):
+            return 'null'
+    string[] scopes = ['']
+    string[] imports = []
+    string pending = ''
+    bool hidden = false
+    bool past = row < 0
+    string local = ''
+    int parens = 0
+    for (int i = 0; i < tokens.length() - 1; i++):
+        Token t = tokens[i]
+        bool target = t.kind == 'IDENTIFIER' && t.value == symbol
+        if (!past && t.line > row + 1):
+            past = true
+        if (!past && t.line == row + 1 && target && units(lines[row], t.column - 1) > col):
+            past = true
+        if (starts_scope(t)):
+            scopes.push(pending)
+            pending = ''
+        else if (ends_scope(t)):
+            if (scopes.length() > 1):
+                scopes.pop()
+        else if (is_token(t, 'SYMBOL', '(')):
+            parens += 1
+        else if (is_token(t, 'SYMBOL', ')')):
+            parens -= 1
+        else if (t.kind == 'NEWLINE' || is_token(t, 'SYMBOL', ';')):
+            hidden = false
+            if (parens == 0 && i > 0 && tokens[i - 1].value != ':'):
+                pending = ''
+        else if (is_token(t, 'KEYWORD', 'private')):
+            hidden = true
+        else if (is_token(t, 'KEYWORD', 'import')):
+            Token spec = tokens[i + 1]
+            string module = spec.value
+            string other = module_uri(uri, spec)
+            if (other != ''):
+                if (module == symbol && t.line == row + 1 && source_for(other) != ''):
+                    return location(other, 0, 0, 0)
+                imports.push(other)
+        else if (target && i > 0):
+            Token prev = tokens[i - 1]
+            Token next = tokens[i + 1]
+            bool formal = parens > 0 && (next.value == ',' || next.value == ')' || next.value == ':' || next.value == 'in')
+            bool iterator = prev.value == '(' && i > 1 && tokens[i - 2].value == 'for'
+            bool declaration = (type_before(prev) || iterator) && (formal || next.value == '=' || next.value == '(' || next.value == '<' || prev.value == 'record' || prev.value == 'enum')
+            if (declaration):
+                int start = units(lines[t.line - 1], t.column - 1)
+                string found = location(uri, t.line - 1, start, symbol.length())
+                if (formal):
+                    if (t.line == row + 1 && start <= col && col < start + symbol.length()):
+                        return found
+                    pending = found
+                else if (scopes.length() > 1):
+                    scopes[scopes.length() - 1] = found
+                else if (!hidden || row >= 0):
+                    scopes[0] = scopes[0] == '' ? found : 'null'
+        if (!past && target && t.line == row + 1):
+            int offset = units(lines[row], t.column - 1)
+            if (offset <= col && col < offset + symbol.length()):
+                if (i > 0 && tokens[i - 1].value == '.' && tokens[i + 1].value != '('):
+                    return 'null'
+                for (int level = 1; level < scopes.length(); level++):
+                    if (scopes[level] != ''):
+                        local = scopes[level]
+                past = true
+    if (local != ''):
+        return local
+    if (scopes[0] != ''):
+        return scopes[0]
+    string result = ''
+    for (string other : imports):
+        string candidate = resolve_symbol(other, symbol, -1, -1, seen)
+        if (candidate != ''):
+            if (result != '' && result != candidate):
+                return 'null'
+            result = candidate
+    return result
+
+string definition(string uri, int row, int col):
+    if (row < 0):
+        return 'null'
+    set<string> seen = {}
+    string result = resolve_symbol(uri, '', row, col, seen)
+    return result == '' ? 'null' : result
+
+bool is_token(Token t, string kind, string value):
+    return t.kind == kind && t.value == value
+
+int byte_offset(string line, int column):
+    int pos = 0
+    int width = 0
+    while (width < column && pos < line.length()):
+        int b = octets.byte_index_of(line[pos]) + 1
+        if (b < 128 || b >= 192):
+            width += b >= 240 ? 2 : 1
+        pos += 1
+    while (pos < line.length() && line[pos] >= octets[127] && line[pos] < octets[191]):
+        pos += 1
+    return pos

@@ -1,0 +1,72 @@
+import '../../compiler/tb/lexer.tb';
+import json;
+import definition;
+import completion;
+import hover;
+
+bool initialized = false
+bool stopped = false
+
+void reply(string id, string body):
+    string data = '{"jsonrpc":"2.0","id":' + id + ',' + body + '}'
+    print('Content-Length: ' + (data.length() + 1) + '\r\n\r\n' + data)
+
+int lsp_dispatch(string raw):
+    try:
+        Json request = json_parse(raw)
+        string id = request.has('id') ? request.get('id').json_stringify() : ''
+        return dispatch_request(request, id)
+    catch (string error):
+        reply('null', '"error":{"code":-32700,"message":"Invalid JSON"}')
+        return -1
+
+# Keep the request ID owned by the caller across exception cleanup.
+private int dispatch_request(Json request, string id):
+    try:
+        string method = request.get('method').as_string()
+        if (method == 'exit'):
+            return stopped ? 0 : 1
+        if (method == 'initialize' && !initialized):
+            initialized = true
+            reply(id, '"result":{"capabilities":{"textDocumentSync":1,"definitionProvider":true,"hoverProvider":true,"completionProvider":{"triggerCharacters":["."]},"positionEncoding":"utf-16"}}')
+        else if (!initialized || stopped):
+            if (id != ''):
+                reply(id, '"error":{"code":-32002,"message":"Server is not running"}')
+        else if (method == 'shutdown'):
+            stopped = true
+            reply(id, '"result":null')
+        else if (method.starts_with('textDocument/')):
+            Json params = request.get('params')
+            Json doc = params.get('textDocument')
+            string uri = doc.get('uri').as_string()
+            string path = file_path(uri)
+            if (method == 'textDocument/didOpen'):
+                string source = doc.get('text').as_string()
+                opened.add(path)
+                documents[path] = source
+            else if (method == 'textDocument/didChange'):
+                Json[] edits = params.get('contentChanges').as_array()
+                if (!edits.is_empty()):
+                    string text = edits[edits.length() - 1].get('text').as_string()
+                    opened.add(path)
+                    documents[path] = text
+            else if (method == 'textDocument/didClose'):
+                opened.remove(path)
+                documents[path] = ''
+            else if (method == 'textDocument/hover'):
+                Json pos = params.get('position')
+                reply(id, '"result":' + hover(uri, pos.get('line').as_int(), pos.get('character').as_int()))
+            else if (method == 'textDocument/completion'):
+                Json pos = params.get('position')
+                reply(id, '"result":' + complete(uri, pos.get('line').as_int(), pos.get('character').as_int()))
+            else if (method == 'textDocument/definition'):
+                Json pos = params.get('position')
+                reply(id, '"result":' + definition(uri, pos.get('line').as_int(), pos.get('character').as_int()))
+            else if (id != ''):
+                reply(id, '"error":{"code":-32601,"message":"Unknown method"}')
+        else if (id != ''):
+            reply(id, '"error":{"code":-32601,"message":"Unknown method"}')
+    catch (string error):
+        if (id != ''):
+            reply(id, '"error":{"code":-32602,"message":"Invalid request"}')
+    return -1

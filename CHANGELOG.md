@@ -2,6 +2,24 @@
 
 All notable changes to tb will be documented in this file.
 
+## [0.9.0] - 2027-01-02
+
+### Added
+- Parse and serialize JSON with `import json;`. Read typed values, inspect
+  object keys and construct nested arrays and objects. The module handles
+  Unicode escapes and reports malformed input.
+- Import local files by relative path, including paths with spaces, using
+  `import '../shared/helper.tb';`. Each path resolves from the importing file.
+- Download `tb-lsp` separately for macOS arm64, Linux x86_64 and Windows
+  x86_64. The preview language server provides Go to Definition, symbol
+  hover and code completion over stdio. It runs without a compiler.
+- Highlight JSON calls in the tb TextMate grammar.
+
+### Changed
+- Source builds use the released tb 0.8.0 compiler as the bootstrap seed.
+- `json` is now a built-in module name. To import a local file with that
+  name, change `import json;` to `import './json.tb';`.
+
 ## [0.8.0] - 2027-01-01
 
 ### Added

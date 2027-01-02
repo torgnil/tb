@@ -112,7 +112,16 @@ with status 0 on success or 1 if any test failed.
   runs in the normal global initialization order before `main`.
 - Top-level executable statements are rejected: executable code belongs inside `main` or other functions.
 
-Imports are expanded relative to the importing source file. Unmarked top-level
+Imports are expanded relative to the importing source file. A bare name
+such as `import helper;` selects a built-in module or a sibling `helper.tb`.
+Use a single-quoted relative path to select a file explicitly, for example
+`import '../shared/helper.tb';` or `import './json.tb';`. Include the `.tb`
+extension and use forward slashes on every platform. Spaces are allowed.
+Absolute paths, drive names, backslashes and embedded quotes are rejected.
+Each imported file resolves its own imports relative to its directory.
+Paths that differ only by `.` or redundant directory steps are loaded once.
+
+Unmarked top-level
 functions remain public and are visible through transitive imports. Prefix an
 ordinary top-level function with `private` to restrict it to its declaring
 source file; use `private cached` for a cached function. The declaring file can
@@ -1444,6 +1453,48 @@ Stack trace:
 13. Standard library (stdlib) reference
 
 The reference below lists supported standard library behavior and typical signatures.
+
+JSON
+
+Use `import './json.tb';` to select a local file named `json.tb`.
+`import json;` provides the embedded JSON module. It also imports `strings`.
+
+```tb
+import json;
+
+int main():
+    var data = json_parse('{"name":"tb","age":42,"items":["x","y"]}')
+    string name = data.get('name').as_string()
+    int age = data.get('age').as_int()
+    for (var item : data.get('items').as_array()):
+        print(item.as_string())
+    map<string, Json> fields = {}
+    fields['name'] = json_string(name)
+    fields['age'] = json_int(age)
+    print(json_object(fields).json_stringify())
+    return 0
+```
+
+- `json_parse(text)` validates one complete UTF-8 JSON value and returns a
+  `Json`. Malformed input throws a string beginning with `json:`. Byte offsets
+  in diagnostics start at zero. Containers may nest up to 128 levels.
+- `value.json_kind()` returns `object`, `array`, `string`, `number`, `boolean` or
+  `null`. Use `value.is_null()` to check for explicit null.
+- `value.keys()` returns object keys in source order. `value.has(key)` checks
+  presence, including null values. `value.get(key)` returns the first matching
+  member and throws for a missing key. `value.as_array()` returns a `Json[]`.
+- Use `as_string()`, `as_bool()`, `as_int()` and `as_num()` for typed access.
+  Type mismatches and numeric overflow throw. Integer conversion requires
+  integer spelling. Decimal conversion accepts exponents from -1024 to 1024
+  within tb's fixed-point limits. Strings decode escapes and surrogate pairs.
+  Escaped U+0000 survives serialization but cannot be decoded into a tb string.
+- Construct values with `json_string(text)`, `json_int(i)`, `json_num(n)`,
+  `json_bool(flag)`, `json_null()`, `json_array(items)` and
+  `json_object(fields)` where fields is a `map<string, Json>`.
+  Use these constructors or `json_parse` to ensure valid JSON.
+- `value.json_stringify()` returns the encoded text. Parsed values retain
+  original numeric spelling, escapes and internal whitespace. Accessors scan
+  this text on demand, so store a repeatedly used child in a local variable.
 
 Random values
 

@@ -11,6 +11,10 @@ These instructions cover the macOS arm64 and Linux x86_64 bundles. The macOS
 bundle targets macOS 26.0 or newer. The Windows x86_64 ZIP has its own
 PowerShell instructions in its bundled README.
 
+For editor integration, download the separate `tb-lsp-@VERSION@` archive
+for your platform from the same GitHub release. Select `tb-lsp` for language
+server features and this bundle's `tb-ir` for live compiler diagnostics.
+
 ## Download and Install
 
 Replace `@VERSION@` in the commands with the release version. Verify the

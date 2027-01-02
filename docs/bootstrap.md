@@ -3,15 +3,15 @@
 ## Build the current checkout
 
 The compiler builds itself from a released native `tb` compiler. The current
-seed is `tb 0.7.0`; the release provides macOS, Linux, and Windows binaries. Python 3.8+
+seed is `tb 0.8.0`; the release provides macOS, Linux, and Windows binaries. Python 3.8+
 is used for build utilities only. The host also needs Bash and Clang.
 
 On macOS, `build_tb.sh` uses the Homebrew compiler at
-`$(brew --cellar)/tb/0.7.0/libexec/libexec/tb`. On Linux or with another
+`$(brew --cellar)/tb/0.8.0/libexec/libexec/tb`. On Linux or with another
 installation, point `TB_BOOTSTRAP_COMPILER` at the native LLVM compiler binary:
 
 ```sh
-TB_BOOTSTRAP_COMPILER=/path/to/tb-0.7.0 \
+TB_BOOTSTRAP_COMPILER=/path/to/tb-0.8.0 \
 TB_BOOTSTRAP_SHA256='<sha256-of-that-binary>' \
 ./build_tb.sh
 ```
@@ -69,11 +69,11 @@ git worktree add ../tb-0.3.0-linux v0.3.0
 The release workflow calls **tb Windows x64 bootstrap** for published
 releases and manual builds. You can also run the Windows workflow directly
 from the Actions tab. The Linux preparation job verifies the published
-v0.7.0 Linux and Windows archives against pinned SHA-256 hashes. It uses
+v0.8.0 Linux and Windows archives against pinned SHA-256 hashes. It uses
 the Linux compiler to generate the embedded helpers for the requested build
 version and passes the published Windows `tb.exe` to the Windows job.
 
-The Windows job uses the released v0.7.0 executable as its seed to
+The Windows job uses the released v0.8.0 executable as its seed to
 build stage 2 from the current branch. Stage 2 builds stage 3, the first
 executable built by the candidate compiler. CI checks that stage 3 and stage
 4 produce identical retargeted IR, then compiles and runs a smoke program
@@ -94,5 +94,12 @@ program. The verified ZIP and checksum are available as an Actions artifact.
 The ZIP bundles the native IR adapter. CI uses the Python adapter for the
 initial bootstrap and checks that the two adapters produce identical IR for
 the compiler and the numbered runtime fixtures.
+
+Each platform also builds a standalone language server with the verified
+compiler. CI extracts the server archive, checks its version and requests
+completion for a string with an imported function. Manual runs expose the
+archives and SHA-256 files in the `tb-dist-lsp-<target>` artifacts.
+
 For a published release, CI waits for the Linux, macOS, and Windows jobs and
-checks all three archive checksums before attaching the assets.
+checks the three compiler and three server archive checksums before attaching
+all six archives and their SHA-256 files.

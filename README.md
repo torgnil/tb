@@ -4,6 +4,7 @@ tb is a small compiled programming language with an LLVM-based toolchain.
 
 This repository contains:
 - the self-hosted tb compiler
+- the [tb language server](tools/lsp/README.md) for editor integration
 - the language reference
 - fixtures and sample programs
 
@@ -25,7 +26,12 @@ Release bundles are available for macOS arm64, Linux x86_64, and Windows
 x86_64. Download the bundle for your platform from
 [GitHub Releases](https://github.com/torgnil/tb/releases).
 
-On Windows, extract the ZIP and run `.\tb.exe --version` from PowerShell.
+For editor navigation, completion and hover, download the separate
+[language server](tools/lsp/README.md) archive named `tb-lsp-<version>-<platform>`
+from the same release. It runs without a local compiler. The compiler bundle is
+still needed for live diagnostics.
+
+On Windows, extract the compiler ZIP and run `.\tb.exe --version` from PowerShell.
 To build native programs, install Clang in MSYS2 CLANG64, add its
 `bin` directory to your PowerShell `PATH`, then run
 `.\tb.ps1 .\program.tb`. The bundle README describes the launcher.
@@ -61,15 +67,15 @@ tb-ir path/to/program.tb output.ll
 
 ## Build from source
 
-Build the self-hosted compiler using the native compiler from the `v0.7.0`
+Build the self-hosted compiler using the native compiler from the `v0.8.0`
 release:
 
 ```bash
 ./build_tb.sh
 ```
 
-The default seed is the LLVM compiler binary in Homebrew's versioned tb 0.7.0
-Cellar directory. The `v0.7.0` tag and release provide the pinned bootstrap
+The default seed is the LLVM compiler binary in Homebrew's versioned tb 0.8.0
+Cellar directory. The `v0.8.0` tag and release provide the pinned bootstrap
 compiler; this checkout does not include or require the Python compiler. The
 build checks the seed version, records its SHA-256 in
 `.build/stage2/bootstrap.json`, and uses a private copy for stage 1. It then
@@ -78,7 +84,7 @@ It never selects the active `bin/tb` or an arbitrary `tb` command from PATH.
 Python 3.8+ is still required for build utilities, and `clang` is required
 for linking.
 
-For another installation, set `TB_BOOTSTRAP_COMPILER` to the actual tb 0.7.0
+For another installation, set `TB_BOOTSTRAP_COMPILER` to the actual tb 0.8.0
 LLVM compiler binary, rather than the executable-building `tb` shell wrapper.
 Set `TB_BOOTSTRAP_SHA256` as well to require an exact seed artifact:
 
@@ -89,7 +95,7 @@ TB_BOOTSTRAP_SHA256='<expected-sha256>' ./build_tb.sh
 
 Check the compiler version with `bin/tb --version`. Builds embed the version
 and default to `dev`. For a release or Homebrew source build, specify the
-version once at build time, for example `TB_VERSION=0.8.0 ./build_tb.sh`.
+version once at build time, for example `TB_VERSION=0.9.0 ./build_tb.sh`.
 `TB_VERSION` sets the version reported by the compiler being built; it does not
 select the bootstrap seed. A release build uses the previously pinned seed.
 After publishing a release, advance the seed pin on the next development branch.

@@ -1,0 +1,94 @@
+name: Package tb-lsp
+description: Verify the standalone language server from its release archive
+inputs:
+  binary:
+    description: Path to the built server
+    required: true
+  target:
+    description: Release platform suffix
+    required: true
+  version:
+    description: Embedded tb version
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Package and smoke-test the extracted server
+      shell: python
+      env:
+        BINARY: ${{ inputs.binary }}
+        TARGET: ${{ inputs.target }}
+        VERSION: ${{ inputs.version }}
+      run: |
+        import hashlib, io, json, os, shutil, subprocess, tempfile
+        from pathlib import Path
+
+        target, version = os.environ['TARGET'], os.environ['VERSION']
+        name = f'tb-lsp-{version}-{target}'
+        executable = 'tb-lsp.exe' if target.startswith('windows-') else 'tb-lsp'
+        dist = Path('.build/lsp-dist')
+        dist.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work) / name
+            root.mkdir()
+            shutil.copy2(os.environ['BINARY'], root / executable)
+            shutil.copy2('LICENSE', root)
+            shutil.copy2('tools/lsp/README.md', root)
+            fmt = 'gztar' if target.startswith('linux-') else 'zip'
+            archive = Path(shutil.make_archive(str(dist / name), fmt, work, name))
+            extracted = Path(work) / 'extracted'
+            shutil.unpack_archive(archive, extracted)
+            server = extracted / name / executable
+            # Python's ZIP extractor drops Unix permissions.
+            if fmt == 'zip' and os.name != 'nt':
+                server.chmod(0o755)
+            actual = subprocess.check_output([server, '--version'], text=True, timeout=10)
+            if actual.strip() != f'tb-lsp {version}':
+                raise SystemExit(f'Unexpected server version {actual!r}')
+
+            def frame(method, params, request_id=None):
+                message = dict(jsonrpc='2.0', method=method, params=params)
+                if request_id is not None:
+                    message['id'] = request_id
+                body = json.dumps(message).encode()
+                return b'Content-Length: %d\r\n\r\n' % len(body) + body
+
+            doc = {'uri': (extracted / 'sample.tb').as_uri()}
+            (extracted / 'helper.tb').write_text("string echo_text(string s):\n    return s\n")
+            source = "import helper;\nint main():\n    string name = 'tb'\n    name."
+            frames = [
+                frame('initialize', {'capabilities': {}}, 1),
+                frame('initialized', {}),
+                frame('textDocument/didOpen', dict(textDocument=dict(doc, languageId='tb', version=1, text=source))),
+                frame('textDocument/completion', dict(textDocument=doc, position=dict(line=3, character=9)), 2),
+                frame('shutdown', {}, 3),
+                frame('exit', {}),
+            ]
+            output = io.BytesIO(subprocess.check_output(
+                [server, '--stdio'], input=b''.join(frames), cwd=extracted, timeout=20))
+            for expected in (1, 2, 3):
+                header = output.readline()
+                if not header.startswith(b'Content-Length: ') or output.readline() != b'\r\n':
+                    raise SystemExit(f'Invalid LSP framing {header!r}')
+                response = json.loads(output.read(int(header.split(b':')[1])))
+                if response.get('id') != expected or 'result' not in response:
+                    raise SystemExit(f'Unexpected LSP response {response}')
+                if expected == 2:
+                    labels = {item['label'] for item in response['result']}
+                    if not {'length', 'echo_text'} <= labels:
+                        raise SystemExit(f'Missing built-in or imported completion: {labels}')
+            if output.read():
+                raise SystemExit('Unexpected trailing LSP output')
+
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        archive.with_name(archive.name + '.sha256').write_bytes(f'{digest}  {archive.name}\n'.encode())
+        print(f'{archive}: {digest}')
+
+    - name: Upload standalone language server
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: tb-dist-lsp-${{ inputs.target }}
+        path: .build/lsp-dist/*
+        if-no-files-found: error
+        include-hidden-files: true
+        retention-days: 14
