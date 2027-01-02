@@ -79,6 +79,15 @@ string import_uri(string uri, string path):
                 parent += '%' + hex[code / 16] + hex[code % 16]
     return parent
 
+string module_uri(string uri, Token spec):
+    string module = spec.value
+    if (spec.kind == 'STRING' && module.ends_with('.tb') && !module.starts_with('/')):
+        return import_uri(uri, module)
+    string[] builtins = ['strings', 'regex', 'uuid', 'json', 'process', 'filesystem', 'random', 'union_find', 'raylib']
+    if (spec.kind == 'IDENTIFIER' && !builtins.contains(module)):
+        return import_uri(uri, module + '.tb')
+    return ''
+
 string symbol_at(Token[] tokens, string line, int row, int col):
     for (int i = 0; i < tokens.length(); i++):
         Token t = tokens[i]
@@ -158,10 +167,8 @@ string resolve_symbol(string uri, string symbol, int row, int col, set<string> s
         else if (is_token(t, 'KEYWORD', 'import')):
             Token spec = tokens[i + 1]
             string module = spec.value
-            string[] builtins = ['strings', 'regex', 'uuid', 'json', 'process', 'filesystem', 'random', 'union_find', 'raylib']
-            bool quoted = spec.kind == 'STRING' && module.ends_with('.tb') && !module.starts_with('/')
-            if (quoted || (spec.kind == 'IDENTIFIER' && !builtins.contains(module))):
-                string other = import_uri(uri, quoted ? module : module + '.tb')
+            string other = module_uri(uri, spec)
+            if (other != ''):
                 if (module == symbol && t.line == row + 1 && source_for(other) != ''):
                     return location(other, 0, 0, 0)
                 imports.push(other)
@@ -211,3 +218,15 @@ string definition(string uri, int row, int col):
 
 bool is_token(Token t, string kind, string value):
     return t.kind == kind && t.value == value
+
+int byte_offset(string line, int column):
+    int pos = 0
+    int width = 0
+    while (width < column && pos < line.length()):
+        int b = octets.byte_index_of(line[pos]) + 1
+        if (b < 128 || b >= 192):
+            width += b >= 240 ? 2 : 1
+        pos += 1
+    while (pos < line.length() && line[pos] >= octets[127] && line[pos] < octets[191]):
+        pos += 1
+    return pos
